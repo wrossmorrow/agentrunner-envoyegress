@@ -155,7 +155,12 @@ func Expiry(u *unstructured.Unstructured) (exp time.Time, ok bool) {
 		return time.Time{}, false
 	}
 	anchor := u.GetCreationTimestamp()
-	if approvedAtRaw, found, err := unstructured.NestedString(u.Object, "spec", "approvedAt"); err == nil && found && strings.TrimSpace(approvedAtRaw) != "" {
+	approvedAtRaw, found, err := unstructured.NestedString(u.Object, "spec", "approvedAt")
+	if err != nil {
+		// approvedAt present but not a string: not decidable — fail closed.
+		return time.Time{}, false
+	}
+	if found && strings.TrimSpace(approvedAtRaw) != "" {
 		parsed, err := time.Parse(time.RFC3339, approvedAtRaw)
 		if err != nil {
 			// Malformed approvedAt: not decidable — fail closed.

@@ -74,6 +74,17 @@ func TestHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("Expiry rejects non-string approvedAt", func(t *testing.T) {
+		// A non-string approvedAt (e.g. approvedAt: 42) is not decidable:
+		// fail closed rather than silently anchoring on creationTimestamp,
+		// matching internal/grants ConvertGrant's hard-error handling.
+		a := approvedCR("agents", "e1", "pypi.org", "90m", created, "admin-1")
+		a.Object["spec"].(map[string]any)["approvedAt"] = 42
+		if _, ok := Expiry(a); ok {
+			t.Error("Expiry must reject a non-string approvedAt")
+		}
+	})
+
 	t.Run("Expiry rejects far-future approvedAt", func(t *testing.T) {
 		// approvedAt is client-writable; a far-future anchor would push the
 		// expiry (approvedAt + TTL) arbitrarily far out and void the TTL cap.
