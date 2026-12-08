@@ -74,6 +74,18 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
+        # Escalation hold (docs/ARCHITECTURE.md "Escalation protocol") is
+        # deliberately NOT enabled in this reference manifest yet: the
+        # central proctor serves no gRPC Resolve server until session B,
+        # and deploy/networkpolicy.yaml admits no ingress on the proctor
+        # pod, so a --proctor-address here would only stall or fail every
+        # EGRESS_GRANT_REQUIRED denial for zero functional gain. When the
+        # proctor Resolve server and its ingress NetworkPolicy rule land,
+        # add --proctor-address (proctor-service.yaml ClusterIP, port
+        # 8443) and --escalation-hold (must stay below the Envoy
+        # bootstrap's grpc_service.timeout / message_timeout, 45s). The
+        # instance identifier below is wired now so provenance is in place
+        # when the hold is enabled.
         # --namespace / --service-account: stub flags, intentionally unset
         # until downward-API identity wiring lands (session B).
       ports:
@@ -89,6 +101,15 @@ spec:
         runAsNonRoot: true
         capabilities:
           drop: ["ALL"]
+      env:
+        # Decision-point instance identifier for escalation provenance
+        # (ResolveRequest.decision_point_id). Downward API populates env
+        # (not args), so the pod name is injected here and consumed via
+        # $EGRESS_INSTANCE_ID.
+        - name: EGRESS_INSTANCE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
       resources:
         requests:
           cpu: 50m

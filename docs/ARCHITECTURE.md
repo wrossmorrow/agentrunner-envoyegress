@@ -110,6 +110,16 @@ Constraints and consequences:
   must tell the agent to back off, or a retry loop could pin decision-point
   streams. The documented escalation-denial body is defined in
   [Egress denial convention](#egress-denial-convention-ratified) below.
+- **Transport auth is a hard gate on session B** (blocking, not optional
+  polish): the decision-point→proctor Resolve channel is plaintext gRPC
+  (`internal/proctorsrv.DialProctor`), so no caller is authenticated and
+  anyone able to impersonate the ClusterIP path could assert any
+  {namespace, serviceAccount}. Today this degrades harmlessly to deny (the
+  proctor serves no Resolve yet). Before the proctor honors any
+  `Allowed=true` answer, the channel needs mTLS — or at minimum SA-token
+  authn plus a restrictive proctor ingress NetworkPolicy admitting only
+  decision-point identities — and the proctor side must stay deny-only
+  until that gate is met. Plaintext must never carry live allow decisions.
 
 ## Egress denial convention (ratified)
 
@@ -148,6 +158,7 @@ token. Current set (defined in `internal/policy`, extended by
 | --- | --- |
 | `EGRESS_ALLOWED_STATIC` | Host matched the baked/config static allowlist (allow; not a 403 body). |
 | `EGRESS_ALLOWED_GRANT` | An in-scope, unexpired EgressGrant covered the host (allow; not a 403 body). |
+| `EGRESS_ALLOWED_ESCALATION` | The request was held and the proctor's escalation Resolve answered allow (allow; not a 403 body). |
 | `EGRESS_HOST_NOT_ALLOWED` | Host is valid but not allowlisted and not covered by a grant. |
 | `EGRESS_HOST_INVALID` | Host string could not be normalized (empty or unparseable). |
 | `EGRESS_REQUEST_INVALID` | Request itself was missing identity data (namespace or service account). |
@@ -216,6 +227,11 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 1. Envoy bootstrap ConfigMap: listener/filter-chain template with the baked
    minimal SNI fallback list (apex-inclusive) and the ext_proc filter
    pointing at the decision-point address.
+   **Timeout contract (required shape):** the ext_proc filter's
+   `grpc_service.timeout` and `message_timeout` must each be **greater than
+   the decision-point escalation hold duration + margin** (e.g. 45s for the
+   default 30s hold; see `deploy/envoy/proctor-bootstrap.yaml`), else the
+   ~30s escalation hold degrades into a 504 instead of a clean 403.
 2. The **decision-point sidecar container**: image, and args for proctor
    address, hold duration, and cache-sync parameters.
 
