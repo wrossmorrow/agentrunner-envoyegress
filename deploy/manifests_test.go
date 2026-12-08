@@ -21,8 +21,8 @@
 //     capabilities, projected SA token, resource bounds), launches the
 //     decision-point binary with flags it actually implements, and settles
 //     the ext_proc port at 50051 across Deployment, Service, NetworkPolicy,
-//     and the Envoy bootstrap (no HTTP probe: the binary serves no /healthz
-//     listener),
+//     and the Envoy bootstrap (no HTTP probes: the binary serves no HTTP
+//     health endpoint, so readiness is a native gRPC probe on 50051),
 //   - the Dockerfile is multi-stage with a non-root final user and builds
 //     ./cmd/decision-point.
 //
@@ -233,9 +233,10 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	// The manifest contract: the Deployment launches only flags
 	// cmd/decision-point implements (--allow, --server-options, --namespace,
 	// --service-account), exposes only the ext_proc port 50051 the Envoy
-	// bootstrap dials, and configures no HTTP probes: the binary serves no
-	// health listener (a health/metrics endpoint returns with the
-	// central-proctor draft).
+	// bootstrap dials, and gates readiness with a native gRPC probe on that
+	// listener: the binary has no HTTP health endpoint (its SDK metrics
+	// listener on :9090 is deliberately unexposed), but envoy-extproc-sdk-go
+	// registers grpc.health.v1.Health on the ext_proc listener itself.
 	args := regexp.MustCompile(`(?m)^\s+- --?(\S+)`).FindAllStringSubmatch(dep, -1)
 	if len(args) == 0 {
 		t.Error("Deployment must launch the decision-point binary with explicit flags")
@@ -251,9 +252,24 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	if len(ports) != 1 || ports[0][1] != "50051" {
 		t.Errorf("Deployment must expose exactly one container port, 50051 (matching the Envoy bootstrap); found %v", ports)
 	}
-	for _, unwanted := range []string{"readinessProbe:", "livenessProbe:", "healthz"} {
+	if !strings.Contains(dep, "name: grpc-extproc") {
+		t.Error("the 50051 container port must be named grpc-extproc so probes and the Service can target it")
+	}
+	// Probe policy: pods would otherwise go Ready at container start, before
+	// the ext_proc listener is up, and Envoy (failure_mode_allow: false)
+	// would 504 requests routed to them. The binary serves no HTTP health
+	// endpoint, so readiness must be a native kubelet grpc probe on the
+	// ext_proc listener (the SDK registers grpc.health.v1.Health there).
+	if !strings.Contains(dep, "readinessProbe:") || !strings.Contains(dep, "grpc:") {
+		t.Error("Deployment must configure a native grpc readinessProbe on the ext_proc listener: without it, pods go Ready before the listener is serving and Envoy (failure_mode_allow: false) 504s requests routed to them")
+	}
+	// Only grpc-type probes are admissible: httpGet/tcpSocket/exec probes
+	// would either target a nonexistent HTTP endpoint (9090 /metrics serves
+	// metrics, not health) or gate on a bare TCP accept, which is what the
+	// readiness-on-listener contract is meant to avoid.
+	for _, unwanted := range []string{"httpGet:", "tcpSocket:", "exec:", "healthz"} {
 		if strings.Contains(dep, unwanted) {
-			t.Errorf("Deployment must not contain %q: the decision-point binary serves no health endpoint and no HTTP probes should be configured", unwanted)
+			t.Errorf("Deployment must not contain %q: the decision-point binary serves no HTTP health endpoint, so probes must be native grpc probes on 50051", unwanted)
 		}
 	}
 
