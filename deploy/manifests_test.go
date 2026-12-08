@@ -42,7 +42,9 @@
 package deploy
 
 import (
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -536,4 +538,92 @@ func TestDockerfiles(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDockerfilesCopyAllImportedSource guards against the failure class from
+// issue #30: an enumerated COPY list in the build stage that misses a
+// top-level source directory the binary transitively imports, so the image
+// build fails with "package not found" even though the local build passes.
+// For each image, every top-level repo directory containing a package in the
+// binary's transitive dependency graph must be covered by a COPY instruction
+// (or a full-tree "COPY . .").
+func TestDockerfilesCopyAllImportedSource(t *testing.T) {
+	module := readModulePath(t)
+
+	for _, tc := range []struct{ path, cmd string }{
+		{"images/proctor/Dockerfile", "./cmd/proctor"},
+		{"images/decision-point/Dockerfile", "./cmd/decision-point"},
+	} {
+		t.Run(tc.cmd, func(t *testing.T) {
+			listCmd := exec.Command("go", "list", "-deps", "-f", "{{.ImportPath}}", tc.cmd)
+			listCmd.Dir = ".." // go list must run at the module root, not in deploy/
+			out, err := listCmd.Output()
+			if err != nil {
+				t.Fatalf("go list -deps %s: %v", tc.cmd, err)
+			}
+
+			tops := map[string]bool{}
+			for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+				pkg := strings.TrimSpace(line)
+				rest, ok := strings.CutPrefix(pkg, module+"/")
+				if !ok {
+					continue // stdlib or external module
+				}
+				top, _, _ := strings.Cut(rest, "/")
+				tops[top] = true
+			}
+
+			copied := dockerfileCopySources(t, tc.path)
+			for dir := range maps.Keys(tops) {
+				covered := false
+				for _, src := range copied {
+					if src == "." || src == dir || strings.HasPrefix(src, dir+"/") {
+						covered = true
+						break
+					}
+				}
+				if !covered {
+					t.Errorf("%s transitively imports repo packages under top-level dir %q (issue #30), "+
+						"but the Dockerfile never COPYs it into the build stage; add \"COPY %s/ %s/\"",
+						tc.path, dir, dir, dir)
+				}
+			}
+		})
+	}
+}
+
+// readModulePath returns the module path declared in the root go.mod.
+func readModulePath(t *testing.T) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		if mod, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
+			return strings.TrimSpace(mod)
+		}
+	}
+	t.Fatalf("go.mod declares no module path")
+	return ""
+}
+
+// dockerfileCopySources returns the normalized source paths of all COPY
+// instructions in a Dockerfile (flags and trailing slashes stripped).
+func dockerfileCopySources(t *testing.T, path string) []string {
+	t.Helper()
+	var sources []string
+	for line := range strings.SplitSeq(mustRead(t, path), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || fields[0] != "COPY" {
+			continue
+		}
+		for _, src := range fields[1 : len(fields)-1] {
+			if strings.HasPrefix(src, "--") {
+				continue
+			}
+			sources = append(sources, strings.TrimSuffix(src, "/"))
+		}
+	}
+	return sources
 }
