@@ -7,10 +7,14 @@
 #
 # Service account token: projected (not automounted) and kept at the
 # cluster's default API audience so the proctor can reach the Kubernetes API
-# for grant writes. There is no audience flag and no TokenReview on this
-# path: decision points derive caller identity from the pod's own
-# ServiceAccount (in the runner pod), not from a sidecar-audience
-# TokenReview.
+# for grant writes. The projection carries the full client-go InClusterConfig
+# trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt ConfigMap)
+# and namespace (downwardAPI): InClusterConfig() fails before any request when
+# ca.crt or namespace is missing, so a token-only projection would leave the
+# grant-write path unable to reach the API at all. There is no audience flag
+# and no TokenReview on this path: decision points derive caller identity from
+# the pod's own ServiceAccount (in the runner pod), not from a
+# sidecar-audience TokenReview.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -78,6 +82,18 @@ spec:
         - name: kube-api-token
           projected:
             sources:
+              # All three files client-go's InClusterConfig() reads out of the
+              # mount directory — not just the token (see header comment).
               - serviceAccountToken:
                   expirationSeconds: 3600
                   path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace

@@ -58,6 +58,29 @@ func mustRead(t *testing.T, path string) string {
 	return string(b)
 }
 
+// requireInClusterProjection asserts the manifest projects the full set of
+// files client-go's InClusterConfig() reads from the service-account mount
+// directory: token, ca.crt (from the auto-provisioned kube-root-ca.crt
+// ConfigMap) and namespace (downwardAPI). A projected serviceAccountToken
+// source alone yields only the token file, and InClusterConfig() errors
+// before any request when ca.crt or namespace is missing — the pod can never
+// reach the Kubernetes API at all (grant watch fails closed to deny-all).
+func requireInClusterProjection(t *testing.T, manifest, label string) {
+	t.Helper()
+	for _, want := range []string{
+		"serviceAccountToken:",
+		"path: token",
+		"name: kube-root-ca.crt",
+		"path: ca.crt",
+		"downwardAPI:",
+		"fieldPath: metadata.namespace",
+	} {
+		if !strings.Contains(manifest, want) {
+			t.Errorf("%s projected volume missing %q: InClusterConfig() requires token, ca.crt and namespace in the mount directory", label, want)
+		}
+	}
+}
+
 // Drifted-contract needles, assembled at runtime because TestSettledContractNoDrift
 // scans every file under deploy/ (this one included) for them.
 const (
@@ -279,7 +302,6 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	for _, want := range []string{
 		"serviceAccountName: proctor",
 		"automountServiceAccountToken: false",
-		"serviceAccountToken:",
 		"runAsNonRoot: true",
 		"readOnlyRootFilesystem: true",
 		`drop: ["ALL"]`,
@@ -298,6 +320,9 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	if !strings.Contains(dep, "namespace: agentrunner-egress") {
 		t.Error("Deployment must run in the agentrunner-egress namespace")
 	}
+	// The grant-write path needs a complete InClusterConfig trio, not just a
+	// token (see requireInClusterProjection).
+	requireInClusterProjection(t, dep, "proctor Deployment")
 	// Settled contract: the central proctor has no ext_proc port and no
 	// sidecar-audience flag (see TestSettledContractNoDrift for the
 	// assembled needle).
@@ -334,7 +359,6 @@ func TestDecisionPointManifest(t *testing.T) {
 		// carry API credentials: projected token, automount off, same
 		// hardening pattern as proctor-deployment.yaml.
 		"automountServiceAccountToken: false",
-		"serviceAccountToken:",
 		"/var/run/secrets/kubernetes.io/serviceaccount",
 	} {
 		if !strings.Contains(dp, want) {
@@ -343,6 +367,9 @@ func TestDecisionPointManifest(t *testing.T) {
 	}
 	// Settled contract: no sidecar-audience flag; --namespace/--service-account
 	// remain documented stubs, unpopulated until downward-API identity lands.
+	// Same InClusterConfig requirement as the proctor: the grant watch needs
+	// token + ca.crt + namespace, not just a token.
+	requireInClusterProjection(t, dp, "decision-point manifest")
 	if strings.Contains(dp, audienceFlag) {
 		t.Error("decision-point must not pass the sidecar-audience flag: identity comes from the pod's own ServiceAccount")
 	}

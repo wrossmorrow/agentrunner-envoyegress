@@ -21,7 +21,11 @@
 #     the pod's SA holds namespaced get/list/watch on egressgrants (rbac.yaml)
 #     and its local decision cache is fed by watching grants, so the sidecar
 #     needs real API credentials. A stale cache can only produce denials
-#     (fail closed).
+#     (fail closed). The projection carries the full client-go InClusterConfig
+#     trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt
+#     ConfigMap) and namespace (downwardAPI): a projected serviceAccountToken
+#     source alone yields only the token file, and InClusterConfig() fails
+#     before any request when ca.crt or namespace is missing.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -117,6 +121,18 @@ spec:
     - name: kube-api-token
       projected:
         sources:
+          # All three files client-go's InClusterConfig() reads out of the
+          # mount directory — not just the token (see header comment).
           - serviceAccountToken:
               expirationSeconds: 3600
               path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef:
+                    fieldPath: metadata.namespace
