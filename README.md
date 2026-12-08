@@ -56,3 +56,8 @@ hosts are denied, and a proctor outage fails the request closed
 
 - `just check` — fmt-check, vet, build, `go test -race -shuffle=on -count=1 ./...`
 - `just lint-workflows` — actionlint over `.github/workflows/*.yml`
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE), matching the sibling
+`github-agent-runner` repository.
