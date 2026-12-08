@@ -1,53 +1,40 @@
-// Command proctor runs the agentrunner egress ext_proc server: Envoy sends
-// request headers, the static policy decides, and denials are structured 403s.
+// Command proctor is the central component (source of truth) for agentrunner
+// egress: it owns EgressGrant CR writes and escalation intake from decision
+// points. Both responsibilities are wired in later work items — see
+// docs/ARCHITECTURE.md. This skeleton serves the health endpoint only; there
+// is no gRPC server, CRD surface, or policy wiring yet.
 //
-// Fail closed: an empty allowlist denies every host.
+// The Envoy ext_proc server (the "decision-point" role) is a separate binary:
+// cmd/decision-point.
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
-	"github.com/wrossmorrow/envoy-extproc-sdk-go"
-
-	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
-	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctorsrv"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 )
 
-// allowList collects repeatable --allow flags.
-type allowList []string
-
-func (a *allowList) String() string { return "" }
-
-func (a *allowList) Set(v string) error {
-	*a = append(*a, v)
-	return nil
-}
-
 func main() {
-	var allow allowList
-	serverOptionsPath := flag.String("server-options", "", "path to extproc server options YAML (see SDK NewServerOptionsFromYaml); defaults apply when unset")
-	namespace := flag.String("namespace", "", "static caller namespace stub (TokenReview cache lands in a later milestone)")
-	serviceAccount := flag.String("service-account", "", "static caller service-account stub (TokenReview cache lands in a later milestone)")
-	flag.Var(&allow, "allow", "allowlist entry (repeatable; exact hostname or *.wildcard). Empty => deny-all (fail closed).")
+	logger := slog.Default()
+	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
 	flag.Parse()
 
-	opts := extproc.NewDefaultServerOptions()
-	if *serverOptionsPath != "" {
-		var err error
-		opts, err = extproc.NewServerOptionsFromYaml(*serverOptionsPath)
-		if err != nil {
-			slog.Error("failed to load server options", "path", *serverOptionsPath, "error", err)
-			os.Exit(1)
-		}
-	}
-
-	p := policy.NewPolicy(allow)
-	logger := slog.Default()
-	proc := proctorsrv.NewEgressProcessor(p, proctorsrv.NewStaticCallerResolver(*namespace, *serviceAccount), logger)
-	if err := extproc.Serve(opts, proc, logger); err != nil {
-		logger.Error("ext_proc server exited", "error", err)
+	addr, stop, err := healthz.Start(*healthAddr)
+	if err != nil {
+		logger.Error("failed to bind health listener", "addr", *healthAddr, "error", err)
 		os.Exit(1)
 	}
+	defer stop()
+	logger.Info("proctor (central) skeleton starting", "health-addr", addr.String())
+
+	// Block until interrupted; the real wiring lands in later work items.
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	<-ctx.Done()
+	logger.Info("proctor (central) skeleton shutting down")
 }
