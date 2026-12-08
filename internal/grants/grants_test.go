@@ -155,6 +155,8 @@ func TestConvertGrantMalformed(t *testing.T) {
 			"ttl": "15m", "requestedBy": "a", "reason": "why", "approvedBy": "   ",
 			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
 		}), "2026-01-01T00:00:00Z")},
+		{"missing namespace", withCreated(grantCR("", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
+		{"blank namespace", withCreated(grantCR("   ", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

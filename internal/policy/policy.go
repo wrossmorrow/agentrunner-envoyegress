@@ -126,26 +126,38 @@ func (p *Policy) Evaluate(host string) Decision {
 }
 
 // NormalizeHost lowercases and trims a hostname, rejecting anything that is
-// not a plausible DNS hostname. It is fail-closed: when in doubt, invalid.
+// not a plausible DNS hostname (RFC 1035/1123 labels: 1..63 chars of
+// [a-z0-9-], no leading or trailing hyphen per label, total <= 253). It is
+// fail-closed: when in doubt, invalid.
 func NormalizeHost(host string) (string, bool) {
 	h := strings.ToLower(strings.TrimSpace(host))
 	h = strings.TrimSuffix(h, ".")
 	if h == "" || len(h) > 253 {
 		return "", false
 	}
-	prevDot := false
+	labelLen := 0
 	for i := 0; i < len(h); i++ {
 		c := h[i]
 		switch {
 		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
-			prevDot = false
-		case c == '-' && !prevDot && i > 0:
-			// hyphen not first char of the whole name or of a label
-		case c == '.':
-			if i == 0 || i == len(h)-1 || prevDot {
+			labelLen++
+			if labelLen > 63 {
 				return "", false
 			}
-			prevDot = true
+		case c == '-':
+			// hyphen cannot start or end a label
+			if labelLen == 0 || i == len(h)-1 || h[i+1] == '.' {
+				return "", false
+			}
+			labelLen++
+			if labelLen > 63 {
+				return "", false
+			}
+		case c == '.':
+			if labelLen == 0 || i == len(h)-1 {
+				return "", false
+			}
+			labelLen = 0
 		default:
 			return "", false
 		}

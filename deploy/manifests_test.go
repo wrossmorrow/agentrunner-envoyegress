@@ -444,6 +444,39 @@ func parseSNIserverNames(t *testing.T, bootstrap string) map[string]bool {
 	return nil
 }
 
+// expectedSNIServerNames builds the expected Envoy SNI server_names set from
+// the decision-point --allow entries: policy wildcards ("*.example.com") also
+// match the apex, whereas Envoy server_names wildcards do not, so each
+// "*.name" entry adds an explicit apex "name".
+func expectedSNIServerNames(allow map[string]bool) map[string]bool {
+	expected := map[string]bool{}
+	for entry := range allow {
+		expected[entry] = true
+		if strings.HasPrefix(entry, "*.") {
+			expected[strings.TrimPrefix(entry, "*.")] = true
+		}
+	}
+	return expected
+}
+
+func TestExpectedSNIServerNames(t *testing.T) {
+	got := expectedSNIServerNames(map[string]bool{
+		"pypi.org":      true,
+		"*.example.com": true,
+	})
+	for _, want := range []string{"pypi.org", "*.example.com", "example.com"} {
+		if !got[want] {
+			t.Errorf("expectedSNIServerNames missing %q", want)
+		}
+	}
+	if got[".example.com"] {
+		t.Error("expectedSNIServerNames produced leading-dot \".example.com\" instead of apex \"example.com\"")
+	}
+	if len(got) != 3 {
+		t.Errorf("expectedSNIServerNames len = %d, want 3 (%v)", len(got), got)
+	}
+}
+
 // TestAllowListMirrorsBootstrapSNI enforces the bootstrap header's
 // requirement that the SNI passthrough chain mirrors the decision-point's
 // --allow list: an allowlisted name missing from server_names dies in the
@@ -459,13 +492,7 @@ func TestAllowListMirrorsBootstrapSNI(t *testing.T) {
 	allow := parseAllowFlags(t, dp)
 	sni := parseSNIserverNames(t, bs)
 
-	expected := map[string]bool{}
-	for entry := range allow {
-		expected[entry] = true
-		if strings.HasPrefix(entry, "*.") {
-			expected[strings.TrimPrefix(entry, "*")] = true
-		}
-	}
+	expected := expectedSNIServerNames(allow)
 
 	for entry := range expected {
 		if !sni[entry] {

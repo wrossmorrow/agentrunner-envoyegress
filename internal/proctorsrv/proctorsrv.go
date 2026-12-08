@@ -249,8 +249,10 @@ func (e *EgressProcessor) ErrorHandler(_ *extproc.RequestContext, phase int, err
 func (e *EgressProcessor) Close(int32) error { return nil }
 
 // stripPort removes a trailing :port (e.g. a CONNECT :authority of
-// host:443). IPv6 literals in brackets are kept as-is; policy normalization
-// rejects them, which fails closed.
+// host:443) when the suffix is a valid TCP port (1..65535). Non-numeric or
+// out-of-range suffixes are left intact so policy normalization rejects them
+// as EGRESS_HOST_INVALID (fail closed). IPv6 literals in brackets are kept
+// as-is; policy normalization rejects them, which fails closed.
 func stripPort(hostPort string) string {
 	if strings.HasPrefix(hostPort, "[") {
 		if i := strings.Index(hostPort, "]"); i >= 0 {
@@ -258,8 +260,23 @@ func stripPort(hostPort string) string {
 		}
 		return hostPort
 	}
-	if i := strings.LastIndex(hostPort, ":"); i >= 0 {
+	if i := strings.LastIndex(hostPort, ":"); i >= 0 && isValidPort(hostPort[i+1:]) {
 		return hostPort[:i]
 	}
 	return hostPort
+}
+
+func isValidPort(s string) bool {
+	if s == "" || len(s) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n >= 1 && n <= 65535
 }

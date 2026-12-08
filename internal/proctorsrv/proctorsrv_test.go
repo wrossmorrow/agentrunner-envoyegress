@@ -171,9 +171,16 @@ func TestHostExtraction(t *testing.T) {
 		cases := map[string]string{
 			"pypi.org":          "pypi.org",
 			"pypi.org:443":      "pypi.org",
+			"pypi.org:65535":    "pypi.org",
 			"host":              "host",
 			"[::1]:443":         "[::1]",
 			"pypi.org:443:8443": "pypi.org:443",
+			"pypi.org:notaport": "pypi.org:notaport",
+			"pypi.org:":         "pypi.org:",
+			"pypi.org:0":        "pypi.org:0",
+			"pypi.org:65536":    "pypi.org:65536",
+			"pypi.org:+443":     "pypi.org:+443",
+			"pypi.org:-1":       "pypi.org:-1",
 		}
 		for in, want := range cases {
 			if got := stripPort(in); got != want {
@@ -192,6 +199,10 @@ func TestHostExtraction(t *testing.T) {
 		{"authority-upper-case-and-port", []*corev3.HeaderValue{hdr(":authority", "PYPI.ORG:443")}, true},
 		{"authority-beats-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org"), hdr("host", "other.example")}, true},
 		{"authority-not-fallback-to-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org.evil"), hdr("host", "pypi.org")}, false},
+		{"authority-non-numeric-port-denied", []*corev3.HeaderValue{hdr(":authority", "pypi.org:notaport")}, false},
+		{"authority-zero-port-denied", []*corev3.HeaderValue{hdr(":authority", "pypi.org:0")}, false},
+		{"authority-oversize-port-denied", []*corev3.HeaderValue{hdr(":authority", "pypi.org:70000")}, false},
+		{"authority-empty-port-denied", []*corev3.HeaderValue{hdr(":authority", "pypi.org:")}, false},
 		{"host-fallback", []*corev3.HeaderValue{hdr("host", "pypi.org")}, true},
 		{"host-fallback-with-port", []*corev3.HeaderValue{hdr("host", "pypi.org:443")}, true},
 		{"host-fallback-with-port-denied", []*corev3.HeaderValue{hdr("host", "evil.example.org:443")}, false},
