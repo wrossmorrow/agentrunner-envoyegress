@@ -509,6 +509,12 @@ func (c *CommentIntake) record(ctx context.Context, repo string, cm IssueComment
 // duplicate CR is the failure mode to avoid and a stale record is reaped by
 // the reaper.
 //
+// A denied covering record outranks any other covering record in the reply
+// (issue #48 review): names sort deterministically, so a pending/approved
+// sibling could otherwise suppress the deny-specific copy and tell the agent
+// a human will still review a tuple a denial covers. No CR is committed
+// either way — this only fixes which reply the agent sees.
+//
 // It lists every CR in the namespace, not just comment-intake ones: an
 // admin-written or escalation CR covering the same {host, namespace, scope}
 // is exactly the "already requested/approved" case the contract asks for.
@@ -522,14 +528,16 @@ func (c *CommentIntake) findCovering(ctx context.Context, host string) (*unstruc
 		if obj == nil || !coversRequest(obj, host, c.serviceAccount) {
 			continue
 		}
-		if !IsDenied(obj) {
-			// Denied records are exempt from the lapse skip: a denial is
-			// terminal, not a stale record, and stays covering however old it
-			// is (issue #48). Skipping one here would re-open the denied tuple
-			// via a fresh pending CR as soon as its TTL passed.
-			if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
-				continue // lapsed: a new request is legitimate
-			}
+		if IsDenied(obj) {
+			// Denied records are exempt from the lapse skip (a denial is
+			// terminal, not a stale record, issue #48) and outrank other
+			// covering records (issue #48 review): return it immediately so a
+			// pending/approved sibling that sorts ahead in list order cannot
+			// suppress the deny-specific reply.
+			return obj, nil
+		}
+		if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
+			continue // lapsed: a new request is legitimate
 		}
 		if first == nil {
 			first = obj

@@ -554,6 +554,43 @@ func TestPollOnceDeniedCoveringDifferentNameBlocksReopen(t *testing.T) {
 	}
 }
 
+// Denials outrank other covering records in the reply (issue #48 review):
+// findCovering lists the whole namespace and names sort deterministically —
+// "egress-esc-*" sorts ahead of the comment path's "egress-req-*" — so a
+// pending/approved sibling would otherwise be returned first and suppress
+// the deny-specific reply. A covering denial must win the reply even when a
+// live pending record for the same tuple sorts ahead of it.
+func TestPollOnceCoveringDenialOutranksPendingSibling(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	deniedName := requestCRName("api.example.com", "ns", "builder") // egress-req-* sorts after egress-esc-*
+	pendingName := "egress-esc-pendingcovering"                     // sorts ahead of the denial
+	store.seed(pendingCR("ns", pendingName, "api.example.com", "24h", metav1.NewTime(now.Add(-time.Minute))))
+	store.seed(deniedCR("ns", deniedName, "api.example.com", "24h", metav1.NewTime(now.Add(-time.Minute))))
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "retrying a request under a pending sibling")}}
+	ci := NewCommentIntake(store, gh, "ns", nil,
+		WithRequestServiceAccount("builder"), testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	// Nothing committed and nothing mutated: the reply is the only outcome.
+	if store.count() != 2 {
+		t.Fatalf("store has %d CRs, want the original 2 untouched", store.count())
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("replies = %+v, want exactly one", gh.replies)
+	}
+	body := gh.replies[0].body
+	if !strings.Contains(body, "denied") {
+		t.Errorf("reply = %q, want the deny-specific copy (a denial covers the tuple)", body)
+	}
+	if strings.Contains(body, "already pending") || strings.Contains(body, "recorded as pending") {
+		t.Errorf("reply = %q, must not let a pending sibling suppress the denial reply", body)
+	}
+}
+
 // TestPollOnceLapsedCollisionKeepsConcurrentChange guards the replacement
 // delete: if the lapsed CR changes concurrently (here: an approval commits
 // between the intake's read and its delete), the resourceVersion

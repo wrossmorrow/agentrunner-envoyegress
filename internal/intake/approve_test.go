@@ -225,6 +225,116 @@ func TestApproveRefusesDenied(t *testing.T) {
 	}
 }
 
+// Cross-door denial gate (issue #48 review): a terminal denial recorded
+// under a different name for the same tuple — e.g. an /egress-request
+// egress-req-* denial while a pending escalation egress-esc-* still sits
+// open — must refuse the approval and leave the denial untouched. Approving
+// the sibling would re-open the denied tuple with an enforceable grant.
+func TestApproveRefusesCoveringDeniedSibling(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	escName := escalationCRName("api.example.com", "agents", "builder")
+	reqName := requestCRName("api.example.com", "agents", "builder")
+	store.seed(pendingCR("agents", escName, "api.example.com", "24h", metav1.NewTime(base)))
+	store.seed(deniedCR("agents", reqName, "api.example.com", "24h", metav1.NewTime(base)))
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	_, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: escName, ApprovedBy: "admin-1", TTL: time.Hour,
+	})
+	if !errors.Is(err, ErrDeniedByCovering) {
+		t.Fatalf("err = %v, want ErrDeniedByCovering", err)
+	}
+	if !errors.Is(err, ErrDenied) {
+		t.Errorf("ErrDeniedByCovering must satisfy errors.Is(ErrDenied), got %v", err)
+	}
+	// The covering denial is untouched, and the target CR is not written to.
+	denied, err := store.Get(context.Background(), "agents", reqName)
+	if err != nil {
+		t.Fatalf("the covering denial must survive: %v", err)
+	}
+	if !IsDenied(denied) {
+		t.Fatal("the covering denial must not be mutated")
+	}
+	if store.updates != 0 {
+		t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+	}
+	target, _ := store.Get(context.Background(), "agents", escName)
+	if !IsPending(target) {
+		t.Fatal("the target CR must stay pending after a refused approval")
+	}
+}
+
+// Wildcard direction: a "*.example.com" denial covers an "api.example.com"
+// approval target for the same scope (coversRequest matching, same as the
+// intake doors).
+func TestApproveRefusesCoveringWildcardDenial(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", "target", "api.example.com", "24h", metav1.NewTime(base)))
+	store.seed(deniedCR("agents", "wildcard-denial", "*.example.com", "24h", metav1.NewTime(base)))
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	_, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "target", ApprovedBy: "admin-1", TTL: time.Hour,
+	})
+	if !errors.Is(err, ErrDeniedByCovering) {
+		t.Fatalf("err = %v, want ErrDeniedByCovering (a wildcard denial covers the subdomain target)", err)
+	}
+	if store.updates != 0 {
+		t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+	}
+}
+
+// A denial for a different tuple (different host, not covering; different
+// serviceAccount scope) must not block an unrelated approval.
+func TestApproveUnrelatedDenialDoesNotBlock(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", "target", "api.example.com", "24h", metav1.NewTime(base)))
+	// Different host, no wildcard: does not cover api.example.com.
+	store.seed(deniedCR("agents", "other-host", "db.example.com", "24h", metav1.NewTime(base)))
+	// Same host but a different ServiceAccount scope: not the same tuple.
+	crossSA := deniedCR("agents", "other-sa", "api.example.com", "24h", metav1.NewTime(base))
+	_ = unstructured.SetNestedField(crossSA.Object, "runner", "spec", "scope", "serviceAccount")
+	store.seed(crossSA)
+
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+	ref, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "target", ApprovedBy: "admin-1", TTL: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("an unrelated denial must not block the approval: %v", err)
+	}
+	if ref != "agents/target" {
+		t.Errorf("ref = %q", ref)
+	}
+}
+
+// Fail closed: an undecidable covering scan (List failure) refuses the
+// approval — a tuple that cannot be checked must not be approved, consistent
+// with the repo's fail-closed enforcement posture.
+func TestApproveCoveringScanFailureFailsClosed(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", "target", "api.example.com", "24h", metav1.NewTime(base)))
+	store.failList = errors.New("api server unreachable")
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	if _, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "target", ApprovedBy: "admin-1", TTL: time.Hour,
+	}); err == nil {
+		t.Fatal("a List failure must refuse the approval (fail closed)")
+	}
+	if store.updates != 0 {
+		t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+	}
+	obj, _ := store.Get(context.Background(), "agents", "target")
+	if !IsPending(obj) {
+		t.Fatal("a failed scan must leave the CR pending")
+	}
+}
+
 func TestApproveLapsed(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store := newFakeStore()

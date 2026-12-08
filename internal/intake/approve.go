@@ -80,6 +80,17 @@ var ErrNotPending = errors.New("intake: CR is not a pending escalation")
 // denial is deleting the CR (an operator action).
 var ErrDenied = errors.New("intake: escalation was denied; denials are terminal (delete the CR to re-open)")
 
+// ErrDeniedByCovering is returned when a terminal denial recorded under a
+// DIFFERENT name for the same {host, namespace, serviceAccount} covers the
+// approval target (issue #48 review). Tuple state is not unique per intake
+// door: an agent can hold a pending escalation (egress-esc-*) while its
+// /egress-request record (egress-req-*) sits denied — approving the sibling
+// would re-open the denied tuple with an enforceable grant and no operator
+// action, defeating the "denied stays denied until the record is deleted"
+// invariant. The covering denial must be deleted to re-open the tuple.
+// Wraps ErrDenied, so callers checking for terminal denials still match.
+var ErrDeniedByCovering = fmt.Errorf("%w (covering denial under another name)", ErrDenied)
+
 // ErrLapsed is returned when the pending escalation's TTL has lapsed: a
 // lapsed escalation must be re-escalated, not approved retroactively.
 var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
@@ -150,6 +161,19 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		// escalation (denied CRs carry no approvedBy, so they would
 		// otherwise pass the IsPending gate below).
 		return "", fmt.Errorf("%w: %s", ErrDenied, Ref(obj))
+	}
+	// Cross-door denied scan (issue #48 review): a terminal denial recorded
+	// under a different name for the same tuple (e.g. an /egress-request
+	// egress-req-* denial while this pending escalation egress-esc-* still
+	// sits open) blocks approval too — approving the sibling would silently
+	// re-open a denied tuple. Fail closed: an undecidable scan (List error)
+	// refuses the approval, consistent with the repo's fail-closed posture.
+	cover, cerr := a.findCoveringDenied(ctx, obj)
+	if cerr != nil {
+		return "", cerr
+	}
+	if cover != nil {
+		return "", fmt.Errorf("%w: %s covers %s; an operator must delete the covering denial to re-open", ErrDeniedByCovering, Ref(cover), Ref(obj))
 	}
 	if !IsPending(obj) {
 		return "", fmt.Errorf("%w: %s", ErrAlreadyApproved, Ref(obj))
@@ -256,6 +280,43 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 			slog.String("ref", Ref(updated)), slog.String("error", nerr.Error()))
 	}
 	return Ref(updated), nil
+}
+
+// findCoveringDenied scans the target's namespace for a terminal denied CR
+// recorded under a different name whose host patterns cover any of the
+// approval target's hosts within the target's serviceAccount scope — the
+// cross-door form of the denial gate in Approve (issue #48 review). Matching
+// reuses coversRequest, so a "*.example.com" denial covers an
+// "api.example.com" approval target; only the target CR's own name is
+// excluded (its own denial is refused earlier, at the IsDenied gate). A List
+// error is returned as-is: the caller fails closed — an undecidable tuple
+// must not approve.
+func (a *Approver) findCoveringDenied(ctx context.Context, target *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	objs, err := a.store.List(ctx, target.GetNamespace(), "")
+	if err != nil {
+		return nil, fmt.Errorf("scan for covering denied CR for %s: %w", Ref(target), err)
+	}
+	agentJustifiable, ajErr := hostList(target, "agentJustifiable")
+	if ajErr != nil {
+		return nil, ajErr
+	}
+	adminOnly, aoErr := hostList(target, "adminOnly")
+	if aoErr != nil {
+		return nil, aoErr
+	}
+	hosts := append(append([]string{}, agentJustifiable...), adminOnly...)
+	sa, _, _ := unstructured.NestedString(target.Object, "spec", "scope", "serviceAccount")
+	for _, obj := range objs {
+		if obj == nil || obj.GetName() == target.GetName() || !IsDenied(obj) {
+			continue
+		}
+		for _, h := range hosts {
+			if coversRequest(obj, h, sa) {
+				return obj, nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 // hostList reads one of the spec.hosts lists, failing closed on a mistyped
