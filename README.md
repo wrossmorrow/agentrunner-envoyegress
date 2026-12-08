@@ -6,7 +6,8 @@ enforces a static, fail-closed allowlist for egress traffic from agent pods.
 - `internal/policy` — decision core (static allowlist, `Evaluate`, `DenyBody`).
 - `internal/proctor` — pure decision core (static allowlist plus time-bounded EgressGrants; no gRPC imports).
 - `internal/proctorsrv` — `extproc.RequestProcessor` implementation over the policy.
-- `cmd/proctor` — the proctor binary (`--allow` repeatable, `--server-options`,
+- `cmd/decision-point` — the ext_proc server binary, the decision-point role
+  per `docs/ARCHITECTURE.md` (`--allow` repeatable, `--server-options`,
   `--namespace`/`--service-account` caller stub). Empty allowlist ⇒ deny-all.
 - `deploy/envoy/proctor-bootstrap.yaml` — Envoy bootstrap ConfigMap template.
 - `docs/CONFORMANCE.md` — SDK/Envoy version pins (by reference to the SDK's

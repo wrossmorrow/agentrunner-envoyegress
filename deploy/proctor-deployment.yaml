@@ -1,13 +1,26 @@
-# Proctor Deployment. The image ships the ext_proc server once that work item
-# lands; until then the Deployment is declarative scaffolding reviewed with
-# the rest of deploy/.
+# Decision-point Deployment. The image ships the ext_proc server
+# (cmd/decision-point) that this Deployment launches; the manifests are
+# reviewed with the rest of deploy/.
 #
-# Service account token: projected (not automounted). The token the proctor
-# uses to reach the Kubernetes API keeps the cluster's default API audience so
-# grant watch + TokenReview work; "agentrunner-envoyegress" is the audience
-# Envoy sidecars put in THEIR projected tokens, which the proctor verifies via
-# TokenReview (fail closed on verification error). If your cluster runs a
-# non-default kube-apiserver audience, set spec.audience below accordingly.
+# The binary serves the ext_proc gRPC endpoint plus the standard gRPC
+# health service (grpc.health.v1.Health, registered by envoy-extproc-sdk-go)
+# on 50051 (matching deploy/envoy/proctor-bootstrap.yaml), and an HTTP
+# /metrics listener on :9090 (SDK default) that is deliberately not declared
+# in containerPorts, not behind the Service, and not admitted by the
+# NetworkPolicy. The binary also serves HTTP /healthz on :8080 (--health-addr)
+# but that listener is deliberately left unexposed/unadmitted as well, so the
+# readiness probe is a native kubelet grpc probe against the 50051 listener:
+# it gates pod Ready on SERVING, so Envoy (failure_mode_allow: false) never
+# routes to a pod whose ext_proc listener is not up yet. No liveness probe: the SDK already
+# drains gracefully on SIGTERM via the health service (MarkUnready → drain →
+# stop), and a liveness probe racing that drain adds risk without covering a
+# failure mode the readiness gate misses.
+#
+# Service account token: projected (not automounted) for the future grant
+# watch (informer → GrantSource wiring lands in cmd/decision-point per
+# docs/ARCHITECTURE.md). The token keeps the cluster's default API audience
+# so grant watch works; "agentrunner-envoyegress" is the audience Envoy
+# sidecars put in THEIR projected tokens.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,14 +53,31 @@ spec:
           image: ghcr.io/wrossmorrow/agentrunner-envoyegress:v0.0.0
           imagePullPolicy: IfNotPresent
           args:
-            - --audience=agentrunner-envoyegress
+            # Flags implemented by cmd/decision-point. The --allow list must
+            # mirror the bootstrap's baked SNI fallback list (apex entries
+            # included). Replace with the hosts your runners need; an empty
+            # allowlist denies everything (fail closed). Further flags:
+            # --server-options (extproc server options YAML), --namespace and
+            # --service-account (caller identity stubs).
+            - --allow=pypi.org
+            - --allow=internal.example.com
+            - --allow=*.internal.example.com
           ports:
             - name: grpc-extproc
-              containerPort: 8443
+              containerPort: 50051
               protocol: TCP
-            - name: health
-              containerPort: 8080
-              protocol: TCP
+          # Native gRPC readiness on the ext_proc listener: the SDK registers
+          # grpc.health.v1.Health there (SERVING once listening, NOT_SERVING
+          # on SIGTERM before draining), so no HTTP endpoint is involved.
+          # GRPCAction.port must be numeric — kubelet/api-server never resolve
+          # port names for grpc probes (named ports are only valid for
+          # httpGet/tcpSocket/Service targetPort).
+          readinessProbe:
+            grpc:
+              port: 50051
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -60,18 +90,6 @@ spec:
             limits:
               cpu: 500m
               memory: 128Mi
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 2
-            periodSeconds: 10
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 10
-            periodSeconds: 20
           volumeMounts:
             - name: kube-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
