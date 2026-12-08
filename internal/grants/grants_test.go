@@ -116,6 +116,33 @@ func TestConvertGrantMalformed(t *testing.T) {
 			"ttl": "15m", "requestedBy": "a", "reason": "why",
 			"hosts": map[string]any{"agentJustifiable": []any{"not a host!"}},
 		}), "2026-01-01T00:00:00Z")},
+		// Malformed nested fields must be rejected, not silently dropped:
+		// dropping scope.serviceAccount would widen the grant to a
+		// whole-namespace wildcard, and dropping a hosts list would
+		// silently alter the host set.
+		{"scope not an object", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
+			"scope": "builder",
+		}), "2026-01-01T00:00:00Z")},
+		{"serviceAccount not a string", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
+			"scope": map[string]any{"serviceAccount": 42},
+		}), "2026-01-01T00:00:00Z")},
+		{"serviceAccount null", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
+			"scope": map[string]any{"serviceAccount": nil},
+		}), "2026-01-01T00:00:00Z")},
+		{"agentJustifiable not a list", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"agentJustifiable": "pypi.org"},
+		}), "2026-01-01T00:00:00Z")},
+		{"adminOnly mistyped element", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"adminOnly": []any{42}},
+		}), "2026-01-01T00:00:00Z")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

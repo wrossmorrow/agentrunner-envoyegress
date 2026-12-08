@@ -132,12 +132,24 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 		return proctor.EgressGrant{}, errors.New("grants: metadata.creationTimestamp missing; expiry (creationTimestamp + TTL) is not computable")
 	}
 
-	var hosts []string
-	hosts, _, _ = unstructured.NestedStringSlice(u.Object, "spec", "hosts", "agentJustifiable")
-	adminOnly, _, _ := unstructured.NestedStringSlice(u.Object, "spec", "hosts", "adminOnly")
-	hosts = append(hosts, adminOnly...)
+	// A mistyped or mistyped-intermediate nested field errors here; treat any
+	// such error as a conversion failure so a malformed CR is skipped, never
+	// accepted with a widened scope (e.g. an unparseable serviceAccount must
+	// not degrade to the empty-string namespace wildcard).
+	agentJustifiable, _, ajErr := unstructured.NestedStringSlice(u.Object, "spec", "hosts", "agentJustifiable")
+	if ajErr != nil {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.hosts.agentJustifiable: %w", ajErr)
+	}
+	adminOnly, _, aoErr := unstructured.NestedStringSlice(u.Object, "spec", "hosts", "adminOnly")
+	if aoErr != nil {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.hosts.adminOnly: %w", aoErr)
+	}
+	hosts := append(append([]string{}, agentJustifiable...), adminOnly...)
 
-	serviceAccount, _, _ := unstructured.NestedString(u.Object, "spec", "scope", "serviceAccount")
+	serviceAccount, _, saErr := unstructured.NestedString(u.Object, "spec", "scope", "serviceAccount")
+	if saErr != nil {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.scope.serviceAccount: %w", saErr)
+	}
 	justification, _, _ := unstructured.NestedString(u.Object, "spec", "reason")
 	requestedBy, _, _ := unstructured.NestedString(u.Object, "spec", "requestedBy")
 	approvedBy, _, _ := unstructured.NestedString(u.Object, "spec", "approvedBy")
