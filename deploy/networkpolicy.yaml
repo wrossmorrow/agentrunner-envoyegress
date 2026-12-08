@@ -1,0 +1,61 @@
+# NetworkPolicy for the proctor. Defense in depth around caller identity:
+#
+#   - Ingress: only pods labeled agentrunner.dev/role=envoy-sidecar in runner
+#     namespaces labeled agentrunner.dev/egress=enabled may reach the ext_proc
+#     port (8443). Label the runner namespaces/namespace with
+#     agentrunner.dev/egress=enabled when the agentrunner envoyEgress render
+#     enables the envoy backend.
+#   - Request authentication is NOT the NetworkPolicy: Envoy sidecars present
+#     projected ServiceAccount tokens with audience "agentrunner-envoyegress",
+#     and the proctor verifies them via TokenReview. TokenReview errors fail
+#     closed (deny); the NetworkPolicy only narrows who may even try.
+#   - Egress: DNS plus the Kubernetes API server only (grant watch +
+#     TokenReview). Replace the API server ipBlock below with your cluster's
+#     control-plane/API load-balancer CIDR before applying.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agentrunner-envoyegress-proctor
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: agentrunner-envoyegress
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+      from:
+        - namespaceSelector:
+            matchLabels:
+              agentrunner.dev/egress: enabled
+          podSelector:
+            matchLabels:
+              agentrunner.dev/role: envoy-sidecar
+  egress:
+    # DNS (kube-dns / CoreDNS pods in kube-system).
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+    # Kubernetes API server: EgressGrant watch + TokenReview.
+    # TODO(cluster-ops): set this to the actual API server CIDR.
+    - ports:
+        - protocol: TCP
+          port: 443
+      to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
