@@ -74,10 +74,16 @@ func NewPolicy(allowlist []string) *Policy {
 			entry = entry[2:]
 		}
 		entry = normalize(entry)
-		if entry == "" || seen[entry] {
+		// Dedup key must distinguish an exact entry from a wildcard entry for
+		// the same domain, or the second one is silently dropped.
+		key := entry
+		if wildcard {
+			key = "*." + entry
+		}
+		if entry == "" || seen[key] {
 			continue
 		}
-		seen[entry] = true
+		seen[key] = true
 		if wildcard {
 			p.suffix = append(p.suffix, "."+entry)
 			p.exact[entry] = struct{}{} // apex

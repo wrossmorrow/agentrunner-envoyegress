@@ -48,6 +48,22 @@ func TestNewPolicyEvaluate(t *testing.T) {
 	}
 }
 
+// Regression: an exact entry and a wildcard entry for the same domain must
+// not dedup into each other, in either order.
+func TestExactAndWildcardSameDomain(t *testing.T) {
+	for _, allowlist := range [][]string{
+		{"example.com", "*.example.com"},
+		{"*.example.com", "example.com"},
+	} {
+		p := NewPolicy(allowlist)
+		for _, host := range []string{"example.com", "a.example.com", "a.b.example.com"} {
+			if d := p.Evaluate(host); !d.Allowed {
+				t.Errorf("NewPolicy(%v).Evaluate(%q) = denied (%s), want allowed", allowlist, host, d.Reason)
+			}
+		}
+	}
+}
+
 func TestEmptyPolicyDeniesEverything(t *testing.T) {
 	p := NewPolicy(nil)
 	for _, h := range []string{"api.github.com", "example.com", "x"} {
