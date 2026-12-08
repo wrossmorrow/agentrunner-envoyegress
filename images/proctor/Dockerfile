@@ -11,6 +11,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY internal/ internal/
 COPY cmd/ cmd/
+COPY gen/ gen/
 RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
     go build -trimpath -ldflags="-s -w" -o /out/proctor ./cmd/proctor
 
