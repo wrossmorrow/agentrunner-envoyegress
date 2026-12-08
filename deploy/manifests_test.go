@@ -31,9 +31,9 @@
 //     issue #40 (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy):
 //     parsed offline into bootstrapv3.Bootstrap with protojson so `just
 //     check` catches Envoy proto typos without docker, with filter order,
-//     route matchers, and the dns_cache_config name shared between the
-//     dynamic_forward_proxy HTTP filter and its cluster (envoy --mode
-//     validate does not catch a cache-name mismatch),
+//     route matchers, and the dns_cache_config shared (full proto equality)
+//     between the dynamic_forward_proxy HTTP filter and its cluster —
+//     `envoy --mode validate` does not catch a cache-config mismatch),
 //   - the NetworkPolicy admits 8443 ingress to the central proctor (its
 //     escalation gRPC surface, deny-only until mTLS) and restricts egress to
 //     DNS + the Kubernetes API
@@ -508,9 +508,11 @@ func clusterByName(t *testing.T, bs *bootstrapv3.Bootstrap, name string) *cluste
 // tls_inspector/SNI server_names passthrough, no ORIGINAL_DST), CONNECT
 // enabled, ext_proc ordered strictly before dynamic_forward_proxy with
 // router terminal, both routes targeting dynamic_forward_proxy_cluster
-// (connect_matcher first for HTTPS tunnels), and the dns_cache_config.name
-// shared between the dynamic_forward_proxy HTTP filter and its cluster —
-// `envoy --mode validate` does not catch a cache-name mismatch.
+// (connect_matcher first for HTTPS tunnels), and the dns_cache_config
+// identical (full proto equality, not just the name) between the
+// dynamic_forward_proxy HTTP filter and its cluster — same-name caches are
+// shared and Envoy refuses to load the config when their settings differ,
+// and `envoy --mode validate` does not catch it.
 func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 	bs := loadBootstrap(t)
 
@@ -583,20 +585,26 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 		t.Errorf("ext_proc metadata_options.receiving_namespaces.untyped must admit the %q namespace, got %v", "egress", ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped())
 	}
 
-	// dns_cache_config.name must match between the HTTP filter and the
-	// dynamic_forward_proxy cluster (envoy --mode validate does not catch a
-	// mismatch — the two would silently use separate caches).
+	// dns_cache_config must be identical between the HTTP filter and the
+	// dynamic_forward_proxy cluster: same-name DnsCacheConfig instances are
+	// shared, and Envoy refuses to load the config if the settings differ
+	// (and `envoy --mode validate` does not catch it). Compare the full
+	// protos, not just the name — a drifted field (e.g. dns_lookup_family
+	// left at its AUTO default on one side) would otherwise slip through.
 	fc := &dfpfilter.FilterConfig{}
 	unpackAny(t, "dynamic_forward_proxy filter", httpFilter(t, hcm, "envoy.filters.http.dynamic_forward_proxy").GetTypedConfig(), fc)
-	filterCacheName := fc.GetDnsCacheConfig().GetName()
 	dfc := clusterByName(t, bs, "dynamic_forward_proxy_cluster")
 	cc := &dfpcluster.ClusterConfig{}
 	unpackAny(t, "dynamic_forward_proxy cluster", dfc.GetClusterType().GetTypedConfig(), cc)
-	clusterCacheName := cc.GetDnsCacheConfig().GetName()
-	if filterCacheName == "" || filterCacheName != clusterCacheName {
-		t.Errorf("dns_cache_config.name mismatch: filter=%q cluster=%q (must be identical and non-empty)", filterCacheName, clusterCacheName)
+	filterCache := fc.GetDnsCacheConfig()
+	clusterCache := cc.GetDnsCacheConfig()
+	if filterCache.GetName() == "" {
+		t.Error("dns_cache_config.name must be non-empty")
 	}
-	if got := cc.GetDnsCacheConfig().GetDnsLookupFamily(); got != clusterv3.Cluster_V4_ONLY {
+	if !proto.Equal(filterCache, clusterCache) {
+		t.Errorf("dns_cache_config differs between the filter (%+v) and the cluster (%+v): same-name caches must have identical settings or Envoy fails to load the config", filterCache, clusterCache)
+	}
+	if got := clusterCache.GetDnsLookupFamily(); got != clusterv3.Cluster_V4_ONLY {
 		t.Errorf("dynamic forward proxy dns_lookup_family = %v, want V4_ONLY", got)
 	}
 

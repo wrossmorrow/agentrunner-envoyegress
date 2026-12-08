@@ -171,11 +171,18 @@ data:
                       - name: envoy.filters.http.dynamic_forward_proxy
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
-                          # INVARIANT: this name must match
-                          # dynamic_forward_proxy_cluster's dns_cache_config.name
-                          # above (see the comment on that cluster).
+                          # INVARIANT: this dns_cache_config must match
+                          # dynamic_forward_proxy_cluster's
+                          # dns_cache_config above (see the comment on that
+                          # cluster): same-name DnsCacheConfig instances are
+                          # shared, and Envoy fails to load the config if the
+                          # settings differ. dns_lookup_family: V4_ONLY here
+                          # is therefore mandatory, not redundant — the
+                          # filter-side default (AUTO) would either be
+                          # rejected or silently widen resolution to AAAA.
                           dns_cache_config:
                             name: egress-dns-cache
+                            dns_lookup_family: V4_ONLY
                       - name: envoy.filters.http.router
                         typed_config:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
