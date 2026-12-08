@@ -56,8 +56,11 @@ system, not a binary.
     needs per-request identity proof.
 - **Proctor owns writes** (admin path). Proctor RBAC to document: full
   CRUD + status write on EgressGrant, plus whatever recording escalations
-  requires (initially: log + metric only — do not invent a second CRD before
-  the notification workstream asks for one).
+  requires. Escalation intake uses the same commit flow as grants: the
+  intake server commits an `EgressGrant` CR in a pending state as the
+  durable record (no second CRD, no private record store), then emits log +
+  metric as the separately recorded notification (maintainer decision,
+  supersedes earlier "log + metric only" wording; issue #16).
 - **Envoy bootstrap bakes a minimal static fallback**, not the policy:
   - *What* to bake: the subset of hosts a runner needs to survive a
     proctor/API outage and still do basic CI — git host, container registry,
@@ -219,9 +222,10 @@ EgressGrant itself.
 - **Session B (grant lifecycle):** CR → informer → `GrantSource` → `Decider`
   wiring lands in **decision-point** (not proctor). New proto surface: one
   escalation RPC (e.g. `Resolve(host, ns, sa) → allow | deny | guidance`).
-  Pending-escalation recording: log + metric first, CR only if the
-  notification workstream needs durable state. Includes the admin-approval
-  workflow (pending escalation → approved CR, commit-then-notify ordering)
+  Pending-escalation recording commits an `EgressGrant` CR (pending state)
+  first, notification after (commit-then-notify); see issue #16. Includes
+  the admin-approval workflow (pending escalation → approved CR,
+  commit-then-notify ordering)
   and decides the `/egress-request` comment intake owner.
 - **Session C (agentrunner render + conventions):** the render contract
   above; the 403 body convention is ratified in
