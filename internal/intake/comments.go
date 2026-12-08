@@ -211,6 +211,14 @@ type CommentOutcome struct {
 	Err error
 }
 
+// pollCursor is the per-repo poll state: overlapping `since` windows plus a
+// monotonic ID high-water mark keep one comment from being handled twice
+// without an unbounded set of processed IDs.
+type pollCursor struct {
+	since  time.Time
+	lastID int64
+}
+
 // CommentIntake turns /egress-request comments into pending EgressGrant CRs.
 type CommentIntake struct {
 	store          Store
@@ -219,13 +227,15 @@ type CommentIntake struct {
 	namespace      string
 	serviceAccount string
 	now            func() time.Time
-	// since/lastID are the poll cursor: overlapping `since` windows plus a
-	// monotonic ID high-water mark keep one comment from being handled twice
-	// without an unbounded set of processed IDs. `since` is seeded to the
-	// boot time in NewCommentIntake, so the first List call after a restart
-	// never replays the repository's comment history (see there).
-	since  time.Time
-	lastID int64
+	// cursors holds one pollCursor per repo. Cursors must be per-repo: the
+	// `since` window and the comment-ID high-water mark are only meaningful
+	// within a single repository (comment IDs are global across GitHub, so a
+	// shared high-water mark would skip another repo's newer comments, and a
+	// shared `since` would drop the interval a second repo polled in the same
+	// tick). `since` is seeded to the boot time (see boot), so the first List
+	// for any repo after a restart never replays its comment history.
+	cursors map[string]*pollCursor
+	boot    time.Time
 }
 
 // CommentIntakeOption customizes a CommentIntake.
@@ -247,9 +257,9 @@ func WithCommentClock(now func() time.Time) CommentIntakeOption {
 // namespace is the Kubernetes namespace committed requests land in. A nil
 // logger falls back to slog.Default.
 //
-// The poll cursor is seeded to the boot time, so the first List call after a
-// (re)start passes a `since` and GitHub filters out the repo's earlier
-// comment history. Without this the zero cursor would replay every historical
+// Each repo's poll cursor is seeded to the boot time, so the first List call
+// for a repo after a (re)start passes a `since` and GitHub filters out that
+// repo's earlier comment history. Without this the zero cursor would replay every historical
 // comment on each rollout: stale replies on long-finished threads, and a
 // fresh pending CR committed in place of every lapsed record (including
 // lapsed approved ones), destroying approval provenance. The trade-off is
@@ -260,19 +270,20 @@ func NewCommentIntake(store Store, gh CommentClient, namespace string, logger *s
 	if logger == nil {
 		logger = slog.Default()
 	}
-	c := &CommentIntake{store: store, gh: gh, logger: logger, namespace: namespace, now: time.Now}
+	c := &CommentIntake{store: store, gh: gh, logger: logger, namespace: namespace, now: time.Now,
+		cursors: map[string]*pollCursor{}}
 	for _, opt := range opts {
 		opt(c)
 	}
-	// Seed the cursor to process start (cold-start guard). Last-write-wins is
-	// irrelevant here: nothing else initializes since.
-	c.since = c.now()
+	// Seed every repo's cursor to process start (cold-start guard): cursors
+	// are created lazily in PollOnce from c.boot.
+	c.boot = c.now()
 	return c
 }
 
-// PollOnce polls one repo once and handles every not-yet-seen comment. The
-// first poll after boot passes the boot-seeded cursor (see NewCommentIntake),
-// so pre-boot history is never replayed.
+// PollOnce polls one repo once and handles every not-yet-seen comment. Each
+// repo has its own cursor; the first poll after boot passes the boot-seeded
+// cursor (see NewCommentIntake), so pre-boot history is never replayed.
 //
 // Ordering is commit-then-notify per comment: the pending CR is committed
 // first, and only then is the reply comment posted. A reply failure is
@@ -286,16 +297,21 @@ func (c *CommentIntake) PollOnce(ctx context.Context, repo string) error {
 		return errors.New("intake: comment intake not wired")
 	}
 	start := c.now()
-	comments, err := c.gh.ListIssueComments(ctx, repo, c.since)
+	cur := c.cursors[repo]
+	if cur == nil {
+		cur = &pollCursor{since: c.boot}
+		c.cursors[repo] = cur
+	}
+	comments, err := c.gh.ListIssueComments(ctx, repo, cur.since)
 	if err != nil {
 		return fmt.Errorf("intake: list comments in %s: %w", repo, err)
 	}
 	sort.SliceStable(comments, func(i, j int) bool { return comments[i].ID < comments[j].ID })
 	for _, cm := range comments {
-		if cm.ID <= c.lastID {
+		if cm.ID <= cur.lastID {
 			continue // already handled in an earlier (overlapping) poll
 		}
-		c.lastID = cm.ID
+		cur.lastID = cm.ID
 		if _, err := ParseRequest(cm.Body); err != nil {
 			if errors.Is(err, ErrNotARequest) {
 				continue // not a request; never reply to ordinary conversation
@@ -309,7 +325,7 @@ func (c *CommentIntake) PollOnce(ctx context.Context, repo string) error {
 	// Back the cursor off one second: GitHub's `since` is exclusive and
 	// second-granular, so a comment created in the poll-start second would
 	// otherwise never be returned. The 1s overlap is deduplicated by lastID.
-	c.since = start.Add(-time.Second)
+	cur.since = start.Add(-time.Second)
 	return nil
 }
 
@@ -332,8 +348,10 @@ func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm Issue
 	if err != nil {
 		// Fail closed on the write, not on the answer: no CR is committed and
 		// the agent is told to retry rather than shown a false confirmation.
+		// This is a transient intake failure (the dedup lookup failed), not a
+		// policy decision, so the reply uses the retry-suggesting copy.
 		return CommentOutcome{Outcome: OutcomeRequestRejected, Err: err,
-			Reply: rejectionReply(fmt.Errorf("could not check existing requests: %w", err))}
+			Reply: commitFailedReply(fmt.Errorf("could not check existing requests: %w", err))}
 	}
 	if existing != nil {
 		return CommentOutcome{Outcome: OutcomeRequestExisting, Ref: Ref(existing),

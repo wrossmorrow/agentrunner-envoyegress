@@ -16,12 +16,18 @@ import (
 // listing (poll failure).
 type fakeGitHub struct {
 	comments []IssueComment
-	replies  []fakeReply
+	// byRepo, when non-nil, overrides comments per repo: ListIssueComments
+	// returns only the comments registered for the polled repo.
+	byRepo  map[string][]IssueComment
+	replies []fakeReply
 	// since records the cursor of the last poll (windows overlap by design).
-	since   time.Time
-	polls   int
-	failGet error
-	failPut error
+	since time.Time
+	// sinceByRepo records the `since` cursor per repo (per-repo cursors must
+	// never bleed into each other).
+	sinceByRepo map[string]time.Time
+	polls       int
+	failGet     error
+	failPut     error
 }
 
 type fakeReply struct {
@@ -30,14 +36,22 @@ type fakeReply struct {
 	body  string
 }
 
-func (f *fakeGitHub) ListIssueComments(_ context.Context, _ string, since time.Time) ([]IssueComment, error) {
+func (f *fakeGitHub) ListIssueComments(_ context.Context, repo string, since time.Time) ([]IssueComment, error) {
 	f.polls++
 	f.since = since
+	if f.sinceByRepo == nil {
+		f.sinceByRepo = map[string]time.Time{}
+	}
+	f.sinceByRepo[repo] = since
 	if f.failGet != nil {
 		return nil, f.failGet
 	}
+	comments := f.comments
+	if f.byRepo != nil {
+		comments = f.byRepo[repo]
+	}
 	var out []IssueComment
-	for _, c := range f.comments {
+	for _, c := range comments {
 		if !since.IsZero() && !c.CreatedAt.After(since) {
 			continue
 		}
@@ -523,6 +537,80 @@ func TestPollOnceCommitFailureRecordsError(t *testing.T) {
 	}
 	if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, "could not be recorded") {
 		t.Fatalf("replies = %+v, want one recording the commit failure", gh.replies)
+	}
+}
+
+// TestPollOnceCursorsArePerRepo guards the multi-repo fix: the poll cursor
+// (since window + ID high-water mark) is per-repo. With a shared cursor, repo
+// B's first poll in a tick inherits repo A's advanced `since` (dropping every
+// B comment created in the interval) and A's larger comment IDs would skip
+// B's returned comments via the high-water mark — silently losing every
+// request on every repo but the first.
+func TestPollOnceCursorsArePerRepo(t *testing.T) {
+	t.Parallel()
+	boot := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	// The clock advances between boot and the first tick: A's poll moves a
+	// shared cursor to now-1s, which is after both comments' creation times.
+	clock := boot
+	store := newFakeStore()
+	gh := &fakeGitHub{byRepo: map[string][]IssueComment{
+		"o/a": {{ID: 300, Body: Command + " a.example.com 1h first repo's request",
+			Author: "agent-runner", HTMLURL: "https://github.com/o/a/issues/1#issuecomment-300",
+			IssueNumber: 1, CreatedAt: boot.Add(10 * time.Second)}},
+		"o/b": {{ID: 100, Body: Command + " b.example.com 1h second repo's request",
+			Author: "agent-runner", HTMLURL: "https://github.com/o/b/issues/2#issuecomment-100",
+			IssueNumber: 2, CreatedAt: boot.Add(20 * time.Second)}},
+	}}
+	ci := NewCommentIntake(store, gh, "ns", nil, WithCommentClock(func() time.Time { return clock }))
+	clock = boot.Add(31 * time.Second)
+
+	for _, repo := range []string{"o/a", "o/b"} {
+		if err := ci.PollOnce(context.Background(), repo); err != nil {
+			t.Fatalf("PollOnce %s: %v", repo, err)
+		}
+	}
+	// B's cursor must start from the boot time, not from A's advanced one.
+	if got := gh.sinceByRepo["o/b"]; !got.Equal(boot) {
+		t.Errorf("o/b since = %v, want the boot-seeded cursor %v (shared cursor from o/a)", got, boot)
+	}
+	// Both comments are handled: two CRs (different hosts) and two replies.
+	if store.count() != 2 {
+		t.Fatalf("store has %d CRs, want 2 (one per repo's request)", store.count())
+	}
+	if len(gh.replies) != 2 {
+		t.Fatalf("replies = %+v, want one per repo", gh.replies)
+	}
+	for _, host := range []string{"a.example.com", "b.example.com"} {
+		if _, err := store.Get(context.Background(), "ns", requestCRName(host, "ns", "")); err != nil {
+			t.Errorf("no CR committed for %s: %v", host, err)
+		}
+	}
+}
+
+// TestPollOnceDedupLookupFailureAsksForRetry guards the transient-failure
+// copy: a k8s API blip during the dedup lookup is an intake failure, not a
+// policy decision, so the reply must tell the agent to retry (the request is
+// dropped from the poll stream — lastID advances — so a rejection that
+// invites no action would lose it permanently).
+func TestPollOnceDedupLookupFailureAsksForRetry(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	store.failList = errors.New("api server unavailable")
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "need it for the migration")}}
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 0 {
+		t.Fatalf("store has %d CRs, want 0 (fail closed on the lookup error)", store.count())
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("replies = %+v, want one reply", gh.replies)
+	}
+	body := gh.replies[0].body
+	if !strings.Contains(body, "could not be recorded") || !strings.Contains(body, "post the request again") {
+		t.Fatalf("reply = %q, want the retry-suggesting intake-failure copy, not a plain rejection", body)
 	}
 }
 
