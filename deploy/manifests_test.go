@@ -27,6 +27,13 @@
 //     a namespaced admin Role could never serve them; nothing requests
 //     TokenReview create (caller identity comes from the pod's own
 //     ServiceAccount),
+//   - the Envoy bootstrap is the explicit forward-proxy topology from
+//     issue #40 (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy):
+//     parsed offline into bootstrapv3.Bootstrap with protojson so `just
+//     check` catches Envoy proto typos without docker, with filter order,
+//     route matchers, and the dns_cache_config shared (full proto equality)
+//     between the dynamic_forward_proxy HTTP filter and its cluster —
+//     `envoy --mode validate` does not catch a cache-config mismatch),
 //   - the NetworkPolicy admits 8443 ingress to the central proctor (its
 //     escalation gRPC surface, deny-only until mTLS) and restricts egress to
 //     DNS + the Kubernetes API
@@ -55,19 +62,31 @@ package deploy
 
 import (
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	dfpcluster "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/dynamic_forward_proxy/v3"
+	dfpfilter "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_forward_proxy/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	// Blank imports: register the router/listener/tcp_proxy protos so
+	// protojson can resolve their @type URLs inside the bootstrap (the
+	// named imports above already register the ones they import).
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
+	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"sigs.k8s.io/yaml"
 	"strings"
 	"testing"
+	"time"
 )
 
 func mustRead(t *testing.T, path string) string {
@@ -418,105 +437,252 @@ func TestDecisionPointManifest(t *testing.T) {
 	}
 }
 
-// parseAllowFlags extracts the --allow entry values from a manifest.
-func parseAllowFlags(t *testing.T, manifest string) map[string]bool {
+// loadBootstrap extracts the envoy.yaml document from the bootstrap
+// ConfigMap and parses it into bootstrapv3.Bootstrap with protojson. The
+// protojson step is deliberately strict (unknown fields are an error): it
+// lets `just check` catch Envoy config proto typos offline, with no
+// docker/`envoy --mode validate` round trip.
+func loadBootstrap(t *testing.T) *bootstrapv3.Bootstrap {
 	t.Helper()
-	matches := regexp.MustCompile(`--allow=(\S+)`).FindAllStringSubmatch(manifest, -1)
-	if len(matches) == 0 {
-		t.Fatal("manifest has no --allow entries")
+	var cm struct {
+		Data map[string]string `json:"data"`
 	}
-	out := map[string]bool{}
-	for _, m := range matches {
-		out[m[1]] = true
+	if err := yaml.Unmarshal([]byte(mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")), &cm); err != nil {
+		t.Fatalf("unmarshal bootstrap ConfigMap: %v", err)
 	}
-	return out
+	envoyYAML, ok := cm.Data["envoy.yaml"]
+	if !ok || strings.TrimSpace(envoyYAML) == "" {
+		t.Fatal("bootstrap ConfigMap has no data[\"envoy.yaml\"]")
+	}
+	envoyJSON, err := yaml.YAMLToJSON([]byte(envoyYAML))
+	if err != nil {
+		t.Fatalf("envoy.yaml is not valid YAML: %v", err)
+	}
+	var bs bootstrapv3.Bootstrap
+	if err := protojson.Unmarshal(envoyJSON, &bs); err != nil {
+		t.Fatalf("envoy.yaml does not parse as bootstrapv3.Bootstrap (protojson typo?): %v", err)
+	}
+	return &bs
 }
 
-// parseSNIserverNames extracts the server_names list from the bootstrap's
-// SNI filter-chain match.
-func parseSNIserverNames(t *testing.T, bootstrap string) map[string]bool {
+// unpackAny decodes an Any payload into target (a fresh zero-valued
+// message), failing the test when the payload is missing or of a different
+// message type.
+func unpackAny(t *testing.T, label string, a *anypb.Any, target proto.Message) {
 	t.Helper()
-	lines := strings.Split(bootstrap, "\n")
-	out := map[string]bool{}
-	for i, ln := range lines {
-		if strings.TrimSpace(ln) != "server_names:" {
-			continue
-		}
-		for _, next := range lines[i+1:] {
-			trimmed := strings.TrimSpace(next)
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			if !strings.HasPrefix(trimmed, "- ") {
-				break
-			}
-			entry := strings.TrimPrefix(trimmed, "- ")
-			out[strings.Trim(strings.TrimSpace(entry), `"`)] = true
-		}
-		return out
+	if a == nil {
+		t.Fatalf("%s: no typed_config present", label)
 	}
-	t.Fatal("bootstrap has no server_names list")
+	if err := a.UnmarshalTo(target); err != nil {
+		t.Fatalf("%s: typed_config does not match %T: %v", label, target, err)
+	}
+}
+
+// httpFilter returns the http_filter with the given name from the single
+// egress HCM chain.
+func httpFilter(t *testing.T, hcm *hcmv3.HttpConnectionManager, name string) *hcmv3.HttpFilter {
+	t.Helper()
+	for _, f := range hcm.HttpFilters {
+		if f.GetName() == name {
+			return f
+		}
+	}
+	t.Fatalf("http_filters missing %q", name)
 	return nil
 }
 
-// expectedSNIServerNames builds the expected Envoy SNI server_names set from
-// the decision-point --allow entries: policy wildcards ("*.example.com") also
-// match the apex, whereas Envoy server_names wildcards do not, so each
-// "*.name" entry adds an explicit apex "name".
-func expectedSNIServerNames(allow map[string]bool) map[string]bool {
-	expected := map[string]bool{}
-	for entry := range allow {
-		expected[entry] = true
-		if strings.HasPrefix(entry, "*.") {
-			expected[strings.TrimPrefix(entry, "*.")] = true
+// clusterByName returns the named cluster from the parsed bootstrap.
+func clusterByName(t *testing.T, bs *bootstrapv3.Bootstrap, name string) *clusterv3.Cluster {
+	t.Helper()
+	for _, c := range bs.GetStaticResources().GetClusters() {
+		if c.GetName() == name {
+			return c
 		}
 	}
-	return expected
+	t.Fatalf("bootstrap missing cluster %q", name)
+	return nil
 }
 
-func TestExpectedSNIServerNames(t *testing.T) {
-	got := expectedSNIServerNames(map[string]bool{
-		"pypi.org":      true,
-		"*.example.com": true,
-	})
-	for _, want := range []string{"pypi.org", "*.example.com", "example.com"} {
-		if !got[want] {
-			t.Errorf("expectedSNIServerNames missing %q", want)
+// TestEnvoyBootstrapForwardProxyContract pins the explicit forward-proxy
+// topology from issue #40: one HttpConnectionManager chain (no
+// tls_inspector/SNI server_names passthrough, no ORIGINAL_DST), CONNECT
+// enabled, ext_proc ordered strictly before dynamic_forward_proxy with
+// router terminal, both routes targeting dynamic_forward_proxy_cluster
+// (connect_matcher first for HTTPS tunnels), and the dns_cache_config
+// identical (full proto equality, not just the name) between the
+// dynamic_forward_proxy HTTP filter and its cluster — same-name caches are
+// shared and Envoy refuses to load the config when their settings differ,
+// and `envoy --mode validate` does not catch it.
+func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
+	bs := loadBootstrap(t)
+
+	// Listener: exactly one, one filter chain (the SNI chain is gone),
+	// whose only network filter is the HTTP connection manager.
+	listeners := bs.StaticResources.Listeners
+	if len(listeners) != 1 {
+		t.Fatalf("bootstrap must define exactly one listener, found %d", len(listeners))
+	}
+	l := listeners[0]
+	if len(l.ListenerFilters) != 0 {
+		t.Error("bootstrap must not carry listener filters (tls_inspector was removed with the SNI passthrough chain)")
+	}
+	if len(l.FilterChains) != 1 {
+		t.Fatalf("bootstrap listener must have exactly one filter chain, found %d", len(l.FilterChains))
+	}
+	chain := l.FilterChains[0]
+	if len(chain.Filters) != 1 || chain.Filters[0].GetName() != "envoy.filters.network.http_connection_manager" {
+		t.Fatal("the single filter chain must contain exactly one HTTP connection manager")
+	}
+	hcm := &hcmv3.HttpConnectionManager{}
+	unpackAny(t, "egress HCM", chain.Filters[0].GetTypedConfig(), hcm)
+
+	// CONNECT enabled at the HCM (explicit HTTPS_PROXY tunnels).
+	if len(hcm.UpgradeConfigs) != 1 || hcm.UpgradeConfigs[0].GetUpgradeType() != "CONNECT" {
+		t.Errorf("HCM upgrade_configs must enable CONNECT exactly once, got %+v", hcm.UpgradeConfigs)
+	}
+
+	// Filter order: ext_proc (deny before DNS), dynamic_forward_proxy, router.
+	var names []string
+	for _, f := range hcm.HttpFilters {
+		names = append(names, f.GetName())
+	}
+	want := []string{
+		"envoy.filters.http.ext_proc",
+		"envoy.filters.http.dynamic_forward_proxy",
+		"envoy.filters.http.router",
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Errorf("http_filters order = %v, want %v (ext_proc must precede dynamic_forward_proxy so denied hosts never trigger DNS lookups; router must be terminal)", names, want)
+	}
+
+	// ext_proc settings: fail-closed, 45s timeouts (escalation hold +
+	// margin), decision-point gRPC target, `egress` metadata namespace
+	// accepted.
+	ep := &extprocv3.ExternalProcessor{}
+	unpackAny(t, "ext_proc", httpFilter(t, hcm, "envoy.filters.http.ext_proc").GetTypedConfig(), ep)
+	if got := ep.GetGrpcService().GetEnvoyGrpc().GetClusterName(); got != "decision-point" {
+		t.Errorf("ext_proc grpc cluster = %q, want decision-point", got)
+	}
+	if got := ep.GetGrpcService().GetTimeout().AsDuration(); got != 45*time.Second {
+		t.Errorf("ext_proc grpc_service.timeout = %v, want 45s (escalation hold + margin)", got)
+	}
+	if got := ep.GetMessageTimeout().AsDuration(); got != 45*time.Second {
+		t.Errorf("ext_proc message_timeout = %v, want 45s", got)
+	}
+	if ep.GetFailureModeAllow() {
+		t.Error("ext_proc must be fail-closed (failure_mode_allow: false)")
+	}
+	if got := ep.GetProcessingMode().GetRequestHeaderMode(); got != extprocv3.ProcessingMode_SEND {
+		t.Errorf("ext_proc request_header_mode = %v, want SEND", got)
+	}
+	foundEgressNS := false
+	for _, ns := range ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped() {
+		if ns == "egress" {
+			foundEgressNS = true
 		}
 	}
-	if got[".example.com"] {
-		t.Error("expectedSNIServerNames produced leading-dot \".example.com\" instead of apex \"example.com\"")
+	if !foundEgressNS {
+		t.Errorf("ext_proc metadata_options.receiving_namespaces.untyped must admit the %q namespace, got %v", "egress", ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped())
 	}
-	if len(got) != 3 {
-		t.Errorf("expectedSNIServerNames len = %d, want 3 (%v)", len(got), got)
+
+	// dns_cache_config must be identical between the HTTP filter and the
+	// dynamic_forward_proxy cluster: same-name DnsCacheConfig instances are
+	// shared, and Envoy refuses to load the config if the settings differ
+	// (and `envoy --mode validate` does not catch it). Compare the full
+	// protos, not just the name — a drifted field (e.g. dns_lookup_family
+	// left at its AUTO default on one side) would otherwise slip through.
+	fc := &dfpfilter.FilterConfig{}
+	unpackAny(t, "dynamic_forward_proxy filter", httpFilter(t, hcm, "envoy.filters.http.dynamic_forward_proxy").GetTypedConfig(), fc)
+	dfc := clusterByName(t, bs, "dynamic_forward_proxy_cluster")
+	cc := &dfpcluster.ClusterConfig{}
+	unpackAny(t, "dynamic_forward_proxy cluster", dfc.GetClusterType().GetTypedConfig(), cc)
+	filterCache := fc.GetDnsCacheConfig()
+	clusterCache := cc.GetDnsCacheConfig()
+	if filterCache.GetName() == "" {
+		t.Error("dns_cache_config.name must be non-empty")
+	}
+	if !proto.Equal(filterCache, clusterCache) {
+		t.Errorf("dns_cache_config differs between the filter (%+v) and the cluster (%+v): same-name caches must have identical settings or Envoy fails to load the config", filterCache, clusterCache)
+	}
+	if got := clusterCache.GetDnsLookupFamily(); got != clusterv3.Cluster_V4_ONLY {
+		t.Errorf("dynamic forward proxy dns_lookup_family = %v, want V4_ONLY", got)
+	}
+
+	// Routes: CONNECT matcher first (HTTPS tunnels), then the catch-all for
+	// plain HTTP; both target dynamic_forward_proxy_cluster, and the CONNECT
+	// route must carry the CONNECT upgrade config with connect_config.
+	vhosts := hcm.GetRouteConfig().GetVirtualHosts()
+	if len(vhosts) != 1 || len(vhosts[0].GetRoutes()) != 2 {
+		t.Fatalf("route_config must define one virtual host with exactly 2 routes (connect_matcher + catch-all), got %d vhost(s)", len(vhosts))
+	}
+	routes := vhosts[0].GetRoutes()
+	cr := routes[0]
+	if cr.GetMatch().GetConnectMatcher() == nil {
+		t.Error("first route must match connect_matcher (HTTPS CONNECT tunnels)")
+	}
+	if got := cr.GetRoute().GetCluster(); got != "dynamic_forward_proxy_cluster" {
+		t.Errorf("CONNECT route cluster = %q, want dynamic_forward_proxy_cluster", got)
+	}
+	foundConnect := false
+	for _, uc := range cr.GetRoute().GetUpgradeConfigs() {
+		if uc.GetUpgradeType() == "CONNECT" && uc.GetConnectConfig() != nil {
+			foundConnect = true
+		}
+	}
+	if !foundConnect {
+		t.Error("CONNECT route must carry upgrade_configs [{upgrade_type: CONNECT, connect_config: {}}]")
+	}
+	pr := routes[1]
+	if pr.GetMatch().GetPrefix() != "/" {
+		t.Errorf("second route must match prefix %q, got %q", "/", pr.GetMatch().GetPrefix())
+	}
+	if got := pr.GetRoute().GetCluster(); got != "dynamic_forward_proxy_cluster" {
+		t.Errorf("plain-HTTP route cluster = %q, want dynamic_forward_proxy_cluster", got)
 	}
 }
 
-// TestAllowListMirrorsBootstrapSNI enforces the bootstrap header's
-// requirement that the SNI passthrough chain mirrors the decision-point's
-// --allow list: an allowlisted name missing from server_names dies in the
-// default HCM (a TLS ClientHello is not parseable as HTTP), and an SNI entry
-// not in the --allow list passes the SNI matcher without being an intended
-// egress destination. Policy wildcards also match the apex, but Envoy's
-// server_names wildcard does not, so each "*.name" entry additionally needs
-// an explicit apex.
-func TestAllowListMirrorsBootstrapSNI(t *testing.T) {
-	dp := mustRead(t, "deploy/decision-point.yaml")
-	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+// TestEnvoyBootstrapClusters pins the cluster-level contract: decision-point
+// is STATIC loopback :8443 with HTTP/2 enabled (ext_proc speaks gRPC), the
+// forward-proxy cluster uses envoy.clusters.dynamic_forward_proxy, and no
+// ORIGINAL_DST passthrough cluster remains.
+func TestEnvoyBootstrapClusters(t *testing.T) {
+	bs := loadBootstrap(t)
 
-	allow := parseAllowFlags(t, dp)
-	sni := parseSNIserverNames(t, bs)
-
-	expected := expectedSNIServerNames(allow)
-
-	for entry := range expected {
-		if !sni[entry] {
-			t.Errorf("bootstrap SNI server_names missing %q: the SNI list must mirror the decision-point --allow list", entry)
-		}
+	dp := clusterByName(t, bs, "decision-point")
+	if dp.GetType() != clusterv3.Cluster_STATIC {
+		t.Errorf("decision-point cluster type = %v, want STATIC (fixed loopback endpoint)", dp.GetType())
 	}
-	for entry := range sni {
-		if !expected[entry] {
-			t.Errorf("bootstrap SNI server_names carries %q, which is not in the decision-point --allow list: the SNI list must mirror it", entry)
+	endpoints := dp.GetLoadAssignment().GetEndpoints()
+	if len(endpoints) != 1 || len(endpoints[0].GetLbEndpoints()) != 1 {
+		t.Fatal("decision-point cluster must have exactly one lb endpoint")
+	}
+	addr := endpoints[0].GetLbEndpoints()[0].GetEndpoint().GetAddress().GetSocketAddress()
+	if addr.GetAddress() != "127.0.0.1" || addr.GetPortValue() != 8443 {
+		t.Errorf("decision-point endpoint = %s:%d, want 127.0.0.1:8443", addr.GetAddress(), addr.GetPortValue())
+	}
+	hpoAny := dp.GetTypedExtensionProtocolOptions()["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
+	if hpoAny == nil {
+		t.Fatal("decision-point cluster must enable HTTP/2 via typed_extension_protocol_options (ext_proc is gRPC)")
+	}
+	hpo := &upstreamhttpv3.HttpProtocolOptions{}
+	unpackAny(t, "decision-point HttpProtocolOptions", hpoAny, hpo)
+	if hpo.GetExplicitHttpConfig().GetHttp2ProtocolOptions() == nil {
+		t.Error("decision-point HttpProtocolOptions must set explicit_http_config.http2_protocol_options")
+	}
+
+	dfc := clusterByName(t, bs, "dynamic_forward_proxy_cluster")
+	if got := dfc.GetClusterType().GetName(); got != "envoy.clusters.dynamic_forward_proxy" {
+		t.Errorf("forward-proxy cluster_type.name = %q, want envoy.clusters.dynamic_forward_proxy", got)
+	}
+	// The DFP cluster type provides its own LB; without CLUSTER_PROVIDED,
+	// `envoy --mode validate` fails the bootstrap ("cluster provided LB not
+	// specified").
+	if got := dfc.GetLbPolicy(); got != clusterv3.Cluster_CLUSTER_PROVIDED {
+		t.Errorf("forward-proxy cluster lb_policy = %v, want CLUSTER_PROVIDED", got)
+	}
+	for _, c := range bs.StaticResources.Clusters {
+		if c.GetType() == clusterv3.Cluster_ORIGINAL_DST {
+			t.Errorf("cluster %q is ORIGINAL_DST: the transparent-passthrough topology is superseded (issue #40)", c.GetName())
 		}
 	}
 }
@@ -573,10 +739,24 @@ func TestEnvoyBootstrapSchema(t *testing.T) {
 	// Issue #34 proper: the ext_proc filter's grpc_service targets the
 	// decision-point cluster, and gRPC requires an HTTP/2-capable upstream.
 	// Assert it structurally rather than by substring so the check cannot be
-	// satisfied by the wrong cluster (or by comment text).
+	// satisfied by the wrong cluster (or by comment text). HTTP/2 may be
+	// spelled either via typed_extension_protocol_options (the
+	// non-deprecated form the rest of the suite pins) or via the deprecated
+	// direct http2_protocol_options field; either satisfies the upstream
+	// requirement.
 	for _, c := range bs.StaticResources.Clusters {
-		if c.Name == "decision-point" && c.Http2ProtocolOptions == nil {
-			t.Error("decision-point cluster must set http2_protocol_options: ext_proc grpc_service needs an HTTP/2-capable upstream (issue #34)")
+		if c.Name != "decision-point" {
+			continue
+		}
+		h2 := c.Http2ProtocolOptions != nil
+		if hpoAny := c.GetTypedExtensionProtocolOptions()["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]; hpoAny != nil {
+			hpo := &upstreamhttpv3.HttpProtocolOptions{}
+			if err := hpoAny.UnmarshalTo(hpo); err == nil {
+				h2 = h2 || hpo.GetExplicitHttpConfig().GetHttp2ProtocolOptions() != nil
+			}
+		}
+		if !h2 {
+			t.Error("decision-point cluster must enable HTTP/2 (typed_extension_protocol_options or http2_protocol_options): ext_proc grpc_service needs an HTTP/2-capable upstream (issue #34)")
 		}
 	}
 }

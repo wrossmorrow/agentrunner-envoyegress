@@ -77,17 +77,25 @@ system, not a binary.
     Approval sets `spec.approvedBy` (plus TTL/provenance), flipping the CR to
     an enforceable grant. This keeps a single CRD and one source of truth
     (`spec`), and the pending→approved transition is a plain `spec` update.
-- **Envoy bootstrap bakes a minimal static fallback**, not the policy:
-  - *What* to bake: the subset of hosts a runner needs to survive a
-    proctor/API outage and still do basic CI — git host, container registry,
-    package indexes. Explicitly "fallback only; not the policy source of
-    truth".
-  - Baking is done by agentrunner's envoyEgress render; this repo documents
-    the required *shape*: apex-inclusive wildcard expansion is mandatory
-    (policy wildcards `*.example.com` match the apex, but Envoy
-    `server_names` wildcards do not — every wildcard needs an explicit apex
-    entry). SNI is client-asserted: the baked SNI chain is an honest-client
-    filter, not a hostile-agent boundary.
+- **Envoy bootstrap is an explicit forward proxy** (issue #40; supersedes the
+  earlier baked-static-SNI-fallback shape):
+  - Runner pods set `HTTP_PROXY=http://127.0.0.1:10000` and
+    `HTTPS_PROXY=http://127.0.0.1:10000` (the loopback Envoy listener) — a
+    drop-in Squid-sidecar replacement with zero `iptables` init containers
+    and zero `NET_ADMIN` capability.
+  - HTTPS clients tunnel with `CONNECT <host>:443`; the ext_proc filter runs
+    on the CONNECT request headers (`:authority`), so the static allowlist,
+    dynamic EgressGrant CRs, escalation holds, and structured 403 bodies all
+    apply to HTTP **and** HTTPS without terminating TLS (no MITM certs).
+  - Upstreams go through `dynamic_forward_proxy`: Envoy resolves the checked
+    `:authority` via DNS itself and dials the resolved address, so a
+    client-dialed destination IP is never trusted (`Host`-spoofing eliminated
+    on the HTTP path). The pod `NetworkPolicy` (blocking RFC1918 +
+    `169.254.169.254/32`) remains the outer L3/L4 guardrail against DNS
+    rebinding.
+  - The bootstrap carries **no host policy**: there is no baked static SNI
+    fallback list and no `server_names`/SNI passthrough chain to keep in sync
+    with `--allow`. The decision-point is the only host-policy evaluator.
 
 ## Escalation protocol ("can't decide")
 
@@ -216,6 +224,31 @@ Each retry re-holds a decision-point stream for ~30s (see Escalation), so a
 naive retry loop could pin decision-point capacity. The back-off guidance is
 a `DenyBody()` guidance variant, not a new body shape or a new code.
 
+### CONNECT tunnel denials (HTTPS clients)
+
+Under the explicit-proxy topology (issue #40), a denied HTTPS request fails at
+the `CONNECT` stage, before TLS starts: Envoy's `ext_proc` `ImmediateResponse`
+rejects the tunnel with `403`, and the escalation hold and pending
+`EgressGrant` CR commit execute identically to the HTTP path. What is lost is
+the client-visible payload, not the decision:
+
+- Standard HTTPS clients (`curl`, `git`, Go `net/http`, Python
+  `urllib3`/`requests`) **discard the HTTP 403 response body** of a failed
+  `CONNECT` and surface only e.g.
+  `Received HTTP code 403 from proxy after CONNECT`.
+- `x-envoy-egress-reason` survives only on some clients.
+- Envoy's `ext_proc` `ImmediateResponse` cannot set custom HTTP/1.1 status
+  reason phrases, so the reason code cannot ride the status line.
+
+Consequences for the contract above: the full `DenyBody()` body shape and the
+`x-envoy-egress-reason` header apply verbatim to plain-HTTP (non-CONNECT)
+requests. On `CONNECT` denials an agent should treat the proxy 403 as
+"denied, reason not visible from this client"; a client-independent fallback
+(a loopback-only read-only endpoint on `decision-point`, e.g.
+`GET http://127.0.0.1:8080/denials/recent`, letting agents inspect the exact
+reason code and guidance after any 403) is the tracked remedy for clients
+that lose the actionable guidance text.
+
 ### `/egress-request` comment contract
 
 Agents request temporary access by posting a comment:
@@ -258,9 +291,12 @@ posted as an issue or PR comment on the repo that owns the agent workflow.
 Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 (default squid; parallel-run, not migrate). For envoy it emits:
 
-1. Envoy bootstrap ConfigMap: listener/filter-chain template with the baked
-   minimal SNI fallback list (apex-inclusive) and the ext_proc filter
-   pointing at the decision-point address.
+1. Envoy bootstrap ConfigMap: the explicit forward-proxy listener/filter-chain
+   template — `HTTP_PROXY`/`HTTPS_PROXY` at `http://127.0.0.1:10000`,
+   `CONNECT` + `dynamic_forward_proxy`, and the ext_proc filter pointing at
+   the decision-point address. There is **no baked static SNI fallback list**
+   and no `server_names` expansion requirement: the bootstrap carries no host
+   policy (issue #40).
    **Timeout contract (required shape):** the ext_proc filter's
    `grpc_service.timeout` and `message_timeout` must each be **greater than
    the decision-point escalation hold duration + margin** (e.g. 45s for the
