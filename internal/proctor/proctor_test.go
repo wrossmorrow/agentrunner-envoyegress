@@ -114,7 +114,7 @@ func TestEvaluate(t *testing.T) {
 			Request{Namespace: "agents", ServiceAccount: "agent-runner", Host: "registry.example.com"}, true, ReasonAllowedGrant, true},
 
 		// Denial reason precedence: expired > mismatch.
-		{"expired beats scope mismatch", GrantFuncList([]EgressGrant{mismatchSA, expired}),
+		{"expired beats scope mismatch", GrantFuncList([]EgressGrant{{Hosts: []string{"registry.example.com"}, Namespace: "agents", ServiceAccount: "someone-else", ExpiresAt: baseTime.Add(time.Hour)}, expired}),
 			Request{Namespace: "agents", ServiceAccount: "agent-runner", Host: "registry.example.com"}, false, ReasonGrantExpired, false},
 	}
 
