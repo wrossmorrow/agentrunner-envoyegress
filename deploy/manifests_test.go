@@ -9,9 +9,14 @@
 //     read regardless; enforcement is fail-closed),
 //   - the RBAC keeps the two trust domains disjoint: the enforcement SA gets
 //     read-only grant access + TokenReview create and no CR write verbs; the
-//     admin Role gets create/update/patch only (no watch/list, no pod access),
+//     admin ClusterRole gets create/update/patch only (no watch/list, no pod
+//     access) and is cluster-scoped, because a grant only authorizes the
+//     namespace its object lives in and runner namespaces are unknown at
+//     manifest time — a namespaced admin Role could never serve them,
 //   - the NetworkPolicy restricts proctor ingress to labeled Envoy sidecars
-//     and egress to DNS + the Kubernetes API server,
+//     and egress to DNS + the Kubernetes API server, with the API server
+//     CIDR shipping as a fail-closed unroutable placeholder that must be
+//     edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
 //     capabilities, projected SA token, resource bounds, probes),
 //   - the Dockerfile is multi-stage with a non-root final user.
@@ -106,17 +111,31 @@ func TestRBACTrustDomains(t *testing.T) {
 	rbac := mustRead(t, "deploy/rbac.yaml")
 	docs := strings.Split(rbac, "\n---\n")
 
-	var proctorClusterRole, adminRole string
+	var proctorClusterRole, adminClusterRole, adminBinding string
 	for _, d := range docs {
 		switch {
 		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-proctor"):
 			proctorClusterRole = d
-		case strings.Contains(d, "kind: Role\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
-			adminRole = d
+		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
+			adminClusterRole = d
+		case strings.Contains(d, "kind: ClusterRoleBinding\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
+			adminBinding = d
 		}
 	}
-	if proctorClusterRole == "" || adminRole == "" {
-		t.Fatal("rbac.yaml must define the proctor ClusterRole and the admin Role")
+	if proctorClusterRole == "" || adminClusterRole == "" || adminBinding == "" {
+		t.Fatal("rbac.yaml must define the proctor ClusterRole and the cluster-scoped admin ClusterRole + ClusterRoleBinding")
+	}
+	// Grants only authorize the namespace their object lives in (runner
+	// namespaces unknown at manifest time), so the admin write path must be
+	// cluster-scoped; a namespaced Role could never serve runner namespaces.
+	if strings.Contains(rbac, "kind: Role\n") {
+		t.Error("admin write path must not be a namespaced Role: grants only match the namespace of their own object, so a Role bound in agentrunner-egress could never authorize a runner namespace")
+	}
+	if !strings.Contains(adminBinding, "kind: ClusterRole") || !strings.Contains(adminBinding, "name: agentrunner-envoyegress-admin") {
+		t.Error("admin ClusterRoleBinding must reference the admin ClusterRole")
+	}
+	if !strings.Contains(adminBinding, "name: egress-admin") || !strings.Contains(adminBinding, "namespace: agentrunner-egress") {
+		t.Error("admin ClusterRoleBinding must bind the egress-admin ServiceAccount in agentrunner-egress")
 	}
 
 	// Enforcement plane: read-only grants + TokenReview create, nothing else.
@@ -134,7 +153,7 @@ func TestRBACTrustDomains(t *testing.T) {
 	// Admin path: create/update/patch only; no watch/list, no other resources.
 	// (Comment text mentions "watch/list", so scan the verbs lines, not raw
 	// substrings.)
-	verbLines := regexp.MustCompile(`verbs: \[([^\]]*)\]`).FindAllStringSubmatch(adminRole, -1)
+	verbLines := regexp.MustCompile(`verbs: \[([^\]]*)\]`).FindAllStringSubmatch(adminClusterRole, -1)
 	if len(verbLines) != 1 {
 		t.Fatalf("admin role should have exactly one rule, found %d", len(verbLines))
 	}
@@ -145,7 +164,7 @@ func TestRBACTrustDomains(t *testing.T) {
 			t.Errorf("admin role must not have verb %q", strings.Trim(strings.TrimSpace(v), `"`))
 		}
 	}
-	if strings.Count(adminRole, "apiGroups:") != 1 {
+	if strings.Count(adminClusterRole, "apiGroups:") != 1 {
 		t.Error("admin role must touch egressgrants only")
 	}
 }
@@ -171,6 +190,14 @@ func TestNetworkPolicy(t *testing.T) {
 	egress := np[strings.Index(np, "  egress:"):]
 	if !strings.Contains(egress, "ipBlock:") || strings.Contains(egress, "port: 8443") {
 		t.Error("NetworkPolicy egress should allow only DNS + API server (ipBlock)")
+	}
+	// The API server CIDR placeholder must fail closed: an unroutable
+	// documentation CIDR (RFC 5737 TEST-NET-1), not a broad internal range.
+	if !strings.Contains(egress, "cidr: 192.0.2.1/32") {
+		t.Error("NetworkPolicy API server egress must ship the fail-closed 192.0.2.1/32 placeholder (operators must set the real CIDR before applying)")
+	}
+	if strings.Contains(egress, "10.0.0.0/8") {
+		t.Error("NetworkPolicy must not ship a broad 10.0.0.0/8 API server placeholder: an unedited apply would widen proctor egress to every internal 10/8 address")
 	}
 }
 

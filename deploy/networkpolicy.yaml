@@ -10,8 +10,11 @@
 #     and the proctor verifies them via TokenReview. TokenReview errors fail
 #     closed (deny); the NetworkPolicy only narrows who may even try.
 #   - Egress: DNS plus the Kubernetes API server only (grant watch +
-#     TokenReview). Replace the API server ipBlock below with your cluster's
-#     control-plane/API load-balancer CIDR before applying.
+#     TokenReview). The API server ipBlock below is an UNROUTABLE
+#     documentation placeholder (192.0.2.1/32, RFC 5737 TEST-NET-1): applied
+#     unedited it fails closed — the proctor can reach nothing on the API
+#     server and denies everything. You MUST set it to your cluster's actual
+#     control-plane/API load-balancer CIDR before applying (see README.md).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -52,10 +55,13 @@ spec:
             matchLabels:
               k8s-app: kube-dns
     # Kubernetes API server: EgressGrant watch + TokenReview.
-    # TODO(cluster-ops): set this to the actual API server CIDR.
+    # TODO(cluster-ops): REQUIRED — set this to the actual API server CIDR
+    # before applying. The shipped value is an unroutable documentation
+    # placeholder (192.0.2.1/32, RFC 5737) so an unedited apply fails closed
+    # instead of widening proctor egress to every 10/8 internal address.
     - ports:
         - protocol: TCP
           port: 443
       to:
         - ipBlock:
-            cidr: 10.0.0.0/8
+            cidr: 192.0.2.1/32

@@ -28,6 +28,19 @@ Deployment/Service for the proctor itself.
 - **Admin write path** (SA `agentrunner-egress/egress-admin`): `create/update/patch`
   on `egressgrants` only. No watch on runtime config, no pod access. Bind only
   to human/automation identities holding admin credentials; never to `proctor`.
+  The admin role is a **ClusterRole** on purpose: an `EgressGrant` authorizes
+  the namespace its object lives in (the core compares the grant's namespace
+  selector to the caller's namespace; empty = wildcard, and the CRD `spec`
+  has no namespace field), so a namespaced Role in `agentrunner-egress` could
+  only ever create grants for callers in `agentrunner-egress` — which contains
+  no agent workloads. Runner namespaces are unknown at manifest time, so the
+  shipped binding shape must be cluster-scoped. If your policy requires
+  tighter scoping, replace the admin `ClusterRole`/`ClusterRoleBinding` in
+  `rbac.yaml` with a per-runner-namespace `Role`/`RoleBinding` (same
+  create/update/patch verbs) — that per-namespace binding step is then
+  mandatory for each runner namespace, otherwise grants created in
+  `agentrunner-egress` will silently never match a caller there. The failure
+  mode is fail-closed (no matching grant = deny), never a bypass.
 
 ## Admin write-path rules (binding)
 
@@ -60,7 +73,12 @@ doc comments on the admin service package):
 ```sh
 kubectl apply -f ../config/crd/egress.agentrunner.dev_egressgrants.yaml
 kubectl apply -f rbac.yaml
-kubectl apply -f networkpolicy.yaml   # set the API server CIDR first
+# REQUIRED GATE: edit networkpolicy.yaml first — the API server egress
+# ipBlock ships as the unroutable documentation placeholder 192.0.2.1/32
+# (RFC 5737 TEST-NET-1). Applied unedited it fails closed (proctor reaches no
+# API server, everything is denied). Set it to your cluster's actual
+# control-plane/API load-balancer CIDR before applying.
+kubectl apply -f networkpolicy.yaml
 kubectl apply -f proctor-service.yaml -f proctor-deployment.yaml
 ```
 
@@ -127,7 +145,7 @@ kubectl auth can-i create egressgrants.egress.agentrunner.dev \
 kubectl auth can-i update egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:proctor   # expect: no
 
-# 4. Admin SA: can write, cannot watch/list.
+# 4. Admin SA: can write (cluster-scoped), cannot watch/list.
 kubectl auth can-i create egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:egress-admin   # expect: yes
 kubectl auth can-i watch egressgrants.egress.agentrunner.dev \
