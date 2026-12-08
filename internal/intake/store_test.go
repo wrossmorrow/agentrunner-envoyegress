@@ -239,4 +239,13 @@ func approvedCR(namespace, name, host, ttl string, created metav1.Time, approved
 	return obj
 }
 
+// deniedCR builds a terminal denied escalation CR (state "denied", no
+// approvedBy — the CRD requires approvedBy exactly when state=approved).
+func deniedCR(namespace, name, host, ttl string, created metav1.Time) *unstructured.Unstructured {
+	obj := pendingCR(namespace, name, host, ttl, created)
+	spec := obj.Object["spec"].(map[string]any)
+	spec["state"] = "denied"
+	return obj
+}
+
 var _ Store = (*fakeStore)(nil)

@@ -444,6 +444,153 @@ func TestPollOnceAllowsAfterLapse(t *testing.T) {
 	}
 }
 
+// TestPollOnceDeniedRecordStaysDenied guards the issue #48 invariant on the
+// comment path: a terminal denied CR is never delete-and-recreated (which
+// would re-open the tuple with no operator action), however lapsed it is,
+// and the reply states the denial instead of "already pending" (a denied CR
+// carries no approvedBy, so IsPending would otherwise render it as pending).
+func TestPollOnceDeniedRecordStaysDenied(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		lapsed bool
+	}{
+		{"lapsed denial is not treated as a lapse", true},
+		{"live denial covers the host", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newFakeStore()
+			name := requestCRName("api.example.com", "ns", "builder")
+			// deniedCR is scoped to the "builder" ServiceAccount, matching this
+			// intake's configured scope. Lapsed variant: created 2h ago with a
+			// 1h TTL (past expiry); live variant: still within its 24h TTL.
+			ttl, created := 24*time.Hour, metav1.NewTime(now.Add(-time.Minute))
+			if tc.lapsed {
+				ttl, created = time.Hour, metav1.NewTime(now.Add(-2*time.Hour))
+			}
+			store.seed(deniedCR("ns", name, "api.example.com", ttl.String(), created))
+			gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "retrying a denied request")}}
+			ci := NewCommentIntake(store, gh, "ns", nil,
+				WithRequestServiceAccount("builder"), testClock(now))
+
+			if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+				t.Fatalf("PollOnce: %v", err)
+			}
+			if store.count() != 1 {
+				t.Fatalf("store has %d CRs, want the single denied one (a denial must never be recreated)", store.count())
+			}
+			obj, err := store.Get(context.Background(), "ns", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !IsDenied(obj) {
+				t.Fatal("the terminal denial record must survive untouched (issue #48 invariant)")
+			}
+			if len(gh.replies) != 1 {
+				t.Fatalf("replies = %+v, want exactly one", gh.replies)
+			}
+			body := gh.replies[0].body
+			if !strings.Contains(body, "denied") {
+				t.Errorf("reply = %q, want the deny-specific copy", body)
+			}
+			if strings.Contains(body, "already pending") || strings.Contains(body, "recorded as pending") {
+				t.Errorf("reply = %q, must not present a denied request as pending", body)
+			}
+			if strings.HasPrefix(body, Command) {
+				t.Error("the reply must never start with the command verb (it would be re-intaken)")
+			}
+		})
+	}
+}
+
+// TestPollOnceDeniedCoveringDifferentNameBlocksReopen covers the same
+// issue #48 invariant for a denial recorded under a name this path did not
+// choose — e.g. an escalation-path (egress-esc-*) or operator-written
+// denied CR covering the same {host, namespace, serviceAccount}: once its
+// TTL passes it must still cover the tuple, so /egress-request is answered
+// with the deny-specific copy instead of committing a fresh pending
+// egress-req-* CR that would re-open the denied tuple with no operator action.
+func TestPollOnceDeniedCoveringDifferentNameBlocksReopen(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	// A lapsed denial on the escalation-path name for the same tuple: the
+	// deterministic request name below differs, so commitRequestCR's
+	// AlreadyExists branch cannot rescue it — findCovering must not lapse it.
+	deniedName := "egress-esc-deniedcovering" // distinct from requestCRName's name
+	store.seed(deniedCR("ns", deniedName, "api.example.com", "1h", metav1.NewTime(now.Add(-2*time.Hour))))
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "retrying a denied request under another name")}}
+	ci := NewCommentIntake(store, gh, "ns", nil,
+		WithRequestServiceAccount("builder"), testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want the single denied one: a lapsed denial on another name must not re-open the tuple", store.count())
+	}
+	obj, err := store.Get(context.Background(), "ns", deniedName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsDenied(obj) {
+		t.Fatal("the terminal denial record must survive untouched (issue #48 invariant)")
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("replies = %+v, want exactly one", gh.replies)
+	}
+	body := gh.replies[0].body
+	if !strings.Contains(body, "denied") {
+		t.Errorf("reply = %q, want the deny-specific copy", body)
+	}
+	if strings.Contains(body, "already pending") || strings.Contains(body, "recorded as pending") {
+		t.Errorf("reply = %q, must not present a denied request as pending", body)
+	}
+	if strings.HasPrefix(body, Command) {
+		t.Error("the reply must never start with the command verb (it would be re-intaken)")
+	}
+}
+
+// Denials outrank other covering records in the reply (issue #48 review):
+// findCovering lists the whole namespace and names sort deterministically —
+// "egress-esc-*" sorts ahead of the comment path's "egress-req-*" — so a
+// pending/approved sibling would otherwise be returned first and suppress
+// the deny-specific reply. A covering denial must win the reply even when a
+// live pending record for the same tuple sorts ahead of it.
+func TestPollOnceCoveringDenialOutranksPendingSibling(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	deniedName := requestCRName("api.example.com", "ns", "builder") // egress-req-* sorts after egress-esc-*
+	pendingName := "egress-esc-pendingcovering"                     // sorts ahead of the denial
+	store.seed(pendingCR("ns", pendingName, "api.example.com", "24h", metav1.NewTime(now.Add(-time.Minute))))
+	store.seed(deniedCR("ns", deniedName, "api.example.com", "24h", metav1.NewTime(now.Add(-time.Minute))))
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "retrying a request under a pending sibling")}}
+	ci := NewCommentIntake(store, gh, "ns", nil,
+		WithRequestServiceAccount("builder"), testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	// Nothing committed and nothing mutated: the reply is the only outcome.
+	if store.count() != 2 {
+		t.Fatalf("store has %d CRs, want the original 2 untouched", store.count())
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("replies = %+v, want exactly one", gh.replies)
+	}
+	body := gh.replies[0].body
+	if !strings.Contains(body, "denied") {
+		t.Errorf("reply = %q, want the deny-specific copy (a denial covers the tuple)", body)
+	}
+	if strings.Contains(body, "already pending") || strings.Contains(body, "recorded as pending") {
+		t.Errorf("reply = %q, must not let a pending sibling suppress the denial reply", body)
+	}
+}
+
 // TestPollOnceLapsedCollisionKeepsConcurrentChange guards the replacement
 // delete: if the lapsed CR changes concurrently (here: an approval commits
 // between the intake's read and its delete), the resourceVersion

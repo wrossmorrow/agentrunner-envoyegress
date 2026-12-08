@@ -395,8 +395,13 @@ func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm Issue
 // so a lapsed pending or — worse, since approved CRs are never reaped —
 // lapsed approved record can never permanently wedge this
 // {host, namespace, serviceAccount} tuple with "already pending/approved".
-// A live record, or one that changed concurrently between the expiry check
-// and the delete, is reused instead: never more than one CR for the tuple.
+// A terminal denied record is NOT a lapse, even once its TTL has passed:
+// it is never deleted or replaced (issue #48: the pre-commit covering
+// scans treat the denial as blocking, and the record stands until an
+// operator deletes it), so the denial is
+// reused as-is and answered with the deny-specific reply. A live record,
+// or one that changed concurrently between the expiry check and the delete,
+// is reused instead: never more than one CR for the tuple.
 // When isNew is false, the returned object is the winning record to reuse.
 func (c *CommentIntake) commitRequestCR(ctx context.Context, obj *unstructured.Unstructured, host string) (*unstructured.Unstructured, bool, error) {
 	created, cerr := c.store.Create(ctx, obj)
@@ -412,6 +417,14 @@ func (c *CommentIntake) commitRequestCR(ctx context.Context, obj *unstructured.U
 	got, gerr := c.store.Get(ctx, obj.GetNamespace(), obj.GetName())
 	if gerr != nil {
 		return nil, false, fmt.Errorf("commit pending request: %w", cerr)
+	}
+	if IsDenied(got) {
+		// Terminal denied state (issues #46/#48): a denial is not a lapse,
+		// however old the record is. Delete-and-recreate would re-open the
+		// tuple with no operator action; reuse the denied CR instead and let
+		// the reply state the denial. The reaper spares denied CRs, so this
+		// record stands until an operator deletes it.
+		return got, false, nil
 	}
 	exp, ok := Expiry(got)
 	if !ok || c.now().Before(exp) {
@@ -483,11 +496,30 @@ func (c *CommentIntake) record(ctx context.Context, repo string, cm IssueComment
 	}
 }
 
-// findCovering returns an open CR (pending or approved, not lapsed) in the
-// configured namespace whose host patterns cover host in the configured
-// scope, or nil when nothing covers it. An undecidable expiry counts as
-// covering: dedup is conservative, because a duplicate CR is the failure
-// mode to avoid and a stale record is reaped by the reaper.
+// findCovering returns a covering CR (pending, denied, or approved, not
+// lapsed) in the configured namespace whose host patterns cover host in the
+// configured scope, or nil when nothing covers it. A denied covering CR is
+// returned too, regardless of its TTL: a denial is not a lapse — it stands
+// until an operator deletes it (issue #48) — and the reply renders the
+// deny-specific copy rather than "already pending". This applies to any
+// covering name, not just this path's deterministic one: an escalation-path
+// or operator-written denial of the same {host, namespace, scope} must not
+// lapse out of coverage and re-open the denied tuple (mirroring
+// commitRequestCR's AlreadyExists → IsDenied branch). An
+// undecidable expiry counts as covering: dedup is conservative, because a
+// duplicate CR is the failure mode to avoid and a stale record is reaped by
+// the reaper.
+//
+// Like the escalation/approval cross-door scans, this one runs pre-commit
+// and is best-effort across doors (exact within a single CR): a covering
+// denial committed after it is not seen by a concurrent write. See
+// findDeniedCovering in intake.go for the remedies considered.
+//
+// A denied covering record outranks any other covering record in the reply
+// (issue #48 review): names sort deterministically, so a pending/approved
+// sibling could otherwise suppress the deny-specific copy and tell the agent
+// a human will still review a tuple a denial covers. No CR is committed
+// either way — this only fixes which reply the agent sees.
 //
 // It lists every CR in the namespace, not just comment-intake ones: an
 // admin-written or escalation CR covering the same {host, namespace, scope}
@@ -501,6 +533,14 @@ func (c *CommentIntake) findCovering(ctx context.Context, host string) (*unstruc
 	for _, obj := range objs {
 		if obj == nil || !coversRequest(obj, host, c.serviceAccount) {
 			continue
+		}
+		if IsDenied(obj) {
+			// Denied records are exempt from the lapse skip (a denial is
+			// terminal, not a stale record, issue #48) and outrank other
+			// covering records (issue #48 review): return it immediately so a
+			// pending/approved sibling that sorts ahead in list order cannot
+			// suppress the deny-specific reply.
+			return obj, nil
 		}
 		if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
 			continue // lapsed: a new request is legitimate
@@ -636,6 +676,14 @@ func pendingReply(ref string, req CommentRequest, cm IssueComment) string {
 }
 
 func alreadyReply(obj *unstructured.Unstructured, host string) string {
+	if IsDenied(obj) {
+		// Denied is terminal (issue #48): a denied CR carries no approvedBy,
+		// so without this branch it would render as "already pending" and
+		// tell the agent a human reviewer will still approve it — false for
+		// a record that was explicitly rejected. Check before IsPending.
+		return fmt.Sprintf("Egress request for `%s` was denied: `%s` is a terminal denial record.\n\n"+
+			"The request is not pending and no new EgressGrant was created; egress stays denied until an operator deletes the denial record.", host, Ref(obj))
+	}
 	if IsPending(obj) {
 		return fmt.Sprintf("Egress request for `%s` is already pending: `%s` covers it.\n\n"+
 			"No duplicate EgressGrant was created; egress stays denied until a human approves that request.", host, Ref(obj))

@@ -20,8 +20,9 @@
 //     decision-point SA gets namespaced read-only get/list/watch on
 //     egressgrants; the central proctor SA is the grant writer (CRUD +
 //     status writes, cluster-scoped); the admin ClusterRole gets
-//     get + create/update/patch only (get is the approval flow's mandatory
-//     pre-read; still no list/watch, no pod access) and is
+//     get + list + create/update/patch only (get is the approval flow's
+//     mandatory pre-read and list supports the cross-door covering-denial
+//     scan; still no watch, no delete, no pod access) and is
 //     cluster-scoped, because a grant only authorizes the namespace its
 //     object lives in and runner namespaces are unknown at manifest time —
 //     a namespaced admin Role could never serve them; nothing requests
@@ -325,12 +326,11 @@ func TestRBACTrustDomains(t *testing.T) {
 		t.Error("rbac.yaml must not grant tokenreviews: nothing in code does TokenReview today")
 	}
 
-	// Admin path: get + create/update/patch only; no list/watch, no other
-	// resources. `get` is the approval flow's mandatory pre-read (`proctor
-	// approve` reads the pending CR before validating and writing it), so it
-	// is required, not optional.
-	// (Comment text mentions "list/watch", so scan the verbs lines, not raw
-	// substrings.)
+	// Admin path: get + list + create/update/patch only; no watch, no delete,
+	// no other resources. `get` is the approval flow's mandatory pre-read
+	// (`proctor approve` reads the pending CR before validating and writing it),
+	// and `list` supports `proctor approve`'s cross-door covering-denial scan
+	// (issue #48), so both are required, not optional.
 	verbLines := regexp.MustCompile(`verbs: \[([^\]]*)\]`).FindAllStringSubmatch(adminClusterRole, -1)
 	if len(verbLines) != 1 {
 		t.Fatalf("admin role should have exactly one rule, found %d", len(verbLines))
@@ -340,13 +340,16 @@ func TestRBACTrustDomains(t *testing.T) {
 		verb := strings.Trim(strings.TrimSpace(v), `"`)
 		adminVerbSet[verb] = true
 		switch verb {
-		case "get", "create", "update", "patch":
+		case "get", "list", "create", "update", "patch":
 		default:
 			t.Errorf("admin role must not have verb %q", verb)
 		}
 	}
 	if !adminVerbSet["get"] {
 		t.Error("admin ClusterRole must grant `get` on egressgrants: the `proctor approve` flow's mandatory pre-read 403s without it")
+	}
+	if !adminVerbSet["list"] {
+		t.Error("admin ClusterRole must grant `list` on egressgrants: `proctor approve`'s cross-door covering-denial scan 403s without it")
 	}
 	if strings.Count(adminClusterRole, "apiGroups:") != 1 {
 		t.Error("admin role must touch egressgrants only")

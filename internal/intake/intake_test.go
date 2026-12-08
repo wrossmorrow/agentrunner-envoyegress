@@ -193,6 +193,277 @@ func TestResolveDistinctTuples(t *testing.T) {
 	}
 }
 
+// (issue #48) A terminal denied CR for the same tuple is never
+// delete-and-recreated: repeated Resolves keep denying while referencing
+// the denied CR — no delete, no fresh commit, no notification — even long
+// after the CR's TTL window (a denial is a decision, not a lapse).
+func TestResolveDeniedDoesNotRecommit(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := escalationCRName("pypi.org", "agents", "builder")
+	denied := deniedCR("agents", name, "pypi.org", "1h", metav1.NewTime(base))
+	store.seed(denied)
+
+	// Clock well past the denial's TTL: a lapsed *pending* CR would be
+	// reaped and re-committed here, but a denial must stand forever.
+	clock := base.Add(48 * time.Hour)
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+
+	for i := 0; i < 3; i++ {
+		resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+		if err != nil {
+			t.Fatalf("Resolve #%d: %v", i, err)
+		}
+		if resp.GetAllowed() {
+			t.Fatalf("Resolve #%d: denied tuple must still deny", i)
+		}
+		if resp.GetEscalationRef() != Ref(denied) {
+			t.Errorf("Resolve #%d: ref = %q, want the denied CR %q", i, resp.GetEscalationRef(), Ref(denied))
+		}
+		if !strings.HasPrefix(resp.GetGuidance(), "escalation "+Ref(denied)+" was denied") {
+			t.Errorf("Resolve #%d: guidance = %q, want the denial guidance", i, resp.GetGuidance())
+		}
+	}
+
+	if store.count() != 1 || store.creates != 0 || store.deletes != 0 {
+		t.Fatalf("denied tuple must never be re-committed or deleted: count=%d creates=%d deletes=%d",
+			store.count(), store.creates, store.deletes)
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || !IsDenied(objs[0]) {
+		t.Fatalf("the denied CR must stand untouched, got %+v", objs)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// Race window on the reap path: an operator's pending->denied transition
+// lands between commitEscalation's read and its guarded reap delete. The RV
+// precondition fails (conflict); the stale-state fallback must re-check the
+// CR and report a denied hit — not a reused/recorded escalation.
+func TestResolveConcurrentDenialDuringReapReportsDenied(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := escalationCRName("pypi.org", "agents", "builder")
+	store.seed(pendingCR("agents", name, "pypi.org", "1h", metav1.NewTime(base)))
+
+	// Simulate the race: the denial commits after the read but before the
+	// guarded delete executes.
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "denied", "spec", "state"); err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour) // the 1h window lapsed: the reap path runs
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != "agents/"+name {
+		t.Errorf("ref = %q, want the denied CR", resp.GetEscalationRef())
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation agents/"+name+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance (not 'recorded; retry')", resp.GetGuidance())
+	}
+	if store.deletes != 0 || store.creates != 0 {
+		t.Fatalf("a concurrent denial must not be reaped or re-committed: creates=%d deletes=%d", store.creates, store.deletes)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// denyOnCreateStore injects a denied CR right before the first Create: the
+// caller's initial read saw no CR, but by commit time an operator (or a
+// pre-created record) has denied the tuple, so the Create loses the race
+// with the denied CR as the winner.
+type denyOnCreateStore struct {
+	*fakeStore
+	denied *unstructured.Unstructured
+	once   sync.Once
+}
+
+func (d *denyOnCreateStore) Create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	d.once.Do(func() { d.seed(d.denied) })
+	return d.fakeStore.Create(ctx, obj)
+}
+
+// Race window on the create path: the winning CR of the create race is a
+// terminal denied CR (e.g. the operator pre-created the tuple's denial
+// while this Resolve was in flight). The alreadyExists fallback must
+// report a denied hit, not a reused/recorded escalation.
+func TestResolveCreateRaceWithDeniedWinnerReportsDenied(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	name := escalationCRName("pypi.org", "agents", "builder")
+	inner := newFakeStore()
+	store := &denyOnCreateStore{fakeStore: inner, denied: deniedCR("agents", name, "pypi.org", "1h", metav1.NewTime(base))}
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != "agents/"+name {
+		t.Errorf("ref = %q, want the denied CR", resp.GetEscalationRef())
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation agents/"+name+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance (not 'recorded; retry')", resp.GetGuidance())
+	}
+	if inner.count() != 1 {
+		t.Fatalf("the denied winner must stand, got %d CRs", inner.count())
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// Cross-door denial (issue #48): a terminal denial recorded under a
+// DIFFERENT intake door's name — here an /egress-request comment-path
+// denial (egress-req-*, the same {host, ns, sa} input under a different
+// prefix) — also blocks Resolve: no fresh egress-esc- CR is committed and
+// nothing is notified. Denial is terminal per-tuple, not per-name.
+func TestResolveCrossDoorDenialBlocksEscalation(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	denied := deniedCR("agents", requestCRName("api.example.com", "agents", "builder"), "api.example.com", "1h", metav1.NewTime(base))
+	denied.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(denied)
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != Ref(denied) {
+		t.Errorf("ref = %q, want the denied comment-path CR %q", resp.GetEscalationRef(), Ref(denied))
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation "+Ref(denied)+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance", resp.GetGuidance())
+	}
+	if store.count() != 1 || store.creates != 0 {
+		t.Fatalf("no fresh escalation CR may be committed: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// A wildcard denial covers subdomains symmetrically: a denial for
+// "*.example.com" also blocks a Resolve for api.example.com (the scan
+// reuses coversRequest, the comment path's host matcher).
+func TestResolveWildcardDenialCoversSubdomain(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	denied := deniedCR("agents", requestCRName("*.example.com", "agents", "builder"), "*.example.com", "1h", metav1.NewTime(base))
+	denied.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(denied)
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != Ref(denied) {
+		t.Errorf("ref = %q, want the wildcard-denied CR %q", resp.GetEscalationRef(), Ref(denied))
+	}
+	if store.count() != 1 || store.creates != 0 {
+		t.Fatalf("no fresh escalation CR may be committed: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// Denial is the only cross-door blocker: a NON-denied covering record
+// (a lapsed pending comment-path CR for the same tuple) must not stop a
+// fresh escalation commit — only IsDenied blocks.
+func TestResolveNonDeniedCoveringRecordDoesNotBlock(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	// A lapsed pending comment-path CR for the same tuple: covering, but
+	// not a denial, so escalation must still be able to open.
+	stale := pendingCR("agents", requestCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base))
+	stale.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(stale)
+
+	clock := base.Add(48 * time.Hour) // well past the stale CR's TTL
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must still deny")
+	}
+	wantRef := "agents/" + escalationCRName("pypi.org", "agents", "builder")
+	if resp.GetEscalationRef() != wantRef {
+		t.Errorf("ref = %q, want the fresh escalation CR %q", resp.GetEscalationRef(), wantRef)
+	}
+	if store.count() != 2 || store.creates != 1 {
+		t.Fatalf("a non-denied covering record must not block: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 1 || notifier.escalations[0].Outcome != OutcomeCommitted {
+		t.Fatalf("want one committed notification, got %+v", notifier.escalations)
+	}
+}
+
+// The reaper spares terminal denied CRs: their TTL windows may pass, but a
+// denial is a deliberate record, not garbage (reaping it would let a denied
+// tuple silently re-open, issue #48).
+func TestReapSkipsDeniedCR(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(deniedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base)))
+	// A genuinely lapsed pending CR in the same run: exactly that one is reaped.
+	store.seed(pendingCR("agents", escalationCRName("example.com", "agents", "builder"), "example.com", "1h", metav1.NewTime(base)))
+
+	n, err := ReapExpiredPending(context.Background(), store, base.Add(48*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("ReapExpiredPending: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("reaped = %d, want 1 (only the lapsed pending CR)", n)
+	}
+	if store.count() != 1 {
+		t.Fatalf("the denied CR must survive the reaper, got %d CRs", store.count())
+	}
+	obj, err := store.Get(context.Background(), "agents", escalationCRName("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("the denied CR must stand: %v", err)
+	}
+	if !IsDenied(obj) {
+		t.Fatal("the surviving CR must still be denied")
+	}
+}
+
 // (b) A lapsed pending escalation is reaped and replaced on the next Resolve.
 func TestResolveReapsLapsedPending(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)

@@ -23,7 +23,25 @@
 //
 // Dedup: the CR name is derived from {host, namespace, serviceAccount}, so
 // duplicate or rapid-fire Resolve calls reuse the one open CR instead of
-// fanning out unbounded CRs.
+// fanning out unbounded CRs. A CR in the terminal denied state
+// (spec.state=denied, issue #46/#48) is never re-committed: Resolve denies
+// referencing the denied CR, and the reaper spares it. The denial is
+// terminal per-tuple, not per-name: a denied covering record under any
+// other name (e.g. an /egress-request denial, egress-req-*) blocks a fresh
+// escalation commit just the same. The /egress-request
+// comment path (comments.go) enforces the same rule: a denied record is
+// never deleted or replaced, and its reply states the denial instead of
+// "already pending".
+//
+// Denied-state posture: the denial invariant is enforced by pre-commit
+// covering scans on every write path (escalation commit, comment intake,
+// approval) plus resourceVersion-guarded same-CR writes. That makes it
+// exact within a single CR, but best-effort across doors: a covering
+// denial committed by a concurrent operator after the scan — e.g. an
+// approve racing a fresh denial on the same tuple — is not seen by the
+// write and cannot be closed without a transaction (see
+// findDeniedCovering for the remedies considered). The denial record
+// stands until an operator deletes it.
 //
 // The admin approval path (Approver) transitions the pending CR to an
 // approved grant through the same validated-write discipline: proctor.NewGrant
@@ -87,6 +105,11 @@ const (
 	// request or CR-write failure). Enforcement still denies (fail closed);
 	// only the recording failed open.
 	GuidanceUnrecorded = "escalation could not be recorded; retry shortly with exponential backoff"
+	// GuidanceDenied renders when the tuple's CR is in the terminal denied
+	// state (issue #48): the escalation was explicitly rejected, nothing is
+	// re-committed, and the response points at the denial record. No
+	// trailing period: the decision point's DenyBody appends one.
+	GuidanceDenied = "escalation %s was denied; this request is not recorded, contact your operator"
 )
 
 // Outcome labels for the escalation/approval counters.
@@ -95,6 +118,12 @@ const (
 	OutcomeReused       = "reused"
 	OutcomeApproved     = "approved"
 	OutcomeCommitFailed = "commit_failed"
+	// OutcomeDenied marks a Resolve that matched a terminal denied CR:
+	// the deny path answers referencing the denied CR and nothing is
+	// re-committed (issue #48). It is an internal intake outcome — no
+	// notification is emitted for it (commit-then-notify requires a
+	// successful commit, and a denied hit commits nothing).
+	OutcomeDenied = "denied"
 )
 
 // EscalationEvent is the recorded outcome of one escalation intake: emitted
@@ -346,6 +375,19 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		return deny(GuidanceUnrecorded, ""), nil
 	}
 
+	// Terminal denied state (issue #48): the tuple's escalation CR is
+	// denied — the request was explicitly rejected. Deny through the
+	// existing deny path referencing the denied CR; no delete, no
+	// re-commit, and no notification (a denied hit commits nothing).
+	if outcome == OutcomeDenied {
+		s.logger.Info("escalation intake matched a denied CR; denying without re-committing",
+			slog.String("ref", ref),
+			slog.String("host", host),
+			slog.String("namespace", req.GetNamespace()),
+			slog.String("service_account", req.GetServiceAccount()))
+		return deny(fmt.Sprintf(GuidanceDenied, ref), ref), nil
+	}
+
 	// Commit succeeded: record the notification as a separate outcome.
 	// Notification failure is fail-open and never changes the answer.
 	nerr := s.notifier.NotifyEscalation(ctx, EscalationEvent{
@@ -365,14 +407,45 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 }
 
 // commitEscalation commits the pending escalation CR for {host, ns, sa},
-// reusing the deterministic-name CR when one is already open (dedup) and
-// reaping a lapsed one first. It returns the CR reference and the outcome
-// (committed|reused).
+// reusing the deterministic-name CR when one is already open (dedup),
+// reaping a lapsed one first, and short-circuiting on a terminal denied
+// CR — whether recorded under the deterministic name or under another
+// intake door (never delete-and-recreate a denial, issue #48). It returns
+// the CR reference and the outcome (committed|reused|denied).
 func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, err error) {
 	name := escalationCRName(host, req.GetNamespace(), req.GetServiceAccount())
 	existing, gerr := s.store.Get(ctx, req.GetNamespace(), name)
 	switch {
-	case gerr == nil:
+	case gerr == nil && IsDenied(existing):
+		// Terminal denied state (issues #46/#48): this tuple's
+		// escalation was explicitly rejected — it is NOT a lapse and
+		// must never be delete-and-recreated (that would re-open the
+		// escalation path forever). Reuse the denied CR as the
+		// reference; Resolve answers deny referencing it without a
+		// re-commit. The reaper spares denied CRs, so this record
+		// stands until an operator deletes it.
+		return Ref(existing), OutcomeDenied, nil
+	case gerr != nil && !notFound(gerr):
+		return "", "", fmt.Errorf("look up escalation CR: %w", gerr)
+	}
+
+	// Cross-door denied scan (issue #48): a terminal denial blocks this
+	// tuple under ANY name — most notably an /egress-request comment-path
+	// denial (egress-req-*, the same {host, ns, sa} input under a different
+	// prefix) or an operator-written denied CR — so Resolve must not commit
+	// a fresh pending escalation and notify for an explicitly rejected tuple.
+	// This runs before the lapse/reopen branches below so a lapsed or
+	// open record can never mask a denial; the deterministic-name Get above
+	// stays the fast path for the common same-door repeat.
+	denied, derr := s.findDeniedCovering(ctx, host, req.GetNamespace(), req.GetServiceAccount())
+	if derr != nil {
+		return "", "", derr
+	}
+	if denied != nil {
+		return Ref(denied), OutcomeDenied, nil
+	}
+
+	if existing != nil {
 		switch {
 		case !IsPending(existing):
 			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
@@ -412,6 +485,14 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 					slog.String("ref", Ref(existing)))
 				if derr := s.store.DeleteIfUnchanged(ctx, existing.GetNamespace(), existing.GetName(), existing.GetResourceVersion()); derr != nil && !notFound(derr) {
 					if conflict(derr) {
+						// The RV precondition failed: the CR changed concurrently
+						// (e.g. an operator transitioned it pending->denied
+						// between the read above and this delete). Re-fetch so a
+						// terminal denial landing in the race window is reported
+						// as a denied hit, never as a normal reused escalation.
+						if cur, gerr := s.store.Get(ctx, existing.GetNamespace(), existing.GetName()); gerr == nil && IsDenied(cur) {
+							return Ref(cur), OutcomeDenied, nil
+						}
 						return Ref(existing), OutcomeReused, nil
 					}
 					return "", "", fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
@@ -421,8 +502,6 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 				return Ref(existing), OutcomeReused, nil
 			}
 		}
-	case !notFound(gerr):
-		return "", "", fmt.Errorf("look up escalation CR: %w", gerr)
 	}
 
 	obj, err := s.pendingCR(host, req, name)
@@ -432,14 +511,56 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 	if _, cerr := s.store.Create(ctx, obj); cerr != nil {
 		if alreadyExists(cerr) {
 			// Lost a create race for the same deterministic name: reuse the
-			// winner's CR rather than fanning out.
+			// winner's CR rather than fanning out. Re-check its state: if the
+			// winner is a terminal denied CR (e.g. an operator denied the
+			// tuple while this commit was in flight), report a denied hit —
+			// not a reused/recorded escalation (issue #48 invariant).
 			if got, rerr := s.store.Get(ctx, req.GetNamespace(), name); rerr == nil {
+				if IsDenied(got) {
+					return Ref(got), OutcomeDenied, nil
+				}
 				return Ref(got), OutcomeReused, nil
 			}
 		}
 		return "", "", fmt.Errorf("commit escalation CR: %w", cerr)
 	}
 	return obj.GetNamespace() + "/" + obj.GetName(), OutcomeCommitted, nil
+}
+
+// findDeniedCovering scans the namespace for a terminal denied CR —
+// recorded under any name (egress-esc-*, egress-req-*, or operator-written)
+// — whose host patterns cover host within the tuple's scope. Denial is
+// terminal per-tuple, not per-name (issue #48): it blocks re-escalation
+// through every intake door while the record stands. Host matching reuses
+// coversRequest, so a "*.example.com" denial covers "api.example.com"
+// symmetrically with the comment path. Only denials block: lapsed pending
+// or approved records are not cross-door blockers.
+//
+// This scan (and its symmetric counterparts in Approve and findCovering)
+// is best-effort, not transactional: it runs pre-commit, and a covering
+// denial committed after the scan but before the RV-guarded write — e.g.
+// an operator denying egress-req-* while an approval of the same tuple's
+// escalation commits in flight — is invisible to that write. Closing that
+// cross-door window would require one of: (a) a multi-CR transaction —
+// unavailable, the Kubernetes API has none; (b) a post-commit denial
+// re-scan — relocates the race rather than closing it; (c) per-tuple
+// serialization (e.g. a Lease lock) — cross-process cost disproportionate
+// to an operator-vs-operator race window. The accepted posture is
+// documented best-effort: exact within a CR (RV-guarded writes),
+// best-effort across doors. Airtight cross-door denial is out of scope
+// here; it would take a new milestone (and likely a new issue) to justify
+// one of the remedies above.
+func (s *Server) findDeniedCovering(ctx context.Context, host, namespace, serviceAccount string) (*unstructured.Unstructured, error) {
+	objs, err := s.store.List(ctx, namespace, "")
+	if err != nil {
+		return nil, fmt.Errorf("scan for covering denied CR: %w", err)
+	}
+	for _, obj := range objs {
+		if obj != nil && IsDenied(obj) && coversRequest(obj, host, serviceAccount) {
+			return obj, nil
+		}
+	}
+	return nil, nil
 }
 
 // pendingCR builds the pending EgressGrant CR for one escalation. The spec
@@ -507,8 +628,10 @@ func clampString(s string, maxRunes int) string {
 
 // ReapExpiredPending deletes pending escalation CRs whose TTL has lapsed
 // (or whose expiry is not decidable — fail closed: garbage pending records
-// go too). Approved grants are never touched; expiry is re-checked against
-// now at reap time. Returns the number of CRs reaped.
+// go too). Approved grants are never touched; neither are denied CRs
+// (spec.state=denied is a terminal, deliberate record — reaping it would
+// let a denied tuple silently re-open, issue #48). Expiry is re-checked
+// against now at reap time. Returns the number of CRs reaped.
 func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger *slog.Logger) (int, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -519,6 +642,9 @@ func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger 
 	}
 	reaped := 0
 	for _, obj := range objs {
+		if IsDenied(obj) {
+			continue // terminal denial record: never reaped (issue #48)
+		}
 		if !IsPending(obj) {
 			continue
 		}
