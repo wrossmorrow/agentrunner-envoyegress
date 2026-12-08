@@ -25,8 +25,11 @@
 //	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
 //	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
 //	proctor watch-comments --repo <owner>/<name> [--repo ...] --namespace <ns>
-//	    [--service-account <sa>] [--interval 1m] [--github-token <t>|$GITHUB_TOKEN]
+//	    [--service-account <sa>] [--interval 1m]
 //	    [--github-api-url <url>] [--kubeconfig path]
+//	    (GitHub token via $GITHUB_TOKEN or $GH_TOKEN; there is deliberately
+//	    no --github-token flag: a flag value lands in argv, the pod spec, and
+//	    CI logs)
 //
 // The serve listener is one small debug port serving the escalation gRPC
 // surface (h2c), GET /healthz, and GET /metrics (deploy/proctor-service.yaml
@@ -201,7 +204,9 @@ func watchComments(args []string, logger *slog.Logger) error {
 	namespace := fs.String("namespace", "", "Kubernetes namespace committed requests land in (required; it scopes the grant)")
 	serviceAccount := fs.String("service-account", "", "narrow committed requests to one ServiceAccount in that namespace; empty means the whole namespace")
 	interval := fs.Duration("interval", time.Minute, "how often to poll each repo; must be positive")
-	token := fs.String("github-token", "", "GitHub token; defaults to $GITHUB_TOKEN then $GH_TOKEN (never logged)")
+	// No --github-token flag: a flag value lands in argv, the pod spec, and
+	// CI logs. The token comes only from $GITHUB_TOKEN then $GH_TOKEN (may be
+	// empty for public read-only repos); it is never logged.
 	apiURL := fs.String("github-api-url", intake.DefaultGitHubAPIURL, "GitHub REST API base URL (override for GitHub Enterprise or tests)")
 	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for the CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	if err := fs.Parse(args); err != nil {
@@ -222,10 +227,7 @@ func watchComments(args []string, logger *slog.Logger) error {
 		return errors.New("--interval must be positive")
 	}
 
-	tok := *token
-	if tok == "" {
-		tok = os.Getenv("GITHUB_TOKEN")
-	}
+	tok := os.Getenv("GITHUB_TOKEN")
 	if tok == "" {
 		tok = os.Getenv("GH_TOKEN")
 	}

@@ -105,7 +105,10 @@ func (g *GitHubClient) ReplyToIssue(ctx context.Context, repo string, issue int,
 		return errors.New("intake: reply body must not be empty")
 	}
 	var out ghComment
-	return g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/comments/%d", repo, issue),
+	// Create-issue-comment route: /repos/{owner}/{repo}/issues/{issue_number}/comments
+	// (issues and PRs share it — PRs are issues). The /issues/comments/{n}
+	// shape is GET/PATCH/DELETE on an existing comment, not a create route.
+	return g.do(ctx, http.MethodPost, fmt.Sprintf("/repos/%s/issues/%d/comments", repo, issue),
 		map[string]string{"body": body}, &out)
 }
 

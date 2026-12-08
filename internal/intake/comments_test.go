@@ -397,20 +397,72 @@ func TestPollOnceWildcardRepeatDoesNotDuplicate(t *testing.T) {
 }
 
 // TestPollOnceAllowsAfterLapse makes sure dedup does not wedge a scope
-// forever: a lapsed record is not "open", so a fresh request commits.
+// forever: a lapsed record on the deterministic name — the normal terminal
+// state of this flow (approved, then lapsed; approved CRs are never reaped) —
+// must be replaced by a fresh pending CR instead of being answered "already
+// approved" forever.
 func TestPollOnceAllowsAfterLapse(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	store := newFakeStore()
-	store.seed(pendingCR("ns", "egress-req-old", "api.example.com", "1h", metav1.NewTime(now.Add(-2*time.Hour))))
+	name := requestCRName("api.example.com", "ns", "")
+	store.seed(approvedCR("ns", name, "api.example.com", "1h", metav1.NewTime(now.Add(-2*time.Hour)), "alice"))
 	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "still need it after the lapse")}}
 	ci := NewCommentIntake(store, gh, "ns", nil, testClock(now))
 
 	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 		t.Fatalf("PollOnce: %v", err)
 	}
-	if store.count() != 2 {
-		t.Fatalf("store has %d CRs, want the new request alongside the lapsed record (the reaper reaps it)", store.count())
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want exactly 1: the lapsed approved record must be replaced, not wedge the tuple", store.count())
+	}
+	objs, err := store.List(context.Background(), "ns", RequestLabel)
+	if err != nil || len(objs) != 1 || !IsPending(objs[0]) {
+		t.Fatalf("list = %+v (err %v), want the fresh pending replacement CR", objs, err)
+	}
+	if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, "pending") {
+		t.Fatalf("replies = %+v, want a fresh pending confirmation, not an 'already approved' answer", gh.replies)
+	}
+}
+
+// TestPollOnceLapsedCollisionKeepsConcurrentChange guards the replacement
+// delete: if the lapsed CR changes concurrently (here: an approval commits
+// between the intake's read and its delete), the resourceVersion
+// precondition refuses the delete and the changed record is reused — the
+// approval is never destroyed.
+func TestPollOnceLapsedCollisionKeepsConcurrentChange(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := requestCRName("api.example.com", "ns", "")
+	store.seed(pendingCR("ns", name, "api.example.com", "1h", metav1.NewTime(now.Add(-2*time.Hour))))
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "alice", "spec", "approvedBy"); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+	}
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "still need it after the lapse")}}
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want the concurrent approval to stand (1 CR, no replacement)", store.count())
+	}
+	objs, _ := store.List(context.Background(), "ns", "")
+	if len(objs) != 1 || IsPending(objs[0]) {
+		t.Fatalf("the concurrent approval must survive, got %+v", objs)
+	}
+	if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, "already approved") {
+		t.Fatalf("replies = %+v, want an 'already approved' answer for the changed record", gh.replies)
 	}
 }
 
@@ -474,10 +526,11 @@ func TestPollOnceCommitFailureRecordsError(t *testing.T) {
 // handled once.
 func TestPollOnceOverlappingWindowsDoesNotReprocess(t *testing.T) {
 	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	store := newFakeStore()
 	cm := requestComment("api.example.com", "1h", "need it for the migration")
 	gh := &fakeGitHub{comments: []IssueComment{cm}}
-	ci := NewCommentIntake(store, gh, "ns", nil)
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(now))
 
 	for range 3 {
 		if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
@@ -489,6 +542,13 @@ func TestPollOnceOverlappingWindowsDoesNotReprocess(t *testing.T) {
 	}
 	if len(gh.replies) != 1 {
 		t.Fatalf("replies = %d, want 1", len(gh.replies))
+	}
+	// The cursor backs off one second: GitHub's `since` is exclusive and
+	// second-granular, so a comment created in the poll-start second would
+	// otherwise never be returned by any later poll. The overlap is
+	// deduplicated by the ID high-water mark (asserted above).
+	if want := now.Add(-time.Second); !gh.since.Equal(want) {
+		t.Errorf("since = %v, want the poll start backed off one second (%v)", gh.since, want)
 	}
 }
 

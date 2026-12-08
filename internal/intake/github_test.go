@@ -35,7 +35,9 @@ func newGHServer(t *testing.T, pages ...[]ghComment) *ghServer {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(items)
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/comments/"):
+		// The real create-issue-comment route: /repos/o/r/issues/{n}/comments
+		// (NOT /repos/o/r/issues/comments/{n}, which is not a create route).
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/repos/o/r/issues/") && strings.HasSuffix(r.URL.Path, "/comments"):
 			var body map[string]string
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
@@ -167,7 +169,7 @@ func TestReplyToIssuePostsBody(t *testing.T) {
 	if err := c.ReplyToIssue(context.Background(), "o/r", 7, "Egress request recorded as pending ns/x."); err != nil {
 		t.Fatalf("ReplyToIssue: %v", err)
 	}
-	if gotPath != "/repos/o/r/issues/comments/7" {
+	if gotPath != "/repos/o/r/issues/7/comments" {
 		t.Errorf("path = %q", gotPath)
 	}
 	if gotBody != "Egress request recorded as pending ns/x." {

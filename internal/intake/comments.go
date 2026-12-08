@@ -288,7 +288,10 @@ func (c *CommentIntake) PollOnce(ctx context.Context, repo string) error {
 		}
 		c.record(ctx, repo, cm, c.HandleComment(ctx, repo, cm))
 	}
-	c.since = start
+	// Back the cursor off one second: GitHub's `since` is exclusive and
+	// second-granular, so a comment created in the poll-start second would
+	// otherwise never be returned. The 1s overlap is deduplicated by lastID.
+	c.since = start.Add(-time.Second)
 	return nil
 }
 
@@ -323,23 +326,18 @@ func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm Issue
 	if err != nil {
 		return CommentOutcome{Outcome: OutcomeRequestRejected, Reply: rejectionReply(err)}
 	}
-	created, cerr := c.store.Create(ctx, obj)
+	committed, isNew, cerr := c.commitRequestCR(ctx, obj, req.Host)
 	if cerr != nil {
-		if alreadyExists(cerr) {
-			// Lost a race for the same deterministic name (a concurrent
-			// comment, or an escalation for the same tuple): the winner is
-			// the record. Never fan out a second CR.
-			if got, gerr := c.store.Get(ctx, c.namespace, obj.GetName()); gerr == nil {
-				return CommentOutcome{Outcome: OutcomeRequestExisting, Ref: Ref(got), Reply: alreadyReply(got, req.Host)}
-			}
-		}
-		return CommentOutcome{Outcome: OutcomeRequestRejected, Err: fmt.Errorf("commit pending request: %w", cerr),
-			Reply: commitFailedReply(cerr)}
+		return CommentOutcome{Outcome: OutcomeRequestRejected, Err: cerr, Reply: commitFailedReply(cerr)}
 	}
-	ref := obj.GetNamespace() + "/" + obj.GetName()
-	if created != nil {
-		ref = Ref(created)
+	if !isNew {
+		// Lost a race for the same deterministic name and the winner is a
+		// live record (a concurrent comment, or an admin/escalation CR for
+		// the same tuple): the winner is the record. Never fan out a second
+		// CR.
+		return CommentOutcome{Outcome: OutcomeRequestExisting, Ref: Ref(committed), Reply: alreadyReply(committed, req.Host)}
 	}
+	ref := Ref(committed)
 	c.logger.Info("egress request recorded as pending",
 		slog.String("ref", ref),
 		slog.String("repo", repo),
@@ -352,6 +350,72 @@ func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm Issue
 		Committed: true,
 		Reply:     pendingReply(ref, req, cm),
 	}
+}
+
+// commitRequestCR commits the pending CR for one request. When the
+// deterministic name already exists, a lapsed record is stale, not a dedup
+// target: it is deleted (resourceVersion-preconditioned, exactly like the
+// sibling escalation path in commitEscalation) and the fresh CR is committed,
+// so a lapsed pending or — worse, since approved CRs are never reaped —
+// lapsed approved record can never permanently wedge this
+// {host, namespace, serviceAccount} tuple with "already pending/approved".
+// A live record, or one that changed concurrently between the expiry check
+// and the delete, is reused instead: never more than one CR for the tuple.
+// When isNew is false, the returned object is the winning record to reuse.
+func (c *CommentIntake) commitRequestCR(ctx context.Context, obj *unstructured.Unstructured, host string) (*unstructured.Unstructured, bool, error) {
+	created, cerr := c.store.Create(ctx, obj)
+	if cerr == nil {
+		if created != nil {
+			obj = created
+		}
+		return obj, true, nil
+	}
+	if !alreadyExists(cerr) {
+		return nil, false, fmt.Errorf("commit pending request: %w", cerr)
+	}
+	got, gerr := c.store.Get(ctx, obj.GetNamespace(), obj.GetName())
+	if gerr != nil {
+		return nil, false, fmt.Errorf("commit pending request: %w", cerr)
+	}
+	exp, ok := Expiry(got)
+	if !ok || c.now().Before(exp) {
+		// Live record (or an undecidable expiry — fail safe: never delete a
+		// record whose lapse cannot be established): reuse it.
+		return got, false, nil
+	}
+	c.logger.Info("replacing lapsed request CR to re-open the request path",
+		slog.String("ref", Ref(got)), slog.String("host", host))
+	if derr := c.store.DeleteIfUnchanged(ctx, got.GetNamespace(), got.GetName(), got.GetResourceVersion()); derr != nil {
+		switch {
+		case notFound(derr):
+			// The reaper got it first: fall through and commit the fresh CR.
+		case conflict(derr):
+			// The CR changed concurrently (e.g. an approval landed after this
+			// read): the lapse decision is stale — reuse the changed record
+			// rather than destroy it. Re-read so the reply reflects the new
+			// state (falling back to the pre-delete copy on a read failure).
+			if fresh, ferr := c.store.Get(ctx, got.GetNamespace(), got.GetName()); ferr == nil {
+				return fresh, false, nil
+			}
+			return got, false, nil
+		default:
+			return nil, false, fmt.Errorf("delete lapsed request CR %s: %w", Ref(got), derr)
+		}
+	}
+	created, cerr = c.store.Create(ctx, obj)
+	if cerr != nil {
+		if alreadyExists(cerr) {
+			// Another creator won between the delete and this create.
+			if got2, gerr := c.store.Get(ctx, obj.GetNamespace(), obj.GetName()); gerr == nil {
+				return got2, false, nil
+			}
+		}
+		return nil, false, fmt.Errorf("commit pending request: %w", cerr)
+	}
+	if created != nil {
+		obj = created
+	}
+	return obj, true, nil
 }
 
 // record posts the outcome's reply as the separately-recorded notification.
