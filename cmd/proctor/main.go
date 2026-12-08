@@ -10,6 +10,11 @@
 //   - admin approval: `proctor approve` transitions a pending escalation CR
 //     to an approved grant through the validated write path (proctor.NewGrant
 //     invariants, mandatory TTL capped at 168h, provenance), commit-then-notify.
+//   - comment intake (issue #17): `proctor watch-comments` polls configured
+//     repos for `/egress-request <host> <ttl> <reason>` comments and commits a
+//     pending EgressGrant per request (dedup on the CR, replies are the
+//     fail-open notification). It runs here, with the CRD and the write path,
+//     not in agentrunner: agentrunner never imports these types.
 //
 // The Envoy ext_proc server (the "decision-point" role) is a separate binary:
 // cmd/decision-point.
@@ -19,6 +24,9 @@
 //	proctor [serve] [--addr :8443] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
 //	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
 //	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
+//	proctor watch-comments --repo <owner>/<name> [--repo ...] --namespace <ns>
+//	    [--service-account <sa>] [--interval 1m] [--github-token <t>|$GITHUB_TOKEN]
+//	    [--github-api-url <url>] [--kubeconfig path]
 //
 // The serve listener is one small debug port serving the escalation gRPC
 // surface (h2c), GET /healthz, and GET /metrics (deploy/proctor-service.yaml
@@ -82,8 +90,13 @@ func main() {
 			logger.Error("approval failed", "error", err)
 			os.Exit(1)
 		}
+	case "watch-comments":
+		if err := watchComments(args, logger); err != nil {
+			logger.Error("comment intake failed", "error", err)
+			os.Exit(1)
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown subcommand %q; expected one of: serve, approve\n", subcommand)
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q; expected one of: serve, approve, watch-comments\n", subcommand)
 		os.Exit(2)
 	}
 }
@@ -173,6 +186,93 @@ func reapLoop(ctx context.Context, store intake.Store, interval time.Duration, l
 			if n > 0 {
 				logger.Info("reaped lapsed pending escalations", "count", n)
 			}
+		}
+	}
+}
+
+// watchComments runs the /egress-request comment intake (issue #17): it polls
+// the configured repos and turns each request comment into a pending
+// EgressGrant CR (commit first), then posts the reply comment as the separate,
+// fail-open notification.
+func watchComments(args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("watch-comments", flag.ContinueOnError)
+	var repos stringList
+	fs.Var(&repos, "repo", "GitHub repo to poll as <owner>/<name> (repeatable; required)")
+	namespace := fs.String("namespace", "", "Kubernetes namespace committed requests land in (required; it scopes the grant)")
+	serviceAccount := fs.String("service-account", "", "narrow committed requests to one ServiceAccount in that namespace; empty means the whole namespace")
+	interval := fs.Duration("interval", time.Minute, "how often to poll each repo; must be positive")
+	token := fs.String("github-token", "", "GitHub token; defaults to $GITHUB_TOKEN then $GH_TOKEN (never logged)")
+	apiURL := fs.String("github-api-url", intake.DefaultGitHubAPIURL, "GitHub REST API base URL (override for GitHub Enterprise or tests)")
+	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for the CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if len(repos) == 0 {
+		return errors.New("--repo is required (at least one <owner>/<name>)")
+	}
+	for _, r := range repos {
+		if !strings.Contains(r, "/") {
+			return fmt.Errorf("--repo %q must be <owner>/<name>", r)
+		}
+	}
+	if *namespace == "" {
+		return errors.New("--namespace is required")
+	}
+	if *interval <= 0 {
+		return errors.New("--interval must be positive")
+	}
+
+	tok := *token
+	if tok == "" {
+		tok = os.Getenv("GITHUB_TOKEN")
+	}
+	if tok == "" {
+		tok = os.Getenv("GH_TOKEN")
+	}
+	gh, err := intake.NewGitHubClient(tok, *apiURL, nil)
+	if err != nil {
+		return err
+	}
+
+	cfg, err := grants.RestConfig(*kubeconfig)
+	if err != nil {
+		return fmt.Errorf("kubernetes config: %w", err)
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("dynamic client: %w", err)
+	}
+
+	intakeOpts := []intake.CommentIntakeOption{}
+	if *serviceAccount != "" {
+		intakeOpts = append(intakeOpts, intake.WithRequestServiceAccount(*serviceAccount))
+	}
+	ci := intake.NewCommentIntake(intake.NewStore(dyn), gh, *namespace, logger, intakeOpts...)
+
+	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	logger.Info("polling repos for /egress-request comments",
+		"repos", strings.Join(repos, ","), "namespace", *namespace, "interval", *interval)
+
+	t := time.NewTicker(*interval)
+	defer t.Stop()
+	poll := func() {
+		for _, repo := range repos {
+			if err := ci.PollOnce(ctx, repo); err != nil {
+				// Poll failures are recorded, not fatal: the next tick retries,
+				// and nothing is ever allowed while the intake is broken.
+				logger.Warn("comment poll failed", "repo", repo, "error", err.Error())
+			}
+		}
+	}
+	poll()
+	for {
+		select {
+		case <-ctx.Done():
+			logger.Info("comment intake shutting down")
+			return nil
+		case <-t.C:
+			poll()
 		}
 	}
 }

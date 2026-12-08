@@ -236,12 +236,22 @@ posted as an issue or PR comment on the repo that owns the agent workflow.
   `spec.reason` (required) and the commenter's identity as
   `spec.requestedBy` (required). Grants must be attributable; the approval
   comment URL, when available, is recorded as `spec.source`.
-- **Intake owner: pending.** Which component runs the comment-watching
-  controller (agentrunner's controller versus this repo's components) is
-  deliberately deferred to the session-B decision in this repo's plan above;
-  the comment syntax, placement (issue/PR comment), and
-  field semantics above are the stable part of the contract; the intake
-  wiring is not.
+- **Intake owner: this repo (issue #17).** The comment-watching controller is
+  `proctor watch-comments` (`internal/intake`, `internal/intake/github.go`).
+  It lives with the CRD, the invariants and the write path: agentrunner core
+  never imports these types and never reads EgressGrant, so a controller in
+  agentrunner would require exactly the coupling the split prevents. It polls
+  (no webhook receiver, no public inbound endpoint) the configured repos, and
+  for each request either commits a **pending** `EgressGrant` or replies with
+  an actionable rejection (host pattern rules, positive TTL ≤ 168h, reason
+  required) and no CR. Pending state is the settled convention from the
+  escalation path — an empty `spec.approvedBy`, which `internal/grants` refuses
+  to convert, so a comment request can never allow egress on its own; approval
+  is a human flipping that field via `proctor approve`. Dedup: an existing open
+  (pending or approved) record covering the same {host, namespace, scope} gets
+  an "already requested/approved" reply instead of a second CR. Commit-then-
+  notify: the CR commits first and the reply comment is a separate, fail-open
+  outcome (a failed reply never rolls back or retries into a duplicate CR).
 
 ## Failure posture (unchanged, restated for the split)
 
@@ -284,9 +294,12 @@ EgressGrant itself.
   commit-then-record notification, dedup by deterministic CR name, and a
   reaper for lapsed pending CRs; `proctor approve` transitions a pending CR to
   an approved grant through the same validated write path (commit-then-notify).
-  Still open: decide the `/egress-request` comment intake owner.
+  The `/egress-request` comment intake owner is settled (issue #17): this
+  repo, as `proctor watch-comments` — see
+  [the comment contract](#egress-request-comment-contract).
 - **Session C (agentrunner render + conventions):** the render contract
   above; the 403 body convention is ratified in
   [Egress denial convention](#egress-denial-convention-ratified) above —
-  agentrunner docs reference it; still open: decide who runs the
-  `/egress-request` comment-watching controller.
+  agentrunner docs reference it. The `/egress-request` comment-watching
+  controller is this repo's (`proctor watch-comments`, issue #17); agentrunner
+  only renders the sidecar and never reads EgressGrant.

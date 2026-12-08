@@ -1,0 +1,511 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// fakeGitHub is an in-memory CommentClient: canned comments per repo, and
+// recorded replies. It can be made to fail the reply (fail-open path) or the
+// listing (poll failure).
+type fakeGitHub struct {
+	comments []IssueComment
+	replies  []fakeReply
+	// since records the cursor of the last poll (windows overlap by design).
+	since   time.Time
+	polls   int
+	failGet error
+	failPut error
+}
+
+type fakeReply struct {
+	repo  string
+	issue int
+	body  string
+}
+
+func (f *fakeGitHub) ListIssueComments(_ context.Context, _ string, since time.Time) ([]IssueComment, error) {
+	f.polls++
+	f.since = since
+	if f.failGet != nil {
+		return nil, f.failGet
+	}
+	var out []IssueComment
+	for _, c := range f.comments {
+		if !since.IsZero() && !c.CreatedAt.After(since) {
+			continue
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+func (f *fakeGitHub) ReplyToIssue(_ context.Context, repo string, issue int, body string) error {
+	if f.failPut != nil {
+		return f.failPut
+	}
+	f.replies = append(f.replies, fakeReply{repo: repo, issue: issue, body: body})
+	return nil
+}
+
+var _ CommentClient = (*fakeGitHub)(nil)
+
+func testClock(t time.Time) CommentIntakeOption {
+	return WithCommentClock(func() time.Time { return t })
+}
+
+func requestComment(host, ttl, reason string) IssueComment {
+	return requestCommentBody(Command + " " + host + " " + ttl + " " + reason)
+}
+
+func requestCommentBody(body string) IssueComment {
+	return IssueComment{
+		ID:          101,
+		Body:        body,
+		Author:      "agent-runner",
+		HTMLURL:     "https://github.com/o/r/issues/7#issuecomment-101",
+		IssueNumber: 7,
+		CreatedAt:   time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+// TestParseRequest covers the ratified comment contract: one host (exact or
+// wildcard), a bounded positive TTL, a required reason.
+func TestParseRequest(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		body    string
+		want    CommentRequest
+		reject  string
+		notACmd bool
+	}{
+		{
+			name: "exact host",
+			body: "/egress-request wrossmorrowart.com 48h need to fetch release notes",
+			want: CommentRequest{Host: "wrossmorrowart.com", TTL: 48 * time.Hour, Reason: "need to fetch release notes"},
+		},
+		{
+			name: "wildcard host, case-insensitive command, uppercase host",
+			body: "/EGRESS-REQUEST *.Example.COM 30m mirror traffic",
+			want: CommentRequest{Host: "*.example.com", TTL: 30 * time.Minute, Reason: "mirror traffic"},
+		},
+		{
+			name: "quoted reply still parses",
+			body: "> /egress-request api.example.com 1h retrying the request",
+			want: CommentRequest{Host: "api.example.com", TTL: time.Hour, Reason: "retrying the request"},
+		},
+		{name: "not a request", body: "looks fine to me", notACmd: true},
+		{name: "empty", body: "   ", notACmd: true},
+		{
+			name:   "missing ttl and reason",
+			body:   "/egress-request api.example.com",
+			reject: "usage:",
+		},
+		{
+			name:   "host with a port",
+			body:   "/egress-request api.example.com:443 1h port in the host",
+			reject: "not a valid host pattern",
+		},
+		{
+			name:   "host is a URL",
+			body:   "/egress-request https://api.example.com 1h url as host",
+			reject: "not a valid host pattern",
+		},
+		{
+			name:   "ttl is not a duration",
+			body:   "/egress-request api.example.com soon fetch something",
+			reject: "not a duration",
+		},
+		{
+			name:   "ttl is zero",
+			body:   "/egress-request api.example.com 0s fetch something",
+			reject: "positive duration",
+		},
+		{
+			name:   "ttl above the 168h cap",
+			body:   "/egress-request api.example.com 169h fetch something for a long migration",
+			reject: "exceeds the 168h0m0s maximum",
+		},
+		{
+			name:   "reason missing",
+			body:   "/egress-request api.example.com 1h",
+			reject: "reason is required",
+		},
+		{
+			name:   "reason too short",
+			body:   "/egress-request api.example.com 1h no",
+			reject: "reason is required",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ParseRequest(tc.body)
+			switch {
+			case tc.notACmd:
+				if !errors.Is(err, ErrNotARequest) {
+					t.Fatalf("ParseRequest(%q) error = %v, want ErrNotARequest", tc.body, err)
+				}
+			case tc.reject != "":
+				if err == nil || !strings.Contains(err.Error(), tc.reject) {
+					t.Fatalf("ParseRequest(%q) error = %v, want it to mention %q", tc.body, err, tc.reject)
+				}
+				if got != (CommentRequest{}) {
+					t.Fatalf("rejected request must not return a request: %+v", got)
+				}
+			default:
+				if err != nil {
+					t.Fatalf("ParseRequest(%q): unexpected error %v", tc.body, err)
+				}
+				if got != tc.want {
+					t.Fatalf("ParseRequest(%q) = %+v, want %+v", tc.body, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// TestParseRequestFindsTheCommandLine covers comments that carry the command
+// on a later line (and quoted replies), while never treating an arbitrary
+// mention of the verb as a request.
+func TestParseRequestFindsTheCommandLine(t *testing.T) {
+	t.Parallel()
+	got, err := ParseRequest("Please review this:\n> /egress-request api.example.com 2h quoted request line\nthanks")
+	if err != nil {
+		t.Fatalf("ParseRequest: %v", err)
+	}
+	if got.Host != "api.example.com" || got.Reason != "quoted request line" {
+		t.Fatalf("ParseRequest = %+v", got)
+	}
+	for _, body := range []string{
+		"see /egress-request docs for details",           // mid-line mention
+		"Egress request recorded as pending `ns/x` here", // this component's own reply
+	} {
+		if _, err := ParseRequest(body); !errors.Is(err, ErrNotARequest) {
+			t.Fatalf("ParseRequest(%q) = %v, want ErrNotARequest", body, err)
+		}
+	}
+}
+
+// TestPollOnceRecordsPendingRequest is verification (a): a valid comment
+// commits a pending CR with the commenter's provenance and the requested TTL,
+// and confirms by reply. It must not be enforceable (no approvedBy).
+func TestPollOnceRecordsPendingRequest(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("wrossmorrowart.com", "48h", "need the release notes")}}
+	ci := NewCommentIntake(store, gh, "agentrunner-egress", nil,
+		WithRequestServiceAccount("agent-runner"), testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want 1", store.count())
+	}
+	obj, err := store.Get(context.Background(), "agentrunner-egress", onlyCRName(t, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !IsPending(obj) {
+		t.Fatal("committed CR must be pending (empty spec.approvedBy): it must never allow egress")
+	}
+	if !IsEscalation(obj) || obj.GetLabels()[RequestLabel] != "true" {
+		t.Fatalf("CR labels = %v, want the escalation + request markers", obj.GetLabels())
+	}
+	ttl, _, _ := unstructured.NestedString(obj.Object, "spec", "ttl")
+	if ttl != (48 * time.Hour).String() {
+		t.Errorf("spec.ttl = %q, want %q", ttl, (48 * time.Hour).String())
+	}
+	requestedBy, _, _ := unstructured.NestedString(obj.Object, "spec", "requestedBy")
+	if requestedBy != "@agent-runner" {
+		t.Errorf("spec.requestedBy = %q, want the comment author", requestedBy)
+	}
+	reason, _, _ := unstructured.NestedString(obj.Object, "spec", "reason")
+	for _, want := range []string{"need the release notes", "@agent-runner"} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("spec.reason = %q, want it to contain %q", reason, want)
+		}
+	}
+	source, _, _ := unstructured.NestedString(obj.Object, "spec", "source")
+	if source != "https://github.com/o/r/issues/7#issuecomment-101" {
+		t.Errorf("spec.source = %q, want the comment URL", source)
+	}
+	sa, _, _ := unstructured.NestedString(obj.Object, "spec", "scope", "serviceAccount")
+	if sa != "agent-runner" {
+		t.Errorf("spec.scope.serviceAccount = %q, want the configured scope", sa)
+	}
+	hosts, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "hosts", "agentJustifiable")
+	if len(hosts) != 1 || hosts[0] != "wrossmorrowart.com" {
+		t.Errorf("spec.hosts.agentJustifiable = %v, want [wrossmorrowart.com]", hosts)
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("got %d replies, want 1", len(gh.replies))
+	}
+	if gh.replies[0].issue != 7 || !strings.Contains(gh.replies[0].body, "pending") {
+		t.Errorf("reply = %+v, want a pending confirmation on issue 7", gh.replies[0])
+	}
+	if strings.HasPrefix(gh.replies[0].body, Command) {
+		t.Error("the reply must never start with the command verb (it would be re-intaken)")
+	}
+}
+
+// TestPollOnceRejectsInvalidRequests is verification (b): an invalid host or
+// TTL gets an actionable rejection reply and no CR.
+func TestPollOnceRejectsInvalidRequests(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, body, want string }{
+		{"bad host", Command + " https://api.example.com 1h a URL is not a host pattern", "not a valid host pattern"},
+		{"ttl over cap", Command + " api.example.com 200h a TTL beyond the CRD cap", "exceeds the 168h0m0s maximum"},
+		{"bad ttl", Command + " api.example.com yesterday a TTL that is not a duration", "not a duration"},
+		{"no reason", Command + " api.example.com 1h", "reason is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newFakeStore()
+			gh := &fakeGitHub{comments: []IssueComment{requestCommentBody(tc.body)}}
+			ci := NewCommentIntake(store, gh, "ns", nil)
+			if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+				t.Fatalf("PollOnce: %v", err)
+			}
+			if store.count() != 0 {
+				t.Fatalf("store has %d CRs, want 0 for a rejected request", store.count())
+			}
+			if len(gh.replies) != 1 {
+				t.Fatalf("got %d replies, want 1 rejection", len(gh.replies))
+			}
+			if !strings.Contains(gh.replies[0].body, tc.want) {
+				t.Errorf("reply = %q, want it to mention %q", gh.replies[0].body, tc.want)
+			}
+			if !strings.Contains(gh.replies[0].body, "denied") {
+				t.Errorf("reply = %q, want it to state that egress stays denied", gh.replies[0].body)
+			}
+		})
+	}
+}
+
+// TestPollOnceIgnoresOrdinaryComments makes sure the poller never replies to
+// conversation that is not a request.
+func TestPollOnceIgnoresOrdinaryComments(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	gh := &fakeGitHub{comments: []IssueComment{{ID: 5, Body: "thanks!", Author: "human", IssueNumber: 3}}}
+	ci := NewCommentIntake(store, gh, "ns", nil)
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if len(gh.replies) != 0 || store.count() != 0 {
+		t.Fatalf("replies = %d, CRs = %d, want 0/0", len(gh.replies), store.count())
+	}
+}
+
+// TestPollOnceDedupes is verification (c): an existing open request or an
+// approved grant covering the same {host, namespace, scope} produces no
+// second CR — only an "already requested/approved" reply.
+func TestPollOnceDedupes(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	created := metav1.NewTime(now.Add(-time.Hour))
+
+	for _, tc := range []struct {
+		name     string
+		existing func() *unstructured.Unstructured
+		want     string
+	}{
+		{
+			name: "pending request already covers the host",
+			existing: func() *unstructured.Unstructured {
+				return pendingCR("ns", "egress-req-open", "api.example.com", "24h", created)
+			},
+			want: "already pending",
+		},
+		{
+			name: "wildcard request covers a new subdomain",
+			existing: func() *unstructured.Unstructured {
+				o := pendingCR("ns", "egress-req-open", "*.example.com", "24h", created)
+				_ = unstructured.SetNestedSlice(o.Object, []any{"*.example.com"}, "spec", "hosts", "agentJustifiable")
+				return o
+			},
+			want: "already pending",
+		},
+		{
+			name: "approved grant already covers the host",
+			existing: func() *unstructured.Unstructured {
+				return approvedCR("ns", "egress-req-done", "api.example.com", "24h", created, "alice")
+			},
+			want: "already approved",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := newFakeStore()
+			store.seed(tc.existing())
+			gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "please let me through")}}
+			// The seeded records are scoped to the "builder" ServiceAccount,
+			// matching this intake's configured scope.
+			ci := NewCommentIntake(store, gh, "ns", nil,
+				WithRequestServiceAccount("builder"), testClock(now))
+
+			if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+				t.Fatalf("PollOnce: %v", err)
+			}
+			if store.count() != 1 {
+				t.Fatalf("store has %d CRs, want the single pre-existing one (no duplicate)", store.count())
+			}
+			if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, tc.want) {
+				t.Fatalf("replies = %+v, want one mentioning %q", gh.replies, tc.want)
+			}
+		})
+	}
+}
+
+// TestPollOnceWildcardRepeatDoesNotDuplicate checks that repeating a wildcard
+// request (whose own pattern is never "covered" by host matching) still
+// reuses the one CR via the deterministic name.
+func TestPollOnceWildcardRepeatDoesNotDuplicate(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	base := time.Now().Truncate(time.Second)
+	cm := requestComment("*.example.com", "24h", "mirror traffic for the build")
+	cm.CreatedAt = base.Add(-time.Second)
+	gh := &fakeGitHub{comments: []IssueComment{cm}}
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(base))
+
+	for i := range 2 {
+		if i == 1 {
+			// The same request posted again as a fresh comment.
+			gh.comments = []IssueComment{{ID: 202, Body: cm.Body, Author: cm.Author,
+				HTMLURL: cm.HTMLURL, IssueNumber: cm.IssueNumber, CreatedAt: base.Add(time.Second)}}
+		}
+		if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want 1 (repeated wildcard request must reuse the record)", store.count())
+	}
+	if len(gh.replies) != 2 {
+		t.Fatalf("replies = %d, want one per comment", len(gh.replies))
+	}
+}
+
+// TestPollOnceAllowsAfterLapse makes sure dedup does not wedge a scope
+// forever: a lapsed record is not "open", so a fresh request commits.
+func TestPollOnceAllowsAfterLapse(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("ns", "egress-req-old", "api.example.com", "1h", metav1.NewTime(now.Add(-2*time.Hour))))
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "still need it after the lapse")}}
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(now))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 2 {
+		t.Fatalf("store has %d CRs, want the new request alongside the lapsed record (the reaper reaps it)", store.count())
+	}
+}
+
+// TestPollOnceReplyFailureIsFailOpen is verification (d): a failing comment
+// post after a successful CR write leaves the CR in place, records the
+// failure, and never retries into a duplicate CR.
+func TestPollOnceReplyFailureIsFailOpen(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	gh := &fakeGitHub{
+		comments: []IssueComment{requestComment("api.example.com", "1h", "need it for the migration")},
+		failPut:  errors.New("github: 500 Internal Server Error"),
+	}
+	ci := NewCommentIntake(store, gh, "ns", nil)
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want the committed CR to stand after the reply failed", store.count())
+	}
+
+	// A repeated comment (agent retries) must not create a second CR: dedup
+	// lives on the CR, not on the reply.
+	gh.comments = []IssueComment{{
+		ID: 102, Body: Command + " api.example.com 1h need it for the migration", Author: "agent-runner",
+		HTMLURL: "https://github.com/o/r/issues/7#issuecomment-102", IssueNumber: 7,
+		CreatedAt: time.Now().Add(time.Hour),
+	}}
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("second PollOnce: %v", err)
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs after the retry, want 1 (no duplicate CR)", store.count())
+	}
+}
+
+// TestPollOnceCommitFailureRecordsError checks the other side of
+// commit-then-notify: a CR write failure is reported to the agent and no CR
+// exists, and the poll error is surfaced (not silently swallowed).
+func TestPollOnceCommitFailureRecordsError(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	store.failCreate = errors.New("api server unavailable")
+	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "need it for the migration")}}
+	ci := NewCommentIntake(store, gh, "ns", nil)
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if store.count() != 0 {
+		t.Fatalf("store has %d CRs, want 0", store.count())
+	}
+	if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, "could not be recorded") {
+		t.Fatalf("replies = %+v, want one recording the commit failure", gh.replies)
+	}
+}
+
+// TestPollOnceOverlappingWindowsDoesNotReprocess keeps the poll cursor honest:
+// overlapping `since` windows plus the ID high-water mark mean one comment is
+// handled once.
+func TestPollOnceOverlappingWindowsDoesNotReprocess(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore()
+	cm := requestComment("api.example.com", "1h", "need it for the migration")
+	gh := &fakeGitHub{comments: []IssueComment{cm}}
+	ci := NewCommentIntake(store, gh, "ns", nil)
+
+	for range 3 {
+		if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+			t.Fatalf("PollOnce: %v", err)
+		}
+	}
+	if store.count() != 1 {
+		t.Fatalf("store has %d CRs, want 1 (an overlapping window must not re-process)", store.count())
+	}
+	if len(gh.replies) != 1 {
+		t.Fatalf("replies = %d, want 1", len(gh.replies))
+	}
+}
+
+// TestPollOnceNotWired guards the fail-closed wiring check.
+func TestPollOnceNotWired(t *testing.T) {
+	t.Parallel()
+	ci := NewCommentIntake(newFakeStore(), &fakeGitHub{}, "", nil)
+	if err := ci.PollOnce(context.Background(), "o/r"); err == nil {
+		t.Fatal("PollOnce without a namespace must fail closed")
+	}
+}
+
+func onlyCRName(t *testing.T, s *fakeStore) string {
+	t.Helper()
+	objs, err := s.List(context.Background(), "", RequestLabel)
+	if err != nil || len(objs) != 1 {
+		t.Fatalf("list request CRs: %v (n=%d)", err, len(objs))
+	}
+	return objs[0].GetName()
+}

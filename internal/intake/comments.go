@@ -1,0 +1,551 @@
+// /egress-request comment intake (issue #17): agents request temporary egress
+// by posting a comment on the repo that owns the workflow, and this component
+// turns that comment into a *pending* EgressGrant CR.
+//
+//	/egress-request <host> <ttl> <reason>
+//
+// The controller lives in this repo, with the CRD, the invariants and the
+// write path: the agentrunner core never imports any of this, and it never
+// reads EgressGrant itself (NOTES.md / docs/ARCHITECTURE.md). Polling (rather
+// than a webhook receiver) is deliberate at current scale: no public inbound
+// endpoint, no webhook signature secret to manage.
+//
+// Pending-vs-active (the same convention issue #16 settled, reused here):
+// a pending record is an EgressGrant whose spec.approvedBy is empty. The CRD
+// reserves status for observation only and nothing reconciles status into
+// policy, so a status-based pending state could be misread as allowance;
+// instead internal/grants.ConvertGrant *refuses* a CR without spec.approvedBy,
+// so the enforcement plane can never allow from a pending comment request.
+// Approval flips the existing admin-only marker (spec.approvedBy) through the
+// validated write path (`proctor approve`), and a human — never the commenter
+// — is the approver. No second CRD, no private grant store.
+//
+// Commit-then-notify: the CR write commits first; the reply comment on the
+// issue/PR is the separately recorded outcome. A failed reply never rolls the
+// commit back and is never retried into a second CR (dedup is on the CR
+// itself, so a retried comment would only ever answer "already requested").
+package intake
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sort"
+	"strings"
+	"time"
+
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
+)
+
+// Command is the comment verb agents post to request temporary egress. It is
+// part of the ratified contract (docs/ARCHITECTURE.md § "/egress-request
+// comment contract") and is matched case-insensitively as the first word of a
+// comment line (markdown quote markers stripped).
+const Command = "/egress-request"
+
+// RequestLabel marks EgressGrant CRs committed by the /egress-request comment
+// intake. Comment requests carry it *in addition to* EscalationLabel so the
+// existing lapsed-pending reaper reaps them; the label never affects
+// enforcement (see IsPending).
+const RequestLabel = "agentrunner.dev/egress-request"
+
+// minReasonLen mirrors the CRD's spec.reason minLength: an empty or 1-2
+// character justification is not attributable provenance.
+const minReasonLen = 3
+
+// maxSourceLen mirrors the CRD's spec.source maxLength (the comment URL).
+const maxSourceLen = 1024
+
+// usageHelp is appended to every rejection so the rejection is actionable for
+// the agent (the agent is the client — same philosophy as the 403 body).
+var usageHelp = "usage: `" + Command + " <host> <ttl> <reason>` — <host> is a hostname or a " +
+	"`*.example.com` wildcard, <ttl> is a Go duration greater than 0s and no more than " + maxTTL.String() +
+	", <reason> is a required justification of at least " + fmt.Sprint(minReasonLen) + " characters"
+
+// ErrNotARequest marks a comment that is not a /egress-request at all: the
+// poll loop skips those silently and posts nothing.
+var ErrNotARequest = errors.New("intake: comment is not an /egress-request")
+
+// CommentRequest is a validated /egress-request comment.
+type CommentRequest struct {
+	// Host is the normalized host pattern: a bare hostname or a
+	// "*."-prefixed wildcard (the same syntax grants use).
+	Host string
+	// TTL is the requested duration: positive and <= 168h (the CRD's CEL cap).
+	TTL time.Duration
+	// Reason is the trimmed justification (caller-controlled, clamped to the
+	// CRD's spec.reason maxLength before the CR is built).
+	Reason string
+}
+
+// ParseRequest parses one comment body into a CommentRequest, or returns an
+// error whose message is the rejection text posted back to the commenter.
+//
+// Parsing is strict and fail closed: one host per comment (multiple hosts
+// need multiple comments), a bare hostname or "*.domain" wildcard (no ports,
+// paths, URLs, or spaces), a positive Go duration TTL bounded by the CRD's
+// 168h cap, and a required reason. Anything else is rejected with an
+// actionable message and no CR.
+func ParseRequest(body string) (CommentRequest, error) {
+	line := requestLine(body)
+	if line == "" {
+		return CommentRequest{}, ErrNotARequest
+	}
+	args := strings.Fields(line)[1:]
+	if len(args) < 2 {
+		return CommentRequest{}, fmt.Errorf("%s rejected: expected <host>, <ttl> and <reason>. %s", Command, usageHelp)
+	}
+	req := CommentRequest{}
+	hostRaw, ttlRaw := args[0], args[1]
+	req.Reason = strings.Join(args[2:], " ")
+
+	// Host: identical pattern rules to grants — bare hostname or "*." wildcard,
+	// normalized through the same policy.NormalizeHost the decision core uses.
+	wildcard := strings.HasPrefix(hostRaw, "*.")
+	h, ok := policy.NormalizeHost(strings.TrimPrefix(hostRaw, "*."))
+	if !ok {
+		return CommentRequest{}, fmt.Errorf("%s rejected: %q is not a valid host pattern. %s", Command, hostRaw, usageHelp)
+	}
+	if wildcard {
+		req.Host = "*." + h
+	} else {
+		req.Host = h
+	}
+
+	ttl, err := time.ParseDuration(ttlRaw)
+	if err != nil {
+		return CommentRequest{}, fmt.Errorf("%s rejected: %q is not a duration (try 30m or 48h). %s", Command, ttlRaw, usageHelp)
+	}
+	if ttl <= 0 {
+		return CommentRequest{}, fmt.Errorf("%s rejected: %q must be a positive duration — there are no \"no expiry\" grants. %s", Command, ttlRaw, usageHelp)
+	}
+	// Re-validate the CRD's CEL cap here: admission is best-effort and a
+	// bypassed schema must never extend a request past the documented maximum.
+	if ttl > maxTTL {
+		return CommentRequest{}, fmt.Errorf("%s rejected: %s exceeds the %s maximum (the CRD has no \"no expiry\" grants); request a shorter TTL or split it into separate requests. %s", Command, ttl, maxTTL, usageHelp)
+	}
+	req.TTL = ttl
+
+	if len([]rune(strings.TrimSpace(req.Reason))) < minReasonLen {
+		return CommentRequest{}, fmt.Errorf("%s rejected: a reason is required — grants must be attributable. %s", Command, usageHelp)
+	}
+	return req, nil
+}
+
+// requestLine returns the comment line that carries the command, or "" when
+// the comment is not a request. Markdown quote markers are stripped, so a
+// request posted as a quoted reply still parses; the command must still be the
+// first word of its line, which is what keeps this component's own replies
+// (they never start with the command) from being re-intaken.
+func requestLine(body string) string {
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		for strings.HasPrefix(trimmed, ">") {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))
+		}
+		if trimmed == "" {
+			continue
+		}
+		if fields := strings.Fields(trimmed); len(fields) > 0 && strings.EqualFold(fields[0], Command) {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+// IssueComment is the subset of a GitHub issue/PR comment the intake needs.
+// The comment may sit on an issue or on a pull request; IssueNumber is the
+// conversation the reply goes back to.
+type IssueComment struct {
+	ID          int64
+	Body        string
+	Author      string
+	HTMLURL     string
+	IssueNumber int
+	CreatedAt   time.Time
+}
+
+// CommentClient is the GitHub surface the comment intake uses. Implementations
+// must never panic on a bad response: an error means "poll again", never
+// "allow".
+type CommentClient interface {
+	// ListIssueComments returns issue/PR conversation comments created after
+	// since, oldest first. since is the previous poll's start time, so a
+	// comment created during an in-flight poll is picked up by the next one
+	// (overlapping windows are fine: comments are deduped by ID).
+	ListIssueComments(ctx context.Context, repo string, since time.Time) ([]IssueComment, error)
+	// ReplyToIssue posts a comment on the issue/PR conversation.
+	ReplyToIssue(ctx context.Context, repo string, issue int, body string) error
+}
+
+// Comment outcome labels (used in logs and, on the reply, implied by the
+// text; kept as stable tokens).
+const (
+	OutcomeRequestPending  = "request_pending"
+	OutcomeRequestRejected = "request_rejected"
+	OutcomeRequestExisting = "request_existing"
+)
+
+// CommentOutcome is the result of handling one comment: the reply body to
+// post (empty when the comment was not a request) and whether a CR was
+// committed for it.
+type CommentOutcome struct {
+	// Outcome is OutcomeRequestPending, OutcomeRequestRejected or
+	// OutcomeRequestExisting.
+	Outcome string
+	// Ref is the committed (or already-existing) CR reference "namespace/name".
+	Ref string
+	// Reply is the comment body to post back; empty means post nothing.
+	Reply string
+	// Committed reports whether this call committed a new pending CR.
+	Committed bool
+	// Err is the commit error, when the CR write failed. The reply is still
+	// posted (fail-open) so the agent learns its request was not recorded.
+	Err error
+}
+
+// CommentIntake turns /egress-request comments into pending EgressGrant CRs.
+type CommentIntake struct {
+	store          Store
+	gh             CommentClient
+	logger         *slog.Logger
+	namespace      string
+	serviceAccount string
+	now            func() time.Time
+	// since/lastID are the poll cursor: overlapping `since` windows plus a
+	// monotonic ID high-water mark keep one comment from being handled twice
+	// without an unbounded set of processed IDs.
+	since  time.Time
+	lastID int64
+}
+
+// CommentIntakeOption customizes a CommentIntake.
+type CommentIntakeOption func(*CommentIntake)
+
+// WithRequestServiceAccount narrows committed requests to one ServiceAccount
+// within the namespace (the grant scope key is {namespace, serviceAccount}).
+// Empty (default) means the whole namespace.
+func WithRequestServiceAccount(sa string) CommentIntakeOption {
+	return func(c *CommentIntake) { c.serviceAccount = strings.TrimSpace(sa) }
+}
+
+// WithCommentClock overrides the clock (tests).
+func WithCommentClock(now func() time.Time) CommentIntakeOption {
+	return func(c *CommentIntake) { c.now = now }
+}
+
+// NewCommentIntake builds the comment intake. store and gh are required;
+// namespace is the Kubernetes namespace committed requests land in. A nil
+// logger falls back to slog.Default.
+func NewCommentIntake(store Store, gh CommentClient, namespace string, logger *slog.Logger, opts ...CommentIntakeOption) *CommentIntake {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	c := &CommentIntake{store: store, gh: gh, logger: logger, namespace: namespace, now: time.Now}
+	for _, opt := range opts {
+		opt(c)
+	}
+	return c
+}
+
+// PollOnce polls one repo once and handles every not-yet-seen comment.
+//
+// Ordering is commit-then-notify per comment: the pending CR is committed
+// first, and only then is the reply comment posted. A reply failure is
+// recorded (warn log) and never changes the committed state — it is never
+// retried into a second CR, because dedup lives on the CR itself.
+//
+// It returns an error only when the poll itself (listing comments) failed;
+// per-comment handling errors are recorded and do not abort the batch.
+func (c *CommentIntake) PollOnce(ctx context.Context, repo string) error {
+	if c == nil || c.store == nil || c.gh == nil || c.namespace == "" {
+		return errors.New("intake: comment intake not wired")
+	}
+	start := c.now()
+	comments, err := c.gh.ListIssueComments(ctx, repo, c.since)
+	if err != nil {
+		return fmt.Errorf("intake: list comments in %s: %w", repo, err)
+	}
+	sort.SliceStable(comments, func(i, j int) bool { return comments[i].ID < comments[j].ID })
+	for _, cm := range comments {
+		if cm.ID <= c.lastID {
+			continue // already handled in an earlier (overlapping) poll
+		}
+		c.lastID = cm.ID
+		if _, err := ParseRequest(cm.Body); err != nil {
+			if errors.Is(err, ErrNotARequest) {
+				continue // not a request; never reply to ordinary conversation
+			}
+			// Malformed request: reply with the actionable rejection, no CR.
+			c.record(ctx, repo, cm, CommentOutcome{Outcome: OutcomeRequestRejected, Reply: rejectionReply(err)})
+			continue
+		}
+		c.record(ctx, repo, cm, c.HandleComment(ctx, repo, cm))
+	}
+	c.since = start
+	return nil
+}
+
+// HandleComment handles one /egress-request comment without posting anything:
+// validate (already done by the caller), dedup against open requests, then
+// commit the pending CR. Commit failure is returned, never allowed to look
+// like success.
+func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm IssueComment) CommentOutcome {
+	req, err := ParseRequest(cm.Body)
+	if err != nil {
+		if errors.Is(err, ErrNotARequest) {
+			return CommentOutcome{}
+		}
+		return CommentOutcome{Outcome: OutcomeRequestRejected, Reply: rejectionReply(err)}
+	}
+
+	// Dedup: an existing open request (pending) or approved grant covering the
+	// same {host, namespace, scope} means no second CR — reply instead.
+	existing, err := c.findCovering(ctx, req.Host)
+	if err != nil {
+		// Fail closed on the write, not on the answer: no CR is committed and
+		// the agent is told to retry rather than shown a false confirmation.
+		return CommentOutcome{Outcome: OutcomeRequestRejected, Err: err,
+			Reply: rejectionReply(fmt.Errorf("could not check existing requests: %w", err))}
+	}
+	if existing != nil {
+		return CommentOutcome{Outcome: OutcomeRequestExisting, Ref: Ref(existing),
+			Reply: alreadyReply(existing, req.Host)}
+	}
+
+	obj, err := c.requestCR(cm, req)
+	if err != nil {
+		return CommentOutcome{Outcome: OutcomeRequestRejected, Reply: rejectionReply(err)}
+	}
+	created, cerr := c.store.Create(ctx, obj)
+	if cerr != nil {
+		if alreadyExists(cerr) {
+			// Lost a race for the same deterministic name (a concurrent
+			// comment, or an escalation for the same tuple): the winner is
+			// the record. Never fan out a second CR.
+			if got, gerr := c.store.Get(ctx, c.namespace, obj.GetName()); gerr == nil {
+				return CommentOutcome{Outcome: OutcomeRequestExisting, Ref: Ref(got), Reply: alreadyReply(got, req.Host)}
+			}
+		}
+		return CommentOutcome{Outcome: OutcomeRequestRejected, Err: fmt.Errorf("commit pending request: %w", cerr),
+			Reply: commitFailedReply(cerr)}
+	}
+	ref := obj.GetNamespace() + "/" + obj.GetName()
+	if created != nil {
+		ref = Ref(created)
+	}
+	c.logger.Info("egress request recorded as pending",
+		slog.String("ref", ref),
+		slog.String("repo", repo),
+		slog.String("author", cm.Author),
+		slog.String("host", req.Host),
+		slog.Duration("ttl", req.TTL))
+	return CommentOutcome{
+		Outcome:   OutcomeRequestPending,
+		Ref:       ref,
+		Committed: true,
+		Reply:     pendingReply(ref, req, cm),
+	}
+}
+
+// record posts the outcome's reply as the separately-recorded notification.
+// Fail-open: a posting failure is logged and never affects the committed CR.
+func (c *CommentIntake) record(ctx context.Context, repo string, cm IssueComment, out CommentOutcome) {
+	if out.Reply == "" {
+		return
+	}
+	if cm.IssueNumber <= 0 {
+		c.logger.Warn("cannot reply: comment has no issue/PR number",
+			slog.String("repo", repo), slog.String("comment", cm.HTMLURL))
+		return
+	}
+	if err := c.gh.ReplyToIssue(ctx, repo, cm.IssueNumber, out.Reply); err != nil {
+		// Fail-open, like audit shipping: the committed CR stands, the
+		// notification is what failed. Never retried (no duplicate CR path).
+		c.logger.Error("egress request reply comment failed (fail-open; committed state stands)",
+			slog.String("repo", repo),
+			slog.Int("issue", cm.IssueNumber),
+			slog.String("outcome", out.Outcome),
+			slog.String("ref", out.Ref),
+			slog.String("error", err.Error()))
+		return
+	}
+	if out.Err != nil {
+		// The commit failed but the agent was told; keep it visible.
+		c.logger.Error("egress request not recorded",
+			slog.String("repo", repo), slog.String("outcome", out.Outcome), slog.String("error", out.Err.Error()))
+	}
+}
+
+// findCovering returns an open CR (pending or approved, not lapsed) in the
+// configured namespace whose host patterns cover host in the configured
+// scope, or nil when nothing covers it. An undecidable expiry counts as
+// covering: dedup is conservative, because a duplicate CR is the failure
+// mode to avoid and a stale record is reaped by the reaper.
+//
+// It lists every CR in the namespace, not just comment-intake ones: an
+// admin-written or escalation CR covering the same {host, namespace, scope}
+// is exactly the "already requested/approved" case the contract asks for.
+func (c *CommentIntake) findCovering(ctx context.Context, host string) (*unstructured.Unstructured, error) {
+	objs, err := c.store.List(ctx, c.namespace, "")
+	if err != nil {
+		return nil, fmt.Errorf("list existing requests: %w", err)
+	}
+	var first *unstructured.Unstructured
+	for _, obj := range objs {
+		if obj == nil || !coversRequest(obj, host, c.serviceAccount) {
+			continue
+		}
+		if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
+			continue // lapsed: a new request is legitimate
+		}
+		if first == nil {
+			first = obj
+		}
+	}
+	return first, nil
+}
+
+// coversRequest reports whether obj's host patterns cover host within the
+// given serviceAccount scope. Matching uses the same policy matcher as the
+// static allowlist (wildcards include the apex), so a pending request for
+// "*.example.com" is recognized as covering "api.example.com"; a requested
+// wildcard pattern also matches an identical recorded pattern.
+func coversRequest(obj *unstructured.Unstructured, host, serviceAccount string) bool {
+	agentJustifiable, ajErr := hostList(obj, "agentJustifiable")
+	adminOnly, aoErr := hostList(obj, "adminOnly")
+	if ajErr != nil || aoErr != nil {
+		return false // malformed host list: never treat it as covering
+	}
+	hosts := append(append([]string{}, agentJustifiable...), adminOnly...)
+	if len(hosts) == 0 {
+		return false
+	}
+	if strings.HasPrefix(host, "*.") {
+		if !patternRecorded(hosts, host) {
+			return false
+		}
+	} else if !policy.NewPolicy(hosts).Evaluate(host).Allowed {
+		return false
+	}
+	objSA, _, saErr := unstructured.NestedString(obj.Object, "spec", "scope", "serviceAccount")
+	if saErr != nil {
+		return false
+	}
+	return strings.TrimSpace(objSA) == strings.TrimSpace(serviceAccount)
+}
+
+// patternRecorded reports whether hosts lists the same wildcard pattern.
+func patternRecorded(hosts []string, pattern string) bool {
+	for _, h := range hosts {
+		if strings.EqualFold(h, pattern) {
+			return true
+		}
+	}
+	return false
+}
+
+// requestCR builds the pending EgressGrant CR for one request. approvedBy is
+// deliberately absent so the CR is pending (IsPending) and grants.ConvertGrant
+// refuses it — enforcement cannot allow from a comment request.
+func (c *CommentIntake) requestCR(cm IssueComment, req CommentRequest) (*unstructured.Unstructured, error) {
+	// Provenance: the commenter is the requester, the reason is the
+	// justification, and the comment URL is the source reference. Caller-
+	// controlled strings are clamped to the CRD's maxLength limits so the
+	// Create cannot be rejected for oversized strings (which would lose the
+	// only operator-visible record).
+	reason := clampString(fmt.Sprintf("%s (requested by @%s, comment #%d)", req.Reason, cm.Author, cm.IssueNumber), maxReasonLen)
+	requestedBy := clampString("@"+cm.Author, maxRequestedByLen)
+	if requestedBy == "@" {
+		return nil, errors.New("comment has no author; the request is not attributable")
+	}
+	// Validate through the same constructor the decision core uses, so a
+	// malformed request can never be committed.
+	if _, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          []string{req.Host},
+		Namespace:      c.namespace,
+		ServiceAccount: c.serviceAccount,
+		ExpiresAt:      c.now().Add(req.TTL),
+		Justification:  reason,
+		RequestedBy:    requestedBy,
+	}); err != nil {
+		return nil, err
+	}
+	spec := map[string]any{
+		"ttl":         req.TTL.String(),
+		"requestedBy": requestedBy,
+		"reason":      reason,
+		"hosts": map[string]any{
+			"agentJustifiable": []any{req.Host},
+		},
+	}
+	if url := clampString(cm.HTMLURL, maxSourceLen); url != "" {
+		spec["source"] = url
+	}
+	if c.serviceAccount != "" {
+		spec["scope"] = map[string]any{"serviceAccount": c.serviceAccount}
+	}
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "egress.agentrunner.dev/v1alpha1",
+		"kind":       "EgressGrant",
+		"metadata": map[string]any{
+			"name":      requestCRName(req.Host, c.namespace, c.serviceAccount),
+			"namespace": c.namespace,
+			"labels": map[string]any{
+				EscalationLabel: "true", // reuse the lapsed-pending reaper
+				RequestLabel:    "true",
+			},
+		},
+		"spec": spec,
+	}}
+	return obj, nil
+}
+
+// requestCRName derives a deterministic CR name from the request scope
+// {host, namespace, serviceAccount} so a repeated comment reuses (and is
+// answered by) the one open record instead of fanning out CRs.
+func requestCRName(host, namespace, serviceAccount string) string {
+	sum := sha256.Sum256([]byte(host + "\x00" + namespace + "\x00" + serviceAccount))
+	return "egress-req-" + hex.EncodeToString(sum[:])[:16]
+}
+
+// Reply texts. The agent is the client: every outcome states what happened
+// and that access stays denied until a human approves. Replies deliberately
+// never start with the command verb, so they are never re-intaken.
+// None of these start with the command verb: a reply is itself a comment the
+// poller sees, and a reply that re-parsed as a request would loop.
+func rejectionReply(err error) string {
+	return fmt.Sprintf("Egress request rejected: %s\n\nNo EgressGrant was created; egress to this host stays denied.", errMessage(err))
+}
+
+func commitFailedReply(err error) string {
+	return fmt.Sprintf("Egress request could not be recorded: %s\n\nNo EgressGrant was created; egress stays denied. "+
+		"This is an intake failure, not a policy decision — please post the request again shortly.", errMessage(err))
+}
+
+func pendingReply(ref string, req CommentRequest, cm IssueComment) string {
+	return fmt.Sprintf("Egress request recorded as pending `%s` for `%s` (ttl %s, requested by @%s).\n\n"+
+		"A human reviewer must still approve it; egress to this host stays denied until then.",
+		ref, req.Host, req.TTL, cm.Author)
+}
+
+func alreadyReply(obj *unstructured.Unstructured, host string) string {
+	if IsPending(obj) {
+		return fmt.Sprintf("Egress request for `%s` is already pending: `%s` covers it.\n\n"+
+			"No duplicate EgressGrant was created; egress stays denied until a human approves that request.", host, Ref(obj))
+	}
+	return fmt.Sprintf("Egress request for `%s` is already approved: `%s` covers it.\n\nNo new EgressGrant was created.", host, Ref(obj))
+}
+
+func errMessage(err error) string {
+	if err == nil {
+		return "invalid request"
+	}
+	return strings.TrimSpace(err.Error())
+}

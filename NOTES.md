@@ -132,9 +132,13 @@ conventions), preceded by the role-split rename follow-up.
   is pending in the agentrunner repo.
 - **Migrate vs parallel-run** of squid/envoy backends in agentrunner: leaning
   parallel with a per-deployment flag (`spec.agent.egress.backend`).
-- **Pending-grant creation path:** who runs the controller that turns
-  `/egress-request` comments into pending CRs — proctor repo or
-  github-agent-runner? Affects where the CRD watcher lives.
+- **Pending-grant creation path:** resolved (issue #17) — this repo. The
+  `/egress-request` comment intake is `proctor watch-comments`
+  (`internal/intake`): it polls the configured repos, commits a *pending*
+  EgressGrant CR per request (empty `spec.approvedBy`, so enforcement can
+  never allow from it), replies with actionable rejections, dedups against
+  existing open records, and treats the reply comment as a fail-open
+  notification after the commit.
 - **TokenReview cache TTL / invalidation** and whether admin path reuses the
   same authN or gets its own (handoff says separate authN; mechanism open).
 - **Denial observability:** metrics format (Envoy stats vs proctor-emitted),
