@@ -1,0 +1,99 @@
+name: Agent Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSE'
+      - '.gitignore'
+      - 'docs/**'
+      - 'testdata/*'
+
+permissions: {}
+
+concurrency:
+  group: agent-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      ${{
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]' &&
+        github.actor != 'renovate[bot]' &&
+        !contains(github.event.pull_request.labels.*.name, 'skip-agent-review') &&
+        !contains(github.event.pull_request.title, '[skip review]')
+      }}
+    permissions:
+      contents: read
+      pull-requests: write
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-review.yml@v0
+    with:
+      runner: agentrunner-envoyegress-review
+      instructions: |
+        Review the PR diff against ${{ github.base_ref }}.
+        Deterministic checks (gofmt, go vet, go test -race, actionlint)
+        already run in CI—do NOT spend turns repeating style or formatting nits.
+
+        Focus strictly on HIGH-SIGNAL issues:
+        1. Security & fail-closed egress boundaries:
+           - Ensure egress enforcement is strictly fail-closed on missing, expired, or
+             unparseable policy/grant state and never silently allows on error.
+           - Verify RBAC roles, TokenReview / workload identity checks, and CRD grants
+             remain least-privilege and cannot be spoofed across pods or namespaces.
+           - Ensure audit log emission remains fail-open/non-blocking so sink outages do
+             not bypass or stall enforcement, and no secrets/tokens are logged.
+        2. Concurrency, cache consistency & race conditions:
+           - Look for watch/informer cache races, stale allowlist snapshots, context
+             cancellation leaks, and blocking operations on the hot ext_proc path.
+        3. Cross-layer consistency & critical runtime bugs:
+           - Broken gRPC/ext_proc status or stream handling, unhandled error drops, or
+             drift across Go packages, CRD schemas, RBAC, and deployment manifests.
+
+        Do NOT report:
+        - Missing unit tests or test coverage gaps unless an essential security invariant is completely untested.
+        - Missing documentation in README.md or manifest comments.
+        - Theoretical input sanitization nits unless externally exploitable.
+
+        Severity rules:
+        - `error`: Only for concrete logic bugs, runtime panics, RBAC permission errors, or fail-open/security bypasses.
+        - `warning`: Plausible race conditions or state-loss edges that can occur in normal operation.
+        - Do NOT emit `info`-level findings for documentation, style, or hypothetical future improvements.
+
+        For small, locally verified fixes inside a single diff hunk, you may include a
+        "suggestion" (and optional "startLine" < "line") on the inline comment.
+
+        Note that `bot/*` PRs cannot modify `.github/workflows/**` or `CODEOWNERS`, so missing
+        workflow wiring on a plumbing PR should use `info` severity (or be omitted), not `warning` or `error`.
+      fail-on: error
+      output: suggest
+
+  resolve_threads:
+    name: Resolve Addressed Review Threads
+    needs: review
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        (needs.review.result == 'success' || needs.review.result == 'failure') &&
+        vars.AGENT_REVIEW_BOT_LOGIN != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '' &&
+        needs.review.outputs.pending-resolved-thread-ids != '[]'
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: wrossmorrow/github-agent-runner/actions/workflow-helper@v0
+        with:
+          mode: resolve-threads
+          repo: ${{ github.repository }}
+          token: ${{ github.token }}
+          pr-number: ${{ github.event.pull_request.number }}
+          bot-login: ${{ vars.AGENT_REVIEW_BOT_LOGIN }}
+          thread-ids: ${{ needs.review.outputs.pending-resolved-thread-ids }}
