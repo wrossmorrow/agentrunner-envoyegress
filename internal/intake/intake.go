@@ -334,10 +334,31 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 	case gerr == nil:
 		switch {
 		case !IsPending(existing):
-			// Already approved: the grant (if any) is enforced by the
-			// decision point locally; the initial answer policy is still
-			// deny, and the existing CR is the reference.
-			return Ref(existing), OutcomeReused, nil
+			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
+				// Approved but the grant has lapsed: enforcement denies and no
+				// one will approve this record again (approve refuses an
+				// already-approved CR), so reusing it would permanently wedge
+				// re-escalation for this tuple. Delete it (resourceVersion
+				// precondition: a concurrent mutation — e.g. a re-approval —
+				// makes the lapse decision stale, so reuse instead) and fall
+				// through to commit a fresh pending escalation, reopening the
+				// escalation path.
+				s.logger.Info("deleting lapsed approved escalation to re-open escalation path",
+					slog.String("ref", Ref(existing)))
+				if derr := s.store.DeleteIfUnchanged(ctx, existing.GetNamespace(), existing.GetName(), existing.GetResourceVersion()); derr != nil && !notFound(derr) {
+					if conflict(derr) {
+						return Ref(existing), OutcomeReused, nil
+					}
+					return "", "", fmt.Errorf("delete lapsed approved escalation %s: %w", Ref(existing), derr)
+				}
+			} else {
+				// Already approved and still within its TTL: the grant (if
+				// any) is enforced by the decision point locally; the initial
+				// answer policy is still deny, and the existing CR is the
+				// reference. An undecidable expiry falls here too (fail safe:
+				// never delete a record whose lapse cannot be established).
+				return Ref(existing), OutcomeReused, nil
+			}
 		default:
 			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
 				// Lapsed pending escalation: reap it and commit a fresh one

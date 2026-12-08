@@ -220,14 +220,15 @@ func TestResolveReapsLapsedPending(t *testing.T) {
 	}
 }
 
-// An already-approved CR for the same tuple is reused (still denies), never
-// re-created or un-approved.
+// An already-approved, non-expired CR for the same tuple is reused (still
+// denies), never re-created or un-approved.
 func TestResolveReusesApproved(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store := newFakeStore()
 	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "168h", metav1.NewTime(base), "admin-1"))
 
-	srv := NewServer(store, &fakeNotifier{}, nil)
+	// Pin the clock inside the grant's TTL so the approved CR is not lapsed.
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return base.Add(time.Hour) }))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -241,6 +242,79 @@ func TestResolveReusesApproved(t *testing.T) {
 	objs, _ := store.List(context.Background(), "", EscalationLabel)
 	if IsPending(objs[0]) {
 		t.Fatal("reusing an approved CR must not flip it back to pending")
+	}
+}
+
+// An approved CR whose grant has lapsed must not wedge re-escalation: Resolve
+// deletes it and commits a fresh pending escalation for the same tuple, so
+// the escalation path re-opens instead of silently absorbing every retry.
+func TestResolveReopensEscalationAfterApprovedGrantExpiry(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base), "admin-1"))
+
+	clock := base.Add(48 * time.Hour) // the 1h grant lapsed long ago
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the lapsed approved CR must be replaced by a fresh escalation (count %d)", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || !IsPending(objs[0]) {
+		t.Fatalf("expected a single fresh pending CR after grant expiry, got %+v", objs)
+	}
+	if len(notifier.escalations) != 1 || notifier.escalations[0].Outcome != OutcomeCommitted {
+		t.Fatalf("expected a committed outcome for the successor escalation, got %+v", notifier.escalations)
+	}
+	if resp.GetEscalationRef() != Ref(objs[0]) {
+		t.Errorf("reference %q must point at the fresh CR %q", resp.GetEscalationRef(), Ref(objs[0]))
+	}
+}
+
+// A concurrent mutation of the lapsed approved CR (e.g. a re-approval that
+// refreshes its TTL between the read and the delete) must not be destroyed:
+// the guarded delete carries a resourceVersion precondition and Resolve
+// falls back to reusing the changed CR.
+func TestResolveLapsedApprovedDoesNotDestroyConcurrentChange(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base), "admin-1"))
+
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "168h", "spec", "ttl"); err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must always deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently changed CR must survive the guarded delete, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || objs[0].GetResourceVersion() == "" {
+		t.Fatalf("the concurrently changed CR must stand, got %+v", objs)
 	}
 }
 
