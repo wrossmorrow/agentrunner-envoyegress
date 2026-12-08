@@ -146,10 +146,12 @@ func (d *Decider) Evaluate(req Request) Decision {
 			expired++
 			continue
 		}
-		// Point at the per-iteration copy, never at grants[i]: the GrantSource
-		// contract does not guarantee lifetime of the returned slice, so a
-		// cache-backed source reusing its backing array could otherwise
-		// mutate the decision while callers still read it.
+		// Copy the per-iteration value and its Hosts backing array,
+		// never a reference into grants: the GrantSource contract does
+		// not guarantee lifetime of the returned slice or its Hosts
+		// elements, so a cache-backed source reusing them could
+		// otherwise mutate the decision while callers still read it.
+		g.Hosts = append([]string(nil), g.Hosts...)
 		return Decision{
 			Decision: policy.Decision{Host: host, Allowed: true, Reason: ReasonAllowedGrant},
 			Grant:    &g,

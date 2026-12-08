@@ -189,6 +189,21 @@ func TestDecisionGrantDoesNotAliasSourceSlice(t *testing.T) {
 		got.Grant.ApprovedBy != "carol" || got.Grant.ApprovalRef != "pr/42" {
 		t.Errorf("decision.Grant aliases source-owned memory: %+v", got.Grant)
 	}
+	// The Hosts slice must be deep-copied too: a cache-backed source may
+	// rewrite the Hosts backing array in place after ListGrants returns.
+	srcG := mustGrant(t, EgressGrant{
+		Hosts: []string{"registry.example.com", "quay.example.com"}, Namespace: "agents", ExpiresAt: baseTime.Add(time.Hour),
+	})
+	hostsScratch := []EgressGrant{srcG}
+	dec := NewDecider(nil, GrantFunc(func() ([]EgressGrant, error) { return hostsScratch, nil }), clockAt(baseTime))
+	allow := dec.Evaluate(Request{Namespace: "agents", ServiceAccount: "sa", Host: "registry.example.com"})
+	if !allow.Allowed || allow.Grant == nil {
+		t.Fatalf("want grant allow, got %+v", allow.Decision)
+	}
+	hostsScratch[0].Hosts[1] = "evil.example.com"
+	if len(allow.Grant.Hosts) != 2 || allow.Grant.Hosts[1] != "quay.example.com" {
+		t.Errorf("decision.Grant.Hosts aliases source-owned backing array: %v", allow.Grant.Hosts)
+	}
 }
 
 // A stale-but-readably-fetched cache can only cause denials: an old snapshot
