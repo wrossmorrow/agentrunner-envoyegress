@@ -46,6 +46,13 @@ data:
         - name: decision-point
           type: STATIC
           connect_timeout: 1s
+          # gRPC requires an HTTP/2-capable upstream: without these options
+          # the cluster defaults to HTTP/1.1 and every ext_proc stream the
+          # filter opens against it fails (issue #34). The decision-point
+          # serves plain-text gRPC on loopback, so empty options enable h2c
+          # (HTTP/2 without TLS) for this cluster only. The passthrough
+          # cluster carries generic cleartext TCP and needs no HTTP/2.
+          http2_protocol_options: {}
           load_assignment:
             cluster_name: decision-point
             endpoints:
@@ -112,7 +119,11 @@ data:
                     http_filters:
                       - name: envoy.filters.http.ext_proc
                         typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProc
+                          # The filter's config message is ExternalProcessor, not
+                          # ExtProc: `envoy --mode validate` rejects the old
+                          # spelling with "Unable to get API proto for type"
+                          # (issue #34 audit).
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
                           grpc_service:
                             envoy_grpc:
                               cluster_name: decision-point
@@ -124,7 +135,10 @@ data:
                             # protocol"). 45s = 30s hold + 15s margin.
                             timeout: 45s
                           # request-headers enforcement only (this milestone);
-                          # body/trailer modes are NONE. Same timeout
+                          # body/trailer modes are off. Header/trailer modes
+                          # are HeaderSendMode (DEFAULT/SEND/SKIP — there is no
+                          # NONE; SKIP disables them), body modes are
+                          # BodySendMode (NONE = disabled). Same timeout
                           # invariant as grpc_service.timeout above: the
                           # escalation hold blocks this message's processing,
                           # so message_timeout must also exceed the hold
@@ -132,11 +146,11 @@ data:
                           message_timeout: 45s
                           processing_mode:
                             request_header_mode: SEND
-                            response_header_mode: NONE
+                            response_header_mode: SKIP
                             request_body_mode: NONE
                             response_body_mode: NONE
-                            request_trailer_mode: NONE
-                            response_trailer_mode: NONE
+                            request_trailer_mode: SKIP
+                            response_trailer_mode: SKIP
                           # failure_mode_allow: false == failure_mode_deny:
                           # true: a decision-point outage fails the request
                           # closed (504), never silently allows it.
