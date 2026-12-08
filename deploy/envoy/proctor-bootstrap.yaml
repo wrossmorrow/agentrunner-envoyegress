@@ -13,8 +13,11 @@
 # certificate, so TLS is not terminated and ext_proc cannot inspect TLS
 # bytes). This is NOT a security boundary against a hostile or compromised
 # agent: SNI is client-asserted, so a determined workload can claim any
-# allowlisted name. It filters accidental misrouting at most; the proctor
-# remains the only enforcement layer (for HTTP cleartext). The SNI list must
+# allowlisted name. It filters accidental misrouting at most; the proctor is
+# the only enforcement layer, but even it is advisory against a hostile
+# client — the allowlist check uses the client-asserted :authority/Host and
+# the connection destination is never bound to the checked name (see the
+# cleartext-chain note below). The SNI list must
 # mirror the proctor's --allow list, apex entries included: policy wildcards
 # (*.example.com) also match the apex, but Envoy's server_names wildcard
 # does not, so each wildcard needs an explicit apex entry. TLS termination
@@ -78,8 +81,19 @@ data:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
                     stat_prefix: sni_passthrough
                     cluster: passthrough
-            # Default chain: cleartext HTTP forward-proxy traffic, enforced
+            # Default chain: cleartext HTTP forward-proxy traffic, checked
             # by the ext_proc filter against the static allowlist.
+            # Honest-client limitation: the ext_proc check uses the
+            # client-asserted :authority/Host header only; the route sends
+            # to the ORIGINAL_DST passthrough cluster, so the TCP destination
+            # is whatever the workload dialed and is never bound to the
+            # allowlisted name. A hostile or compromised agent can send
+            # cleartext HTTP with `Host: pypi.org` to any attacker-controlled
+            # IP and be allowed — no TLS trickery required. Against a hostile
+            # client this cleartext path is advisory only; binding the
+            # destination to the checked name (e.g. a dynamic forward proxy /
+            # DNS-resolved cluster keyed off :authority instead of
+            # ORIGINAL_DST) lands with a later milestone.
             - filters:
                 - name: envoy.filters.network.http_connection_manager
                   typed_config:

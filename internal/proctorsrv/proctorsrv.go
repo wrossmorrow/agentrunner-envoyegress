@@ -127,6 +127,15 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 	_ = ctx.SetDynamicMetadata(MetadataNamespace, "caller_service_account", caller.ServiceAccount)
 
 	if !decision.Allowed {
+		// Fail-open audit log: a blocked egress attempt (host, reason, caller
+		// identity) is the primary signal operators need. Logging must never
+		// block or change the deny below.
+		e.logger.Warn("egress denied",
+			slog.String("phase", ctx.GetPhaseName()),
+			slog.String("host", decision.Host),
+			slog.String("reason", decision.Reason),
+			slog.String("caller_namespace", caller.Namespace),
+			slog.String("caller_service_account", caller.ServiceAccount))
 		return ctx.CancelRequest(403,
 			map[string]extproc.HeaderValue{
 				ReasonHeader: {Value: decision.Reason},

@@ -1,7 +1,9 @@
 package proctorsrv
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"strings"
@@ -193,6 +195,42 @@ func TestHostExtraction(t *testing.T) {
 				t.Fatalf("allowed = %v, want %v (resp %T)", gotAllowed, tc.wantAllowed, resp.Response)
 			}
 		})
+	}
+}
+
+// TestDenialIsLogged verifies the enforcement audit signal: a denied request
+// must emit a Warn log with host, reason, and caller identity before the 403,
+// and the log must never change the deny decision.
+func TestDenialIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	p := policy.NewPolicy([]string{"pypi.org"})
+	proc := NewEgressProcessor(p, NewStaticCallerResolver("agents", "agent-sa"), logger)
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org:443"))
+	if imm := resp.GetImmediateResponse(); imm == nil {
+		t.Fatalf("expected 403 immediate response, got %T", resp.Response)
+	}
+
+	var rec map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatalf("denial did not emit a log record: %v (buffer %q)", err, buf.String())
+	}
+	if rec["level"] != "WARN" {
+		t.Errorf("log level = %v, want WARN", rec["level"])
+	}
+	if rec["msg"] != "egress denied" {
+		t.Errorf("log msg = %v, want %q", rec["msg"], "egress denied")
+	}
+	for key, want := range map[string]string{
+		"host":                   "evil.example.org",
+		"reason":                 policy.ReasonHostNotAllowed,
+		"caller_namespace":       "agents",
+		"caller_service_account": "agent-sa",
+	} {
+		if got, _ := rec[key].(string); got != want {
+			t.Errorf("log %s = %q, want %q", key, got, want)
+		}
 	}
 }
 
