@@ -107,6 +107,10 @@ spec:
                 # field — a documented version-compat window), forbidden
                 # otherwise, and immutable once set (an approved grant's
                 # expiry must not be extendable by rewriting approvedAt).
+                # The absent->present transition is allowed only from a
+                # non-approved state (pending->approved): a legacy approved
+                # CR without approvedAt must keep the creationTimestamp
+                # fallback and cannot re-anchor its expiry forward.
                 - rule: >-
                     !has(self.approvedAt) || self.state == 'approved'
                   message: >-
@@ -119,11 +123,13 @@ spec:
                     spec.approvedAt is required when spec.state is
                     "approved": the approval timestamp anchors the grant TTL
                 - rule: >-
-                    !has(oldSelf.approvedAt) || self.approvedAt == oldSelf.approvedAt
+                    (has(oldSelf.approvedAt) && self.approvedAt == oldSelf.approvedAt) || (!has(oldSelf.approvedAt) && oldSelf.state != 'approved')
                   message: >-
-                    spec.approvedAt is immutable once set: an approved
-                    grant's expiry (approvedAt + spec.ttl) must not be
-                    rewritable
+                    spec.approvedAt is immutable once set, and may only be
+                    introduced by a pending->approved transition: an
+                    approved grant's expiry (approvedAt + spec.ttl) must not
+                    be rewritable or extendable by stamping approvedAt on an
+                    already-approved CR
               properties:
                 ttl:
                   type: string
