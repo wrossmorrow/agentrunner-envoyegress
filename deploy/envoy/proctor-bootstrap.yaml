@@ -38,10 +38,13 @@ data:
         # The decision-point runs as a local sidecar in the same runner pod,
         # so ext_proc targets the loopback address on the settled port 8443
         # (same contract as deploy/decision-point.yaml and
-        # deploy/proctor-service.yaml). Not a cluster DNS name: there is no
-        # cross-pod decision-point Service.
+        # deploy/proctor-service.yaml). STATIC, not STRICT_DNS: the endpoint
+        # is the fixed loopback literal 127.0.0.1 in load_assignment below,
+        # so there is no DNS name to resolve and no re-resolution to fail —
+        # a DNS-backed cluster could drop all hosts on a resolver hiccup and
+        # 504 every ext_proc call (fail-closed, but on a healthy sidecar).
         - name: decision-point
-          type: STRICT_DNS
+          type: STATIC
           connect_timeout: 1s
           load_assignment:
             cluster_name: decision-point

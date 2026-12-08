@@ -329,6 +329,13 @@ func TestDecisionPointManifest(t *testing.T) {
 		`drop: ["ALL"]`,
 		"readinessProbe:",
 		"livenessProbe:",
+		// The pod's SA holds namespaced get/list/watch on egressgrants (its
+		// decision cache is fed by watching grants), so the sidecar must
+		// carry API credentials: projected token, automount off, same
+		// hardening pattern as proctor-deployment.yaml.
+		"automountServiceAccountToken: false",
+		"serviceAccountToken:",
+		"/var/run/secrets/kubernetes.io/serviceaccount",
 	} {
 		if !strings.Contains(dp, want) {
 			t.Errorf("decision-point reference manifest missing %q", want)
@@ -358,6 +365,16 @@ func TestEnvoyBootstrapContract(t *testing.T) {
 	}
 	if !strings.Contains(bs, "cluster_name: decision-point") {
 		t.Error("ext_proc filter must reference the decision-point cluster")
+	}
+	// The ext_proc cluster targets the fixed loopback literal, so it must be
+	// STATIC: a DNS-backed cluster (STRICT_DNS/LOGICAL_DNS) re-resolves the
+	// "name" and can drop all hosts on a resolver hiccup, 504ing every
+	// ext_proc call even with a healthy sidecar.
+	if !strings.Contains(bs, "type: STATIC") {
+		t.Error("bootstrap ext_proc cluster must be STATIC (fixed loopback endpoint, no DNS re-resolution)")
+	}
+	if strings.Contains(bs, "type: STRICT_DNS") || strings.Contains(bs, "type: LOGICAL_DNS") {
+		t.Error("bootstrap must not use a DNS-backed cluster type for the loopback literal 127.0.0.1: use STATIC")
 	}
 	// Enforcement credit belongs to cmd/decision-point, not cmd/proctor.
 	if !strings.Contains(bs, "cmd/decision-point") {
