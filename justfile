@@ -39,7 +39,7 @@ proto-lint:
 
 # check proto formatting (diff only, fails on drift)
 proto-fmt-check:
-    buf format -d
+    buf format -d --exit-code
 
 # regenerate gRPC/protobuf Go code into gen/ (requires buf, protoc-gen-go,
 # protoc-gen-go-grpc on PATH)

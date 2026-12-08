@@ -27,6 +27,10 @@ jobs:
 
       - uses: extractions/setup-just@v4
 
+      - uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+
       - name: Run validation suite
         run: just check
 
@@ -53,6 +57,7 @@ jobs:
           import glob, pathlib, yaml
           candidates = sorted(
               glob.glob(".github/workflows/*.yml")
+              + glob.glob("buf*.yaml")
               + glob.glob("config/**/*.yaml", recursive=True)
               + glob.glob("charts/**/*.yaml", recursive=True)
               + glob.glob("deploy/**/*.yaml", recursive=True)
