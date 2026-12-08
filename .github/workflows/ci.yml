@@ -95,6 +95,7 @@ jobs:
           with open(sys.argv[1], "w", encoding="utf-8") as out:
               out.write(cm["data"]["envoy.yaml"])
           PY
+          [ -s "${tmp}/envoy.yaml" ] || { echo "error: extracted envoy.yaml is empty" >&2; exit 1; }
           docker run --rm -v "${tmp}/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
             envoyproxy/envoy:v1.40-latest --mode validate -c /etc/envoy/envoy.yaml
 

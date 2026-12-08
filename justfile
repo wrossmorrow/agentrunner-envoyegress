@@ -70,17 +70,18 @@ validate-envoy:
     tmp="$(mktemp -d)"
     trap 'rm -rf "$tmp"' EXIT
     awk '{if ($0 ~ /^  envoy\.yaml: \|$/) {f=1; next} if (f) {if ($0 ~ /^    /) {sub(/^    /, ""); print} else if ($0 == "") {print ""} else {exit}}}' deploy/envoy/proctor-bootstrap.yaml > "$tmp/envoy.yaml"
+    [ -s "$tmp/envoy.yaml" ] || { echo "error: extracted envoy.yaml is empty (bootstrap ConfigMap changed?)" >&2; exit 1; }
     envoy_bin="${ENVOY_BIN:-$(command -v envoy || true)}"
     if [ -n "$envoy_bin" ]; then
         echo "validating with: $envoy_bin --mode validate -c $tmp/envoy.yaml"
-        exec "$envoy_bin" --mode validate -c "$tmp/envoy.yaml"
-    fi
-    if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        "$envoy_bin" --mode validate -c "$tmp/envoy.yaml"
+    elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
         envoy_image="${ENVOY_IMAGE:-envoyproxy/envoy:v1.40-latest}"
         echo "validating with: docker run --rm ... $envoy_image --mode validate"
-        exec docker run --rm -v "$tmp/envoy.yaml:/etc/envoy/envoy.yaml:ro" "$envoy_image" --mode validate -c /etc/envoy/envoy.yaml
+        docker run --rm -v "$tmp/envoy.yaml:/etc/envoy/envoy.yaml:ro" "$envoy_image" --mode validate -c /etc/envoy/envoy.yaml
+    else
+        echo "note: no envoy binary or docker daemon found (set ENVOY_BIN or install envoy/docker); schema-level validation runs via go test ./deploy"
     fi
-    echo "note: no envoy binary or docker daemon found (set ENVOY_BIN or install envoy/docker); schema-level validation runs via go test ./deploy"
 
 # build the central proctor image
 containerize-proctor tag="latest" *args="":
