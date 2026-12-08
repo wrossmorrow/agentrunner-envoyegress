@@ -28,6 +28,17 @@ import (
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctorsrv"
 )
 
+// flagOrEnv resolves a flag with a downward-API env fallback in the same
+// precedence shape as --instance-id: the flag wins; when the flag is empty
+// the named env var is used; empty-after-fallback keeps the documented
+// fail-closed behavior.
+func flagOrEnv(flagValue, envVar string) string {
+	if flagValue != "" {
+		return flagValue
+	}
+	return os.Getenv(envVar)
+}
+
 // allowList collects repeatable --allow flags.
 type allowList []string
 
@@ -41,8 +52,8 @@ func (a *allowList) Set(v string) error {
 func main() {
 	var allow allowList
 	serverOptionsPath := flag.String("server-options", "", "path to extproc server options YAML (see SDK NewServerOptionsFromYaml); defaults apply when unset")
-	namespace := flag.String("namespace", "", "the pod's own namespace, set via the downward API; part of the EgressGrant scope key {namespace, serviceAccount}. Empty denies every non-static host (EGRESS_REQUEST_INVALID) and disables the grant watch.")
-	serviceAccount := flag.String("service-account", "", "the pod's own ServiceAccount name, set via the downward API; part of the EgressGrant scope key {namespace, serviceAccount}. Empty denies every non-static host (EGRESS_REQUEST_INVALID).")
+	namespace := flag.String("namespace", "", "the pod's own namespace, set via the downward API; falls back to $EGRESS_NAMESPACE; part of the EgressGrant scope key {namespace, serviceAccount}. Empty (flag and env) denies every non-static host (EGRESS_REQUEST_INVALID) and disables the grant watch.")
+	serviceAccount := flag.String("service-account", "", "the pod's own ServiceAccount name, set via the downward API; falls back to $EGRESS_SERVICE_ACCOUNT; part of the EgressGrant scope key {namespace, serviceAccount}. Empty (flag and env) denies every non-static host (EGRESS_REQUEST_INVALID).")
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig used to watch EgressGrant CRs in --namespace; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
 	proctorAddr := flag.String("proctor-address", "", "address (host:port) of the central proctor's escalation EgressService (see deploy/proctor-service.yaml, port 8443); empty disables the escalation hold path (plain structured 403 denials)")
@@ -51,6 +62,12 @@ func main() {
 	instanceID := flag.String("instance-id", "", "opaque identifier of this decision-point instance (e.g. the pod name) sent as ResolveRequest.decision_point_id for escalation provenance; falls back to $EGRESS_INSTANCE_ID (the downward-API wiring: pod name via metadata.name). Empty leaves the field unset")
 	flag.Var(&allow, "allow", "allowlist entry (repeatable; exact hostname or *.wildcard). Empty => deny-all (fail closed).")
 	flag.Parse()
+
+	// Identity env fallbacks (same precedence as --instance-id): flag wins,
+	// then the downward-API env. Empty after fallback keeps the documented
+	// fail-closed behavior (empty namespace/identity denies non-static hosts).
+	*namespace = flagOrEnv(*namespace, "EGRESS_NAMESPACE")
+	*serviceAccount = flagOrEnv(*serviceAccount, "EGRESS_SERVICE_ACCOUNT")
 
 	addr, stopHealth, err := healthz.Start(*healthAddr)
 	if err != nil {

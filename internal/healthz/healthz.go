@@ -28,6 +28,18 @@ func Start(addr string) (net.Addr, func(), error) {
 	return StartWithHandler(addr, Mux())
 }
 
+// Conservative fixed timeouts for the health/debug listener: it serves
+// /healthz and /metrics (plain HTTP/1.1 only — no long-lived streams; the
+// escalation gRPC surface rides h2c upgrades, whose hijacked connections
+// are unaffected by server-level timeouts). Slowloris hygiene with fixed
+// bounds is safe. Vars so tests can shrink them.
+var (
+	readHeaderTimeout = 10 * time.Second
+	readTimeout       = 10 * time.Second
+	writeTimeout      = 10 * time.Second
+	idleTimeout       = 60 * time.Second
+)
+
 // StartWithHandler is Start with an explicit handler: the central proctor
 // serves the escalation gRPC surface, /metrics, and /healthz from one small
 // debug listener, so the mux is assembled by the caller.
@@ -36,7 +48,13 @@ func StartWithHandler(addr string, h http.Handler) (net.Addr, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	srv := &http.Server{Handler: h}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+	}
 	go func() { _ = srv.Serve(ln) }()
 	stop := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

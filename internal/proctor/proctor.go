@@ -134,13 +134,16 @@ func (d *Decider) Evaluate(req Request) Decision {
 	var expired, mismatch, malformed int
 	for i := range grants {
 		g := grants[i]
-		if _, _, ok := g.compile(); !ok {
+		// Compile once per grant per request: the compiled patterns serve
+		// both the malformed check and host matching.
+		exact, suffixes, ok := g.compile()
+		if !ok {
 			// Malformed cache entry (missing expiry, no patterns, or an
 			// unparseable pattern): skip it; it can never allow.
 			malformed++
 			continue
 		}
-		if !g.matchesHost(host) {
+		if !matchesHost(exact, suffixes, host) {
 			continue
 		}
 		// Check expiry before scope so a grant that is BOTH expired and

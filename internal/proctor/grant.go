@@ -97,13 +97,11 @@ func (g EgressGrant) compile() (exact []string, suffixes []string, ok bool) {
 	return exact, suffixes, true
 }
 
-// matchesHost reports whether host matches one of the grant's patterns.
-// Malformed grants never match.
-func (g EgressGrant) matchesHost(host string) bool {
-	exact, suffixes, ok := g.compile()
-	if !ok {
-		return false
-	}
+// matchesHost reports whether host matches one of the compiled patterns
+// from compile: exact hostnames or wildcard suffixes. The patterns are
+// passed in so the Decider compiles each grant exactly once per request;
+// malformed grants compile to no patterns and never match.
+func matchesHost(exact, suffixes []string, host string) bool {
 	for _, e := range exact {
 		if e == host {
 			return true

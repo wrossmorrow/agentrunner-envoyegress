@@ -66,3 +66,32 @@ func TestGrantExpiredBoundary(t *testing.T) {
 		t.Error("zero expiry must count as expired")
 	}
 }
+
+// TestCompiledMatchesHost pins the compiled-pattern matcher: exact hits,
+// wildcard apex+subdomain hits, non-matches, and malformed grants
+// (compile ok == false) that never match.
+func TestCompiledMatchesHost(t *testing.T) {
+	g := EgressGrant{Hosts: []string{"api.github.com", "*.example.com"}, ExpiresAt: baseTime.Add(time.Hour)}
+	exact, suffixes, ok := g.compile()
+	if !ok {
+		t.Fatal("compile of valid grant failed")
+	}
+	for _, host := range []string{"api.github.com", "example.com", "a.b.example.com"} {
+		if !matchesHost(exact, suffixes, host) {
+			t.Errorf("matchesHost(%q) = false, want true", host)
+		}
+	}
+	for _, host := range []string{"evil.example.com.attacker.test", "apifiles.github.com", "other.test"} {
+		if matchesHost(exact, suffixes, host) {
+			t.Errorf("matchesHost(%q) = true, want false", host)
+		}
+	}
+	// Malformed grants: no compiled patterns, never match.
+	m := EgressGrant{Hosts: []string{"ok.test", "bad host:443"}, ExpiresAt: baseTime.Add(time.Hour)}
+	if _, _, ok := m.compile(); ok {
+		t.Fatal("compile of malformed grant succeeded, want failure")
+	}
+	if matchesHost(nil, nil, "ok.test") {
+		t.Error("matchesHost with no compiled patterns = true, want false")
+	}
+}
