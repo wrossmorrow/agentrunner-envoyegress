@@ -1,8 +1,10 @@
-# Service fronting the decision-point ext_proc server. Envoy sidecars in
-# runner namespaces target this ClusterIP on 50051 (matching
-# deploy/envoy/proctor-bootstrap.yaml) with projected SA tokens (audience:
-# agentrunner-envoyegress). Only the ext_proc port is exposed; the
-# NetworkPolicy further restricts who may connect.
+# Service in front of the central proctor. The current skeleton
+# (cmd/proctor) serves no gRPC yet, so this Service has no ready endpoints;
+# it is kept as the future escalation-gRPC surface (session B): decision
+# points resolve "can't decide" requests here on 8443 (the settled ext_proc /
+# escalation port contract shared with deploy/envoy/proctor-bootstrap.yaml
+# and the decision-point reference manifest). Only this port is exposed; the
+# NetworkPolicy narrows who may connect once the server exists.
 apiVersion: v1
 kind: Service
 metadata:
@@ -16,7 +18,7 @@ spec:
   selector:
     app.kubernetes.io/name: agentrunner-envoyegress
   ports:
-    - name: grpc-extproc
-      port: 50051
-      targetPort: grpc-extproc
+    - name: grpc-escalation
+      port: 8443
+      targetPort: 8443
       protocol: TCP
