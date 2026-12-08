@@ -300,6 +300,7 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	dep := mustRead(t, "deploy/proctor-deployment.yaml")
 
 	for _, want := range []string{
+		"agentrunner-envoyegress-proctor:",
 		"serviceAccountName: proctor",
 		"automountServiceAccountToken: false",
 		"runAsNonRoot: true",

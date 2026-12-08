@@ -2,14 +2,17 @@
 # writer / escalation-intake skeleton. The ext_proc server is a separate
 # binary — see ../decision-point/Dockerfile. Pinned base images, non-root
 # final user, no package manager in the final stage.
-FROM golang:1.26-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.26-bookworm AS build
+ARG TARGETOS
+ARG TARGETARCH
 
 WORKDIR /src
 COPY go.mod go.sum ./
+RUN go mod download
 COPY internal/ internal/
 COPY cmd/ cmd/
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" \
-    -o /out/proctor ./cmd/proctor
+RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
+    go build -trimpath -ldflags="-s -w" -o /out/proctor ./cmd/proctor
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/proctor /proctor

@@ -1,5 +1,5 @@
 image_repository := "ghcr.io/wrossmorrow"
-image_name := "agentrunner-envoyegress"
+image_name_prefix := "agentrunner-envoyegress"
 
 # list targets and exit
 default:
@@ -54,3 +54,18 @@ alias validate := check
 
 # run all formatting, static, build, and test validations
 check: fmt-check proto-lint proto-fmt-check vet build test
+
+# lint Dockerfiles with hadolint
+lint-docker:
+    hadolint images/proctor/Dockerfile images/decision-point/Dockerfile
+
+# build the central proctor image
+containerize-proctor tag="latest" *args="":
+    docker build -f images/proctor/Dockerfile {{ args }} -t "{{ image_repository }}/{{ image_name_prefix }}-proctor:{{ tag }}" .
+
+# build the Envoy ext_proc decision-point sidecar image
+containerize-decision-point tag="latest" *args="":
+    docker build -f images/decision-point/Dockerfile {{ args }} -t "{{ image_repository }}/{{ image_name_prefix }}-decision-point:{{ tag }}" .
+
+# build both proctor and decision-point images
+containerize tag="latest" *args="": (containerize-proctor tag args) (containerize-decision-point tag args)

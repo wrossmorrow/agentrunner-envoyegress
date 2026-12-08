@@ -44,7 +44,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: proctor
-          image: ghcr.io/wrossmorrow/agentrunner-envoyegress:v0.0.0
+          image: ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: health
