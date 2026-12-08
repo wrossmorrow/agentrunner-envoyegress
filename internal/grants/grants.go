@@ -58,6 +58,15 @@ import (
 // never extend a grant past the documented maximum.
 const maxTTL = 168 * time.Hour
 
+// approvedAtMaxSkew bounds how far spec.approvedAt may lead the local
+// clock. approvedAt is client-writable and the CEL transition rules only
+// guard updates (not creates), so a hand-committed CR can carry a
+// far-future approvedAt that would push the expiry (approvedAt + TTL)
+// arbitrarily far out and silently void the maxTTL cap. Back-dating is
+// harmless (the grant is instantly expired); only forward-dating beyond
+// this small clock-skew allowance is rejected (fail closed).
+const approvedAtMaxSkew = 10 * time.Minute
+
 // egressGrantGVR is the watched resource: egressgrants.egress.agentrunner.dev/v1alpha1.
 var egressGrantGVR = schema.GroupVersionResource{
 	Group:    "egress.agentrunner.dev",
@@ -210,6 +219,9 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 		parsed, err := time.Parse(time.RFC3339, approvedAtRaw)
 		if err != nil {
 			return proctor.EgressGrant{}, fmt.Errorf("grants: spec.approvedAt %q is not an RFC3339 timestamp: %w", approvedAtRaw, err)
+		}
+		if limit := time.Now().Add(approvedAtMaxSkew); parsed.After(limit) {
+			return proctor.EgressGrant{}, fmt.Errorf("grants: spec.approvedAt %q is more than %v in the future: refusing an unbounded expiry anchor (clock skew only)", approvedAtRaw, approvedAtMaxSkew)
 		}
 		anchor = parsed
 	}

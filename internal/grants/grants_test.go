@@ -194,6 +194,15 @@ func TestConvertGrantMalformed(t *testing.T) {
 			spec["approvedAt"] = 42
 			return spec
 		}()), "2026-01-01T00:00:00Z")},
+		// approvedAt is client-writable and CEL guards only updates, so a
+		// far-future approvedAt (hand-committed CR) would push the expiry
+		// out indefinitely and void the TTL cap. Only small clock-skew
+		// forward-dating is tolerated; reject anything beyond it.
+		{"approvedAt far future", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", func() map[string]any {
+			spec := validSpec()
+			spec["approvedAt"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+			return spec
+		}()), "2026-01-01T00:00:00Z")},
 		{"missing namespace", withCreated(grantCR("", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 		{"blank namespace", withCreated(grantCR("   ", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 	}

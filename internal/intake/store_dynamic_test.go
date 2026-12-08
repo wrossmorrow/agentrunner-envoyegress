@@ -74,6 +74,17 @@ func TestHelpers(t *testing.T) {
 		}
 	})
 
+	t.Run("Expiry rejects far-future approvedAt", func(t *testing.T) {
+		// approvedAt is client-writable; a far-future anchor would push the
+		// expiry (approvedAt + TTL) arbitrarily far out and void the TTL cap.
+		// Only small clock-skew forward-dating is tolerated — fail closed.
+		a := approvedCR("agents", "e1", "pypi.org", "90m", created, "admin-1")
+		a.Object["spec"].(map[string]any)["approvedAt"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+		if _, ok := Expiry(a); ok {
+			t.Error("Expiry must reject a far-future approvedAt")
+		}
+	})
+
 	t.Run("Expiry rejects bad ttl", func(t *testing.T) {
 		for _, ttl := range []string{"", "soon", "0s", "-5m", "169h"} {
 			p := pendingCR("agents", "e1", "pypi.org", ttl, created)

@@ -19,6 +19,13 @@ import (
 // never extend a grant past the documented maximum.
 const maxTTL = 168 * time.Hour
 
+// approvedAtMaxSkew bounds how far spec.approvedAt may lead the local
+// clock (mirrors internal/grants): approvedAt is client-writable, so a
+// far-future value would push the expiry arbitrarily far out and void the
+// maxTTL cap. Only forward-dating beyond this clock-skew allowance is
+// rejected (fail closed); back-dating simply yields an expired grant.
+const approvedAtMaxSkew = 10 * time.Minute
+
 // EscalationLabel marks EgressGrant CRs committed by escalation intake.
 // Reaper and admin tooling select on it; the label alone never affects
 // enforcement (see IsPending).
@@ -152,6 +159,11 @@ func Expiry(u *unstructured.Unstructured) (exp time.Time, ok bool) {
 		parsed, err := time.Parse(time.RFC3339, approvedAtRaw)
 		if err != nil {
 			// Malformed approvedAt: not decidable — fail closed.
+			return time.Time{}, false
+		}
+		if time.Now().Add(approvedAtMaxSkew).Before(parsed) {
+			// Far-future approvedAt: the anchor is untrustworthy — fail
+			// closed rather than mint an unbounded expiry.
 			return time.Time{}, false
 		}
 		anchor = metav1.NewTime(parsed)
