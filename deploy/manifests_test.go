@@ -674,6 +674,12 @@ func TestEnvoyBootstrapClusters(t *testing.T) {
 	if got := dfc.GetClusterType().GetName(); got != "envoy.clusters.dynamic_forward_proxy" {
 		t.Errorf("forward-proxy cluster_type.name = %q, want envoy.clusters.dynamic_forward_proxy", got)
 	}
+	// The DFP cluster type provides its own LB; without CLUSTER_PROVIDED,
+	// `envoy --mode validate` fails the bootstrap ("cluster provided LB not
+	// specified").
+	if got := dfc.GetLbPolicy(); got != clusterv3.Cluster_CLUSTER_PROVIDED {
+		t.Errorf("forward-proxy cluster lb_policy = %v, want CLUSTER_PROVIDED", got)
+	}
 	for _, c := range bs.StaticResources.Clusters {
 		if c.GetType() == clusterv3.Cluster_ORIGINAL_DST {
 			t.Errorf("cluster %q is ORIGINAL_DST: the transparent-passthrough topology is superseded (issue #40)", c.GetName())
