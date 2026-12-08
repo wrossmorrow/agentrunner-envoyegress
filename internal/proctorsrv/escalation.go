@@ -14,6 +14,28 @@
 //     timeout, non-OK) falls through to the ordinary structured 403 — an
 //     escalation failure must never change the deny or the fail-closed
 //     posture.
+//
+// Concurrency bound (issue #35): holds are bounded by a small semaphore
+// (DefaultMaxConcurrentHolds slots). When every slot is in flight the hold
+// is SKIPPED and the ordinary structured 403 answers immediately — the hold
+// is best-effort by contract, so skipping it preserves fail-open shipping.
+// Blast radius, stated precisely: allows short-circuit before the hold (the
+// Decider answers statically or from a covering grant), so the bound never
+// weakens the allow path; under a hostile retry loop the bound only caps
+// denial-path throughput and proctor load, not enforcement of static rules.
+//
+// KNOWN LIMITATION — hold is not yet tied to the ext_proc stream lifecycle.
+// The hold context should abort when the client disconnects / the Envoy
+// stream cancels, but the ext_proc SDK (envoy-extproc-sdk-go v0.4.0) cannot
+// surface stream cancellation to a RequestProcessor: RequestContext carries
+// no Go context, and the server loop blocks inside phase processing, so it
+// only observes srv.Context().Done() between phases — a cancellation that
+// lands mid-hold is invisible to the handler until the hold returns. Until
+// the SDK exposes a per-request context, the bounded semaphore above is the
+// interim mitigation (a cancelled stream's slot frees at the hold deadline,
+// not earlier); the escalation machinery itself already honors ctx.Done
+// end-to-end, so wiring a stream context later needs no further changes
+// here beyond passing it into escalate's parent.
 package proctorsrv
 
 import (
@@ -34,6 +56,15 @@ import (
 // configurable, denials only"). The Envoy bootstrap's grpc_service.timeout
 // and message_timeout must stay above it with margin.
 const DefaultHoldDuration = 30 * time.Second
+
+// DefaultMaxConcurrentHolds caps the number of escalation holds in flight
+// per decision-point instance (issue #35). Each hold pins one ext_proc
+// stream handler for up to the hold duration; without a bound, a retry
+// storm of denied requests saturates decision-point capacity. The value is
+// deliberately small: holds are best-effort (skipped when exhausted), and
+// N concurrent holds are already N in-flight proctor Resolve calls, so the
+// cap doubles as a load-shedding bound on the proctor.
+const DefaultMaxConcurrentHolds = 8
 
 const (
 	// EscalationDenyGuidanceTemplate renders the DenyBody guidance for a
@@ -95,14 +126,32 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 // escalate implements the hold: block up to e.hold on Resolve, then turn
 // the answer into a Decision.
 //
-//   - Resolve error, non-OK, or hold deadline exceeded ⇒ return dec
-//     unchanged (fail-open shipping: the ordinary structured 403 — an
-//     escalation failure must never change the deny or the fail-closed
-//     posture).
+//   - no free hold slot (concurrency bound, issue #35) ⇒ return dec
+//     unchanged without calling Resolve: the ordinary structured 403 answers
+//     immediately (the hold is best-effort; fail-open shipping preserved).
+//   - Resolve error, non-OK, parent or hold deadline exceeded (e.g. stream
+//     cancellation once a stream context is plumbed through parent — see
+//     the package note on the SDK limitation) ⇒ return dec unchanged
+//     (fail-open shipping: the ordinary structured 403 — an escalation
+//     failure must never change the deny or the fail-closed posture).
 //   - allowed answer ⇒ allow with proctor.ReasonAllowedEscalation.
 //   - deny answer ⇒ deny (same reason code) with escalation guidance
 //     (back-off wording; DenyBody renders it unchanged).
 func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision, caller Caller) proctor.Decision {
+	// Bounded concurrency: never queue — a denied request with no free
+	// hold slot skips the hold and denies immediately, so a retry storm
+	// sheds load instead of pinning streams behind each other.
+	select {
+	case e.holdSem <- struct{}{}:
+		defer func() { <-e.holdSem }()
+	default:
+		e.logger.Warn("escalation hold slots exhausted; ordinary deny (bounded holds)",
+			slog.String("host", dec.Host),
+			slog.String("reason", dec.Reason),
+			slog.Int("max_concurrent_holds", cap(e.holdSem)))
+		return dec
+	}
+
 	holdCtx, cancel := context.WithTimeout(parent, e.hold)
 	defer cancel()
 

@@ -47,6 +47,7 @@ func main() {
 	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
 	proctorAddr := flag.String("proctor-address", "", "address (host:port) of the central proctor's escalation EgressService (see deploy/proctor-service.yaml, port 8443); empty disables the escalation hold path (plain structured 403 denials)")
 	escalationHold := flag.Duration("escalation-hold", proctorsrv.DefaultHoldDuration, "how long to hold an EGRESS_GRANT_REQUIRED denial while asking the proctor to Resolve it (denials only). Must stay below the Envoy ext_proc grpc_service.timeout / message_timeout in the bootstrap (45s), else the hold degrades to a 504.")
+	escalationHoldLimit := flag.Int("escalation-hold-limit", proctorsrv.DefaultMaxConcurrentHolds, "max escalation holds in flight per instance; when exhausted the hold is skipped and the ordinary structured 403 answers immediately (the hold is best-effort; bounds decision-point capacity under retry storms)")
 	instanceID := flag.String("instance-id", "", "opaque identifier of this decision-point instance (e.g. the pod name) sent as ResolveRequest.decision_point_id for escalation provenance; falls back to $EGRESS_INSTANCE_ID (the downward-API wiring: pod name via metadata.name). Empty leaves the field unset")
 	flag.Var(&allow, "allow", "allowlist entry (repeatable; exact hostname or *.wildcard). Empty => deny-all (fail closed).")
 	flag.Parse()
@@ -106,7 +107,7 @@ func main() {
 			slog.Error("failed to dial proctor escalation service; escalation hold disabled", "address", *proctorAddr, "error", err)
 		} else {
 			defer closeProctor() //nolint:errcheck // best-effort shutdown
-			escalationOpts = append(escalationOpts, proctorsrv.WithEscalation(resolver, *escalationHold))
+			escalationOpts = append(escalationOpts, proctorsrv.WithEscalation(resolver, *escalationHold), proctorsrv.WithMaxConcurrentHolds(*escalationHoldLimit))
 			// Instance identifier for escalation provenance: flag first,
 			// then the downward-API env (the pod name cannot be baked into
 			// args — it is only known at schedule time, and the downward
