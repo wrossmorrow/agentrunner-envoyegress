@@ -1,0 +1,86 @@
+# Envoy bootstrap ConfigMap template for agentrunner egress enforcement.
+#
+# Enforcement layer: the ext_proc filter below calls cmd/proctor, which
+# evaluates the static allowlist and returns a structured 403 on deny.
+#
+# Fail-closed mapping: Envoy's `failure_mode_allow: false` is the spelling of
+# "failure_mode_deny: true" — on processor timeout or stream error Envoy
+# returns 504 rather than passing traffic through. This matches the proctor's
+# SDK-side `AbortOnProcessorFailure: true` (see internal/proctor).
+#
+# Defense in depth: the static SNI-matcher allowlist in the filter chain match
+# below is the no-proctor fallback layer ONLY (it still applies when Envoy
+# runs without a reachable proctor). Proctor is the enforcement layer; keep
+# the SNI list in sync with the proctor's --allow list.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrunner-envoy-bootstrap
+data:
+  envoy.yaml: |
+    # Static xDS-less bootstrap template rendered by agentrunner.
+    static_resources:
+      clusters:
+        - name: proctor
+          type: STRICT_DNS
+          connect_timeout: 1s
+          load_assignment:
+            cluster_name: proctor
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: proctor.agents.svc.cluster.local
+                          port_value: 50051
+        - name: passthrough
+          type: ORIGINAL_DST
+          connect_timeout: 5s
+      listeners:
+        - name: egress
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 10000 }
+          filter_chains:
+            # Static SNI-matcher allowlist (defense in depth; keep in sync
+            # with the proctor --allow list). Hosts not matched here never
+            # reach the HTTP connection manager or the ext_proc filter.
+            - filter_chain_match:
+                server_names:
+                  - pypi.org
+                  - "*.internal.example.com"
+              filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: egress
+                    http_filters:
+                      - name: envoy.filters.http.ext_proc
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProc
+                          grpc_service:
+                            envoy_grpc:
+                              cluster_name: proctor
+                            timeout: 5s
+                          # request-headers enforcement only (this milestone);
+                          # body/trailer modes are NONE.
+                          message_timeout: 2s
+                          processing_mode:
+                            request_header_mode: SEND
+                            response_header_mode: NONE
+                            request_body_mode: NONE
+                            response_body_mode: NONE
+                            request_trailer_mode: NONE
+                            response_trailer_mode: NONE
+                          # failure_mode_allow: false == failure_mode_deny:
+                          # true: a proctor outage fails the request closed
+                          # (504), never silently allows it.
+                          failure_mode_allow: false
+                    route_config:
+                      name: egress
+                      virtual_hosts:
+                        - name: passthrough
+                          domains: ["*"]
+                          routes:
+                            - match: { prefix: "/" }
+                              route:
+                                cluster: passthrough
