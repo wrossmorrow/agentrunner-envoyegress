@@ -8,6 +8,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 )
@@ -259,6 +260,45 @@ func TestResolveNotifyFailureIsFailOpen(t *testing.T) {
 	}
 	if store.count() != 1 {
 		t.Fatalf("the committed CR must stand despite a notify failure, got %d", store.count())
+	}
+}
+
+// Oversized caller-controlled fields are clamped to the CRD's maxLength
+// limits (spec.reason 1024, spec.requestedBy 253) so the Create cannot be
+// rejected and the escalation record is never silently lost.
+func TestResolveClampsCallerControlledFields(t *testing.T) {
+	store := newFakeStore()
+	srv := NewServer(store, &fakeNotifier{}, nil)
+
+	longReason := strings.Repeat("é", 2000) // runes, not bytes
+	longSA := strings.Repeat("s", 300)      // over 253 with ns/
+	req := resolveReq("pypi.org", "agents", longSA)
+	req.Reason = longReason
+	resp, err := srv.Resolve(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetEscalationRef() == "" {
+		t.Fatalf("expected a recorded escalation reference, got %+v", resp)
+	}
+
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 {
+		t.Fatalf("expected exactly 1 committed CR, got %d", len(objs))
+	}
+	reason, _, _ := unstructured.NestedString(objs[0].Object, "spec", "reason")
+	requestedBy, _, _ := unstructured.NestedString(objs[0].Object, "spec", "requestedBy")
+	if got := len([]rune(reason)); got > maxReasonLen {
+		t.Errorf("reason = %d runes, want <= %d", got, maxReasonLen)
+	}
+	if !strings.HasPrefix(reason, "cannot decide: ") || !strings.Contains(reason, "é") {
+		t.Errorf("reason = %q, want the clamped 'cannot decide: …' form", reason)
+	}
+	if got := len([]rune(requestedBy)); got > maxRequestedByLen {
+		t.Errorf("requestedBy = %d runes, want <= %d", got, maxRequestedByLen)
+	}
+	if !strings.HasPrefix(requestedBy, "agents/") {
+		t.Errorf("requestedBy = %q, want the clamped ns/sa form", requestedBy)
 	}
 }
 

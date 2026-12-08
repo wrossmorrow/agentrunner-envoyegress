@@ -53,6 +53,16 @@ import (
 // by design: an unanswered escalation must not sit around forever.
 const DefaultPendingTTL = 24 * time.Hour
 
+// CRD maxLength limits on the spec fields intake fills from caller-controlled
+// input (config/crd EgressGrant). Caller-controlled strings are clamped to
+// these before the CR is built: an over-limit Create is rejected by the API
+// server, and the escalation record — the only operator-visible artifact —
+// would be silently lost (enforcement still denies, but nothing is recorded).
+const (
+	maxReasonLen      = 1024 // CRD spec.reason maxLength
+	maxRequestedByLen = 253  // CRD spec.requestedBy maxLength
+)
+
 // Guidance strings rendered into the ResolveResponse (and thus into the
 // decision point's 403 body — it passes the guidance through rather than
 // inventing its own text). The back-off wording is required: each retry
@@ -101,6 +111,11 @@ type ApprovalEvent struct {
 	ApprovedBy string
 	// TTL is the granted duration.
 	TTL time.Duration
+	// RequestedBy is the CR's recorded escalation requester. Unverified:
+	// caller-asserted at intake (the intake surface is unauthenticated until
+	// the mTLS/audience gate lands), surfaced here so operators see at
+	// approval time what attribution they are approving.
+	RequestedBy string
 }
 
 // Notifier records the separately-recorded outcome of a commit (log line +
@@ -176,6 +191,7 @@ func (n *LogNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error 
 		n.Logger.Info("escalation approved",
 			slog.String("ref", ev.Ref),
 			slog.String("approved_by", ev.ApprovedBy),
+			slog.String("requested_by_unverified", ev.RequestedBy),
 			slog.Any("hosts", ev.Hosts),
 			slog.Duration("ttl", ev.TTL))
 	}
@@ -362,10 +378,18 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 // the proctor.NewGrant invariants; approvedBy is deliberately absent so the
 // CR is pending (IsPending) and can never be enforced as a grant.
 func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name string) (*unstructured.Unstructured, error) {
-	reason := fmt.Sprintf("cannot decide: %s", req.GetReason())
+	// Caller-controlled fields are clamped to the CRD's maxLength limits so
+	// the Create cannot be rejected for oversized strings (which would lose
+	// the only operator-visible escalation record).
+	reason := clampString(fmt.Sprintf("cannot decide: %s", req.GetReason()), maxReasonLen)
 	if dp := req.GetDecisionPointId(); dp != "" {
-		reason += fmt.Sprintf(" (decision-point %s)", dp)
+		suffix := fmt.Sprintf(" (decision-point %s)", dp)
+		if len(reason)+len(suffix) > maxReasonLen {
+			suffix = clampString(suffix, maxReasonLen-len(reason))
+		}
+		reason += suffix
 	}
+	requestedBy := clampString(req.GetNamespace()+"/"+req.GetServiceAccount(), maxRequestedByLen)
 	// Validate through the same constructor the decision core uses, so a
 	// malformed escalation can never be committed (fail closed on writes).
 	if _, err := proctor.NewGrant(proctor.EgressGrant{
@@ -374,7 +398,7 @@ func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name strin
 		ServiceAccount: req.GetServiceAccount(),
 		ExpiresAt:      s.now().Add(s.pendingTT),
 		Justification:  reason,
-		RequestedBy:    req.GetNamespace() + "/" + req.GetServiceAccount(),
+		RequestedBy:    requestedBy,
 	}); err != nil {
 		return nil, fmt.Errorf("escalation spec invalid: %w", err)
 	}
@@ -388,7 +412,7 @@ func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name strin
 		},
 		"spec": map[string]any{
 			"ttl":         s.pendingTT.String(),
-			"requestedBy": req.GetNamespace() + "/" + req.GetServiceAccount(),
+			"requestedBy": requestedBy,
 			"reason":      reason,
 			"scope":       map[string]any{"serviceAccount": req.GetServiceAccount()},
 			"hosts": map[string]any{
@@ -397,6 +421,19 @@ func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name strin
 		},
 	}}
 	return obj, nil
+}
+
+// clampString truncates s to at most maxRunes runes (the CRD's maxLength
+// counts characters/runes, not bytes), never splitting a rune.
+func clampString(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 // ReapExpiredPending deletes pending escalation CRs whose TTL has lapsed

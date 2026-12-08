@@ -61,7 +61,10 @@ func (l *stringList) Set(v string) error {
 
 func main() {
 	logger := slog.Default()
-	args := flag.Args()
+	// Parse the subcommand from the raw argv: the default flagset is never
+	// Parse()d, so flag.Args() would always be empty (and every flag would be
+	// silently ignored). Each subcommand's own FlagSet parses args below.
+	args := os.Args[1:]
 	subcommand := "serve"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		subcommand = args[0]

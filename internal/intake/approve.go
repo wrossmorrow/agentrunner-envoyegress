@@ -78,6 +78,14 @@ var ErrNotPending = errors.New("intake: CR is not a pending escalation")
 // lapsed escalation must be re-escalated, not approved retroactively.
 var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
 
+// ErrDeadGrant is returned when the requested TTL cannot produce a grant
+// that expires in the future: enforcement computes expiry as
+// metadata.creationTimestamp + spec.ttl (internal/grants.ConvertGrant), so
+// approving an escalation older than the requested TTL would commit a grant
+// that is already expired. Fail closed: tell the operator instead of
+// silently committing a dead grant.
+var ErrDeadGrant = errors.New("intake: grant would already be expired (creation time + TTL is in the past)")
+
 // Approve transitions the pending escalation CR to an approved grant.
 //
 // Write discipline (commit-then-notify):
@@ -95,6 +103,16 @@ var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead o
 // Provenance: spec.requestedBy stays the escalation requester, spec.approvedBy
 // becomes the operator, and spec.source (ApprovalRef) records the approval
 // reference (default: the escalation CR's own reference).
+//
+// Trust caveat: spec.requestedBy is caller-asserted. Until the intake
+// surface is authenticated (mTLS + audience gate), the recorded requester is
+// unverified input: anyone who can reach the intake port can file a pending
+// escalation attributed to an arbitrary namespace/SA, and the deterministic
+// name only dedups identical (host, ns, sa) tuples. Operators approving from
+// the pending list are approving unverified attribution — treat RequestedBy
+// as a hint, not an identity, and do not relax the deny-only network policy
+// before the authentication gate lands. The recorded (unverified) requester
+// is surfaced in the approval notification for operator visibility.
 //
 // It returns the approved CR's reference ("namespace/name").
 func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, error) {
@@ -123,6 +141,14 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 	}
 	if exp, ok := Expiry(obj); ok && !a.now().Before(exp) {
 		return "", fmt.Errorf("%w: %s lapsed at %v", ErrLapsed, Ref(obj), exp)
+	}
+	// Enforcement expires the approved grant at creationTimestamp + spec.ttl,
+	// so the effective window is creationTime + req.TTL, not approvalTime +
+	// req.TTL. An escalation older than the requested TTL would commit an
+	// already-expired grant — refuse so the operator is told (a longer TTL or
+	// a re-escalation) instead of silently approving a dead grant.
+	if created := obj.GetCreationTimestamp(); !created.IsZero() && !a.now().Before(created.Time.Add(req.TTL)) {
+		return "", fmt.Errorf("%w: %s (created at %v, requested TTL %v)", ErrDeadGrant, Ref(obj), created.Time, req.TTL)
 	}
 
 	// Hosts: override or carry through; preserve the CRD split.
@@ -191,11 +217,13 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 
 	// Notify (fail-open): recorded after the commit; failure never rolls it
 	// back and never fails the approval.
+	requestedBy, _, _ := unstructured.NestedString(updated.Object, "spec", "requestedBy")
 	nerr := a.notifier.NotifyApproval(ctx, ApprovalEvent{
-		Ref:        Ref(updated),
-		Hosts:      append(append([]string{}, agentJustifiable...), adminOnly...),
-		ApprovedBy: req.ApprovedBy,
-		TTL:        req.TTL,
+		Ref:         Ref(updated),
+		Hosts:       append(append([]string{}, agentJustifiable...), adminOnly...),
+		ApprovedBy:  req.ApprovedBy,
+		TTL:         req.TTL,
+		RequestedBy: requestedBy, // unverified: caller-asserted at intake
 	})
 	if nerr != nil {
 		a.logger.Warn("approval notification failed (fail-open; commit stands)",

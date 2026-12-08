@@ -86,6 +86,46 @@ func TestApproveTransitionsPendingToApproved(t *testing.T) {
 	if notifier.approvals[0].ApprovedBy != "admin-1" {
 		t.Errorf("notification = %+v", notifier.approvals[0])
 	}
+	// The (caller-asserted, unverified) requester is surfaced at approval time.
+	if notifier.approvals[0].RequestedBy != "agents/builder" {
+		t.Errorf("notification requestedBy = %q, want agents/builder", notifier.approvals[0].RequestedBy)
+	}
+}
+
+// Approving an escalation whose age exceeds the requested TTL would commit a
+// grant that enforcement (expiry = creationTimestamp + spec.ttl) considers
+// already expired: refuse with ErrDeadGrant instead of silently committing a
+// dead grant.
+func TestApproveRefusesDeadGrant(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	// Pending CR created at base (TTL 24h — not lapsed); "now" is base+2h.
+	store.seed(pendingCR("agents", "e1", "pypi.org", "24h", metav1.NewTime(base)))
+	notifier := &fakeNotifier{}
+	approver := NewApprover(store, notifier, nil, WithApproverClock(func() time.Time { return base.Add(2 * time.Hour) }))
+
+	// Requested TTL 1h < escalation age 2h => creation + TTL is in the past.
+	_, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: time.Hour,
+	})
+	if !errors.Is(err, ErrDeadGrant) {
+		t.Fatalf("err = %v, want ErrDeadGrant", err)
+	}
+	// The CR is untouched (still pending) and nothing was notified.
+	obj, _ := store.Get(context.Background(), "agents", "e1")
+	if !IsPending(obj) {
+		t.Fatal("a refused approval must leave the CR pending")
+	}
+	if len(notifier.approvals) != 0 {
+		t.Fatalf("a refused approval must emit no notification, got %+v", notifier.approvals)
+	}
+
+	// A TTL longer than the escalation age commits (expiry in the future).
+	if _, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: 4 * time.Hour,
+	}); err != nil {
+		t.Fatalf("Approve with TTL > escalation age: %v", err)
+	}
 }
 
 func TestApproveValidation(t *testing.T) {
