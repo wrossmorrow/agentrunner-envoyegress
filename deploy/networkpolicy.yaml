@@ -47,7 +47,7 @@ spec:
         - protocol: TCP
           port: 8443
   egress:
-    # DNS (kube-dns / CoreDNS pods in kube-system).
+    # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:
         - protocol: UDP
           port: 53
@@ -60,6 +60,14 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: kube-dns
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: node-local-dns
+        - ipBlock:
+            cidr: 169.254.20.10/32
     # Kubernetes API server: EgressGrant writes (grant writer).
     # TODO(cluster-ops): REQUIRED — set this to the actual API server CIDR
     # before applying. The shipped value is an unroutable documentation

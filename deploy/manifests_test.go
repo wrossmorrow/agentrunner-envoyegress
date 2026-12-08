@@ -453,6 +453,11 @@ func TestDecisionPointManifest(t *testing.T) {
 		"agentrunner-envoyegress-decision-point:",
 		"--allow=",
 		"--health-addr=:8080",
+		"--proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443",
+		"EGRESS_NAMESPACE",
+		"EGRESS_SERVICE_ACCOUNT",
+		"EGRESS_INSTANCE_ID",
+		"fieldPath: spec.serviceAccountName",
 		"containerPort: 8443",
 		"extproc_port: 8443",
 		"containerPort: 8080",
@@ -471,8 +476,9 @@ func TestDecisionPointManifest(t *testing.T) {
 			t.Errorf("decision-point reference manifest missing %q", want)
 		}
 	}
-	// Settled contract: no sidecar-audience flag; --namespace/--service-account
-	// remain documented stubs, unpopulated until downward-API identity lands.
+	// Settled contract: no sidecar-audience flag; identity comes from the
+	// downward-API env vars ($EGRESS_NAMESPACE / $EGRESS_SERVICE_ACCOUNT) so
+	// --namespace/--service-account flags are not hardcoded in container args.
 	// Same InClusterConfig requirement as the proctor: the grant watch needs
 	// token + ca.crt + namespace, not just a token.
 	requireInClusterProjection(t, dp, "decision-point manifest")
@@ -480,7 +486,143 @@ func TestDecisionPointManifest(t *testing.T) {
 		t.Error("decision-point must not pass the sidecar-audience flag: identity comes from the pod's own ServiceAccount")
 	}
 	if regexp.MustCompile(`(?m)^\s*-\s*--(namespace|service-account)=`).MatchString(dp) {
-		t.Error("decision-point --namespace/--service-account stubs must stay unpopulated until session B wires downward-API identity")
+		t.Error("decision-point --namespace/--service-account flags must not be hardcoded in args (identity comes from downward-API env vars)")
+	}
+}
+
+func TestGKESmokeTestManifest(t *testing.T) {
+	raw := mustRead(t, "deploy/smoke-test/gke-smoke-test.yaml")
+	docs := strings.Split(raw, "\n---\n")
+	if len(docs) < 5 {
+		t.Fatalf("expected at least 5 YAML documents in gke-smoke-test.yaml, got %d", len(docs))
+	}
+
+	var pod struct {
+		Kind     string `json:"kind"`
+		Metadata struct {
+			Namespace string `json:"namespace"`
+		} `json:"metadata"`
+		Spec struct {
+			ServiceAccountName           string `json:"serviceAccountName"`
+			AutomountServiceAccountToken *bool  `json:"automountServiceAccountToken"`
+			InitContainers               []struct {
+				Name          string   `json:"name"`
+				Image         string   `json:"image"`
+				RestartPolicy string   `json:"restartPolicy"`
+				Args          []string `json:"args"`
+				Env           []struct {
+					Name string `json:"name"`
+				} `json:"env"`
+				VolumeMounts []struct {
+					Name string `json:"name"`
+				} `json:"volumeMounts"`
+			} `json:"initContainers"`
+			Containers []struct {
+				Name string `json:"name"`
+				Env  []struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"env"`
+				VolumeMounts []struct {
+					Name string `json:"name"`
+				} `json:"volumeMounts"`
+			} `json:"containers"`
+		} `json:"spec"`
+	}
+
+	foundPod := false
+	for i, doc := range docs {
+		var meta map[string]any
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatalf("document %d invalid YAML: %v", i, err)
+		}
+		if kind, _ := meta["kind"].(string); kind == "Pod" {
+			foundPod = true
+			if err := yaml.Unmarshal([]byte(doc), &pod); err != nil {
+				t.Fatalf("unmarshal smoke-test Pod: %v", err)
+			}
+		}
+	}
+	if !foundPod {
+		t.Fatal("gke-smoke-test.yaml missing Pod document")
+	}
+	if pod.Metadata.Namespace != "egress-smoke-test" {
+		t.Errorf("Pod namespace = %q, want egress-smoke-test", pod.Metadata.Namespace)
+	}
+	if pod.Spec.ServiceAccountName != "decision-point" {
+		t.Errorf("Pod serviceAccountName = %q, want decision-point", pod.Spec.ServiceAccountName)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Error("Pod must set automountServiceAccountToken: false")
+	}
+	requireInClusterProjection(t, raw, "gke-smoke-test manifest")
+
+	// Validate native sidecars: decision-point + envoy.
+	var dpFound, envoyFound bool
+	tokenMounts := 0
+	for _, c := range pod.Spec.InitContainers {
+		if c.RestartPolicy != "Always" {
+			t.Errorf("initContainer %q must have restartPolicy: Always", c.Name)
+		}
+		for _, vm := range c.VolumeMounts {
+			if vm.Name == "kube-api-token" {
+				tokenMounts++
+			}
+		}
+		switch c.Name {
+		case "decision-point":
+			dpFound = true
+			envSet := map[string]bool{}
+			for _, e := range c.Env {
+				envSet[e.Name] = true
+			}
+			for _, req := range []string{"EGRESS_NAMESPACE", "EGRESS_SERVICE_ACCOUNT", "EGRESS_INSTANCE_ID"} {
+				if !envSet[req] {
+					t.Errorf("decision-point sidecar missing env %q", req)
+				}
+			}
+			hasProctorAddr := false
+			for _, arg := range c.Args {
+				if strings.HasPrefix(arg, "--proctor-address=") {
+					hasProctorAddr = true
+				}
+			}
+			if !hasProctorAddr {
+				t.Error("decision-point sidecar missing --proctor-address=")
+			}
+		case "envoy":
+			envoyFound = true
+			if c.Image != "envoyproxy/envoy:v1.40-latest" {
+				t.Errorf("envoy sidecar image = %q, want envoyproxy/envoy:v1.40-latest", c.Image)
+			}
+		}
+	}
+	if !dpFound || !envoyFound {
+		t.Fatalf("expected decision-point and envoy native sidecars, found dp=%v envoy=%v", dpFound, envoyFound)
+	}
+
+	// Client container must configure HTTP_PROXY/HTTPS_PROXY -> 127.0.0.1:10000
+	// and hold zero k8s API token mounts.
+	if len(pod.Spec.Containers) != 1 || pod.Spec.Containers[0].Name != "client" {
+		t.Fatalf("expected single client container, got %+v", pod.Spec.Containers)
+	}
+	client := pod.Spec.Containers[0]
+	for _, vm := range client.VolumeMounts {
+		if vm.Name == "kube-api-token" {
+			tokenMounts++
+		}
+	}
+	if tokenMounts != 1 {
+		t.Errorf("kube-api-token must be mounted ONLY in decision-point, found %d mounts", tokenMounts)
+	}
+	proxyVars := map[string]string{}
+	for _, e := range client.Env {
+		proxyVars[e.Name] = e.Value
+	}
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+		if proxyVars[key] != "http://127.0.0.1:10000" {
+			t.Errorf("client env %s = %q, want http://127.0.0.1:10000", key, proxyVars[key])
+		}
 	}
 }
 
