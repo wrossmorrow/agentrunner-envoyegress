@@ -25,14 +25,23 @@
 // duplicate or rapid-fire Resolve calls reuse the one open CR instead of
 // fanning out unbounded CRs. A CR in the terminal denied state
 // (spec.state=denied, issue #46/#48) is never re-committed: Resolve denies
-// referencing the denied CR, and the reaper spares it — a denied tuple
-// stays denied until an operator deletes the record. The denial is
+// referencing the denied CR, and the reaper spares it. The denial is
 // terminal per-tuple, not per-name: a denied covering record under any
 // other name (e.g. an /egress-request denial, egress-req-*) blocks a fresh
 // escalation commit just the same. The /egress-request
 // comment path (comments.go) enforces the same rule: a denied record is
 // never deleted or replaced, and its reply states the denial instead of
 // "already pending".
+//
+// Denied-state posture: the denial invariant is enforced by pre-commit
+// covering scans on every write path (escalation commit, comment intake,
+// approval) plus resourceVersion-guarded same-CR writes. That makes it
+// exact within a single CR, but best-effort across doors: a covering
+// denial committed by a concurrent operator after the scan — e.g. an
+// approve racing a fresh denial on the same tuple — is not seen by the
+// write and cannot be closed without a transaction (see
+// findDeniedCovering for the remedies considered). The denial record
+// stands until an operator deletes it.
 //
 // The admin approval path (Approver) transitions the pending CR to an
 // approved grant through the same validated-write discipline: proctor.NewGrant
@@ -526,6 +535,21 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 // coversRequest, so a "*.example.com" denial covers "api.example.com"
 // symmetrically with the comment path. Only denials block: lapsed pending
 // or approved records are not cross-door blockers.
+//
+// This scan (and its symmetric counterparts in Approve and findCovering)
+// is best-effort, not transactional: it runs pre-commit, and a covering
+// denial committed after the scan but before the RV-guarded write — e.g.
+// an operator denying egress-req-* while an approval of the same tuple's
+// escalation commits in flight — is invisible to that write. Closing that
+// cross-door window would require one of: (a) a multi-CR transaction —
+// unavailable, the Kubernetes API has none; (b) a post-commit denial
+// re-scan — relocates the race rather than closing it; (c) per-tuple
+// serialization (e.g. a Lease lock) — cross-process cost disproportionate
+// to an operator-vs-operator race window. The accepted posture is
+// documented best-effort: exact within a CR (RV-guarded writes),
+// best-effort across doors. Airtight cross-door denial is out of scope
+// here; it would take a new milestone (and likely a new issue) to justify
+// one of the remedies above.
 func (s *Server) findDeniedCovering(ctx context.Context, host, namespace, serviceAccount string) (*unstructured.Unstructured, error) {
 	objs, err := s.store.List(ctx, namespace, "")
 	if err != nil {

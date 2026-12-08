@@ -396,8 +396,9 @@ func (c *CommentIntake) HandleComment(ctx context.Context, repo string, cm Issue
 // lapsed approved record can never permanently wedge this
 // {host, namespace, serviceAccount} tuple with "already pending/approved".
 // A terminal denied record is NOT a lapse, even once its TTL has passed:
-// it is never deleted or replaced (issue #48 invariant — a denied tuple
-// stays denied until an operator deletes the record), so the denial is
+// it is never deleted or replaced (issue #48: the pre-commit covering
+// scans treat the denial as blocking, and the record stands until an
+// operator deletes it), so the denial is
 // reused as-is and answered with the deny-specific reply. A live record,
 // or one that changed concurrently between the expiry check and the delete,
 // is reused instead: never more than one CR for the tuple.
@@ -508,6 +509,11 @@ func (c *CommentIntake) record(ctx context.Context, repo string, cm IssueComment
 // undecidable expiry counts as covering: dedup is conservative, because a
 // duplicate CR is the failure mode to avoid and a stale record is reaped by
 // the reaper.
+//
+// Like the escalation/approval cross-door scans, this one runs pre-commit
+// and is best-effort across doors (exact within a single CR): a covering
+// denial committed after it is not seen by a concurrent write. See
+// findDeniedCovering in intake.go for the remedies considered.
 //
 // A denied covering record outranks any other covering record in the reply
 // (issue #48 review): names sort deterministically, so a pending/approved

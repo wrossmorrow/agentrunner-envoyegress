@@ -139,9 +139,12 @@ func IsPending(u *unstructured.Unstructured) bool {
 // from pending (the only way out of denied is delete). A denied CR still
 // has no approvedBy — enforcement never allows it (grants.ConvertGrant
 // converts only spec.state == "approved") — and, unlike a lapsed pending
-// escalation, it must never be reaped or re-committed: a denied {host,
-// namespace, serviceAccount} tuple stays denied until an operator deletes
-// the CR (issue #48).
+// escalation, it must never be reaped or re-committed: every write path
+// runs a pre-commit covering scan (best-effort across doors — a denial
+// committed after the scan is not seen; see the intake package doc for the
+// rationale) that treats a denied {host, namespace, serviceAccount} tuple
+// as closed, and the denial record stands until an operator deletes the
+// CR (issue #48).
 func IsDenied(u *unstructured.Unstructured) bool {
 	if u == nil {
 		return false

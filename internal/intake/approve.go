@@ -290,7 +290,11 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 // "api.example.com" approval target; only the target CR's own name is
 // excluded (its own denial is refused earlier, at the IsDenied gate). A List
 // error is returned as-is: the caller fails closed — an undecidable tuple
-// must not approve.
+// must not approve. The scan runs pre-commit and is best-effort across
+// doors: a covering denial committed after it (an operator denying the
+// sibling tuple's record concurrently) is not seen by the RV-guarded write.
+// See findDeniedCovering in intake.go for the remedies considered and the
+// accepted posture.
 func (a *Approver) findCoveringDenied(ctx context.Context, target *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	objs, err := a.store.List(ctx, target.GetNamespace(), "")
 	if err != nil {
