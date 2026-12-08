@@ -45,9 +45,12 @@ An agentrunner render emits exactly this ext_proc filter block (from
 
 Denials are 403s whose body is `policy.Decision.DenyBody()` —
 `REASON: host. guidance.` — with the reason code also in the
-`x-envoy-egress-reason` response header. Reason codes are `EGRESS_ALLOWED_STATIC`,
-`EGRESS_HOST_NOT_ALLOWED`, and `EGRESS_HOST_INVALID`; the wire contract is
-defined in `internal/policy`. Enforcement is fail-closed: missing or invalid
+`x-envoy-egress-reason` response header. The ratified reason-code table (ten
+codes across `internal/policy` and `internal/proctor`, e.g.
+`EGRESS_HOST_NOT_ALLOWED`, `EGRESS_GRANT_EXPIRED`) and the wire contract are
+defined in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § "Egress denial
+convention", which also specifies the body shape and the `/egress-request`
+comment contract. Enforcement is fail-closed: missing or invalid
 hosts are denied, and a proctor outage fails the request closed
 (`failure_mode_allow: false` / `AbortOnProcessorFailure: true`).
 

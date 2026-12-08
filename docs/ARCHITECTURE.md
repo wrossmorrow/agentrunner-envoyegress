@@ -85,7 +85,8 @@ Flow:
    metric for now); user-facing notification is later, isolated polish.
 4. Decision point returns a 403 whose guidance says the escalation was
    recorded and the agent should retry shortly (a `DenyBody()` variant),
-   rather than the bare `/egress-request` guidance used for plain denials.
+   rather than the bare `/egress-request` guidance used for plain denials;
+   see [Egress denial convention](#egress-denial-convention-ratified).
 
 Constraints and consequences:
 
@@ -97,7 +98,95 @@ Constraints and consequences:
 - Retries re-hold: each agent retry of a held request blocks another ~30s.
   Fine at current scale (tens of concurrent decisions), but the 403 guidance
   must tell the agent to back off, or a retry loop could pin decision-point
-  streams.
+  streams. The documented escalation-denial body is defined in
+  [Egress denial convention](#egress-denial-convention-ratified) below.
+
+## Egress denial convention (ratified)
+
+Ratifies the 403 the decision-point sidecar returns when it denies egress.
+The client of every 403 is an LLM agent, so the body must be actionable and
+greppable, not a bare proxy error. The producer is
+`policy.Decision.DenyBody()` (`internal/policy`); this section is the
+authoritative statement of the contract the producer emits.
+
+### 403 body shape
+
+Plain-text body, one logical line:
+
+```
+<REASON_CODE>: <host>. <guidance>.
+```
+
+- `<REASON_CODE>` — stable machine-readable token (snake case), see table.
+- `<host>` — the normalized host; the literal `(missing host)` when the
+  request carried no host.
+- `<guidance>` — human/agent-recourse text, terminated by **exactly one**
+  sentence-final period (the code appends it; guidance strings must not
+  carry their own trailing period).
+
+Example (plain denial):
+
+```
+EGRESS_HOST_NOT_ALLOWED: wrossmorrowart.com. To request temporary access, post an /egress-request comment (see the agentrunner egress documentation for the channel and required fields).
+```
+
+Reason codes are a **wire-visible stable contract** — agents grep for the
+token. Current set (defined in `internal/policy`, extended by
+`internal/proctor`):
+
+| Code | Meaning |
+| --- | --- |
+| `EGRESS_ALLOWED_STATIC` | Host matched the baked/config static allowlist (allow; not a 403 body). |
+| `EGRESS_ALLOWED_GRANT` | An in-scope, unexpired EgressGrant covered the host (allow; not a 403 body). |
+| `EGRESS_HOST_NOT_ALLOWED` | Host is valid but not allowlisted and not covered by a grant. |
+| `EGRESS_HOST_INVALID` | Host string could not be normalized (empty or unparseable). |
+| `EGRESS_REQUEST_INVALID` | Request itself was missing identity data (namespace or service account). |
+| `EGRESS_GRANT_REQUIRED` | No static match and no covering grant at all. |
+| `EGRESS_GRANT_EXPIRED` | A grant covers the host for this scope, but its expiry has passed. |
+| `EGRESS_GRANT_SCOPE_MISMATCH` | A grant covers the host, but its namespace/serviceAccount selectors don't match. |
+| `EGRESS_GRANT_MALFORMED` | Only malformed cache entries were present for the host. |
+| `EGRESS_GRANT_SOURCE_ERROR` | Grant source failed or is not configured (fail-closed). |
+
+New reason codes are **additive**: existing codes are never redefined or
+removed, so a grep for a known token stays stable as codes are added.
+
+### Escalation variant
+
+When the request was held and escalated (see [Escalation protocol](#escalation-protocol-cant-decide))
+and the escalation was recorded and answered with a denial, the body keeps
+the same `<REASON_CODE>: <host>. <guidance>.` shape but the guidance says
+the request was **held and escalated**, and instructs the agent to
+**back off and retry shortly** — not to retry immediately or in a loop.
+Each retry re-holds a decision-point stream for ~30s (see Escalation), so a
+naive retry loop could pin decision-point capacity. The back-off guidance is
+a `DenyBody()` guidance variant, not a new body shape or a new code.
+
+### `/egress-request` comment contract
+
+Agents request temporary access by posting a comment:
+
+```
+/egress-request <host> <ttl> <reason>
+```
+
+posted as an issue or PR comment on the repo that owns the agent workflow.
+
+- **One host per comment.** Multiple hosts require multiple comments.
+- `<ttl>` is a Go duration string (e.g. `30m`, `48h`). The EgressGrant CRD
+  (`egress.agentrunner.dev/v1alpha1`) enforces a CEL cap: `ttl` must be a
+  positive duration **no greater than 168h (7 days)** — there are no
+  "no expiry" grants. Request anything beyond that cap and it will be
+  rejected.
+- `<reason>` is a human-readable justification, recorded as provenance:
+  `spec.reason` (required) and the commenter's identity as
+  `spec.requestedBy` (required). Grants must be attributable; the approval
+  comment URL, when available, is recorded as `spec.source`.
+- **Intake owner: pending.** Which component runs the comment-watching
+  controller (agentrunner's controller versus this repo's components) is
+  deliberately deferred to the session-B decision in this repo's plan above;
+  the comment syntax, placement (issue/PR comment), and
+  field semantics above are the stable part of the contract; the intake
+  wiring is not.
 
 ## Failure posture (unchanged, restated for the split)
 
@@ -133,6 +222,7 @@ EgressGrant itself.
   workflow (pending escalation → approved CR, commit-then-notify ordering)
   and decides the `/egress-request` comment intake owner.
 - **Session C (agentrunner render + conventions):** the render contract
-  above; ratify the 403 body convention against agentrunner docs
-  (`DenyBody()` is a first cut); decide who runs the `/egress-request`
-  comment-watching controller.
+  above; the 403 body convention is ratified in
+  [Egress denial convention](#egress-denial-convention-ratified) above —
+  agentrunner docs reference it; still open: decide who runs the
+  `/egress-request` comment-watching controller.

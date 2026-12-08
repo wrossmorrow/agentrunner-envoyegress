@@ -125,8 +125,10 @@ conventions), preceded by the role-split rename follow-up.
 
 - **License:** no LICENSE file yet. Apache-2.0 suggested (matches Envoy
   ecosystem) — needs maintainer call.
-- **403 body convention:** agentrunner docs own the convention; proctor emits
-  it. `DenyBody()` is a first cut — align before the ext_proc path lands.
+- **403 body convention:** ratified — see `docs/ARCHITECTURE.md`
+  § "Egress denial convention". `DenyBody()` emits exactly that shape;
+  the agentrunner-side docs reference (and its troubleshooting-table row)
+  is pending in the agentrunner repo.
 - **Migrate vs parallel-run** of squid/envoy backends in agentrunner: leaning
   parallel with a per-deployment flag (`spec.agent.egress.backend`).
 - **Pending-grant creation path:** who runs the controller that turns
