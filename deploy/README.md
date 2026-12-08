@@ -16,7 +16,7 @@ Deployment/Service for the proctor itself.
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (enforcement vs. admin) |
 | `networkpolicy.yaml` | Proctor ingress (Envoy sidecars only) + egress (DNS, API server) |
 | `proctor-deployment.yaml` | Proctor Deployment (projected SA token, hardened securityContext) |
-| `proctor-service.yaml` | ClusterIP Service, ext_proc port 8443 |
+| `proctor-service.yaml` | ClusterIP Service, ext_proc port 50051 |
 | `../images/proctor/Dockerfile` | Multi-stage, distroless final stage, non-root |
 
 ## Trust domains
@@ -179,10 +179,10 @@ NetworkPolicy is the outer layer; authentication failure always denies.
   `agentrunner-envoyegress` is the audience used for *incoming* sidecar
   tokens. See comments in `proctor-deployment.yaml`.
 - `deploy/proctor-deployment.yaml` references
-  `ghcr.io/wrossmorrow/agentrunner-envoyegress:v0.0.0` and the `/healthz`
-  endpoint; both become real with the ext_proc server work item. The
-  `images/proctor/Dockerfile` builds `./cmd/proctor`, which lands with that
-  work item too.
+  `ghcr.io/wrossmorrow/agentrunner-envoyegress:v0.0.0` and launches
+  `cmd/decision-point` with the flags it implements. The
+  `images/proctor/Dockerfile` builds `./cmd/decision-point`; wiring the image
+  build into CI lands with a later work item.
 - Manifests are validated in review with `kubeconform -strict -summary
   config/crd/ deploy/` when available; CEL rules are skipped by
   `kubectl apply --dry-run=client`.

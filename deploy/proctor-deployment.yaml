@@ -1,13 +1,17 @@
-# Proctor Deployment. The image ships the ext_proc server once that work item
-# lands; until then the Deployment is declarative scaffolding reviewed with
-# the rest of deploy/.
+# Decision-point Deployment. The image ships the ext_proc server
+# (cmd/decision-point) that this Deployment launches; the manifests are
+# reviewed with the rest of deploy/.
 #
-# Service account token: projected (not automounted). The token the proctor
-# uses to reach the Kubernetes API keeps the cluster's default API audience so
-# grant watch + TokenReview work; "agentrunner-envoyegress" is the audience
-# Envoy sidecars put in THEIR projected tokens, which the proctor verifies via
-# TokenReview (fail closed on verification error). If your cluster runs a
-# non-default kube-apiserver audience, set spec.audience below accordingly.
+# The binary serves only the ext_proc gRPC endpoint (50051, matching
+# deploy/envoy/proctor-bootstrap.yaml): there is no HTTP health endpoint
+# (a health/metrics endpoint returns with the central-proctor draft), so no
+# HTTP probes are configured here.
+#
+# Service account token: projected (not automounted) for the future grant
+# watch (informer → GrantSource wiring lands in cmd/decision-point per
+# docs/ARCHITECTURE.md). The token keeps the cluster's default API audience
+# so grant watch works; "agentrunner-envoyegress" is the audience Envoy
+# sidecars put in THEIR projected tokens.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -40,13 +44,18 @@ spec:
           image: ghcr.io/wrossmorrow/agentrunner-envoyegress:v0.0.0
           imagePullPolicy: IfNotPresent
           args:
-            - --audience=agentrunner-envoyegress
+            # Flags implemented by cmd/decision-point. The --allow list must
+            # mirror the bootstrap's baked SNI fallback list (apex entries
+            # included). Replace with the hosts your runners need; an empty
+            # allowlist denies everything (fail closed). Further flags:
+            # --server-options (extproc server options YAML), --namespace and
+            # --service-account (caller identity stubs).
+            - --allow=pypi.org
+            - --allow=internal.example.com
+            - --allow=*.internal.example.com
           ports:
             - name: grpc-extproc
-              containerPort: 8443
-              protocol: TCP
-            - name: health
-              containerPort: 8080
+              containerPort: 50051
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false
@@ -60,18 +69,6 @@ spec:
             limits:
               cpu: 500m
               memory: 128Mi
-          readinessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 2
-            periodSeconds: 10
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            initialDelaySeconds: 10
-            periodSeconds: 20
           volumeMounts:
             - name: kube-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount

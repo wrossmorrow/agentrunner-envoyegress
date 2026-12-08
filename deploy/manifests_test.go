@@ -18,8 +18,13 @@
 //     CIDR shipping as a fail-closed unroutable placeholder that must be
 //     edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
-//     capabilities, projected SA token, resource bounds, probes),
-//   - the Dockerfile is multi-stage with a non-root final user.
+//     capabilities, projected SA token, resource bounds), launches the
+//     decision-point binary with flags it actually implements, and settles
+//     the ext_proc port at 50051 across Deployment, Service, NetworkPolicy,
+//     and the Envoy bootstrap (no HTTP probe: the binary serves no /healthz
+//     listener),
+//   - the Dockerfile is multi-stage with a non-root final user and builds
+//     ./cmd/decision-point.
 //
 // Admin write-path rules (see README.md): the admin path validates invariants
 // and writes the CR only — the Kubernetes API is the single source of truth
@@ -178,7 +183,7 @@ func TestNetworkPolicy(t *testing.T) {
 		"- Egress",
 		"agentrunner.dev/egress: enabled",
 		"agentrunner.dev/role: envoy-sidecar",
-		"port: 8443",
+		"port: 50051",
 		"port: 53",
 		"port: 443",
 	} {
@@ -188,7 +193,7 @@ func TestNetworkPolicy(t *testing.T) {
 	}
 	// Egress must be limited: only DNS + API server ports, nothing broader.
 	egress := np[strings.Index(np, "  egress:"):]
-	if !strings.Contains(egress, "ipBlock:") || strings.Contains(egress, "port: 8443") {
+	if !strings.Contains(egress, "ipBlock:") || strings.Contains(egress, "port: 50051") {
 		t.Error("NetworkPolicy egress should allow only DNS + API server (ipBlock)")
 	}
 	// The API server CIDR placeholder must fail closed: an unroutable
@@ -212,10 +217,10 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"readOnlyRootFilesystem: true",
 		`drop: ["ALL"]`,
 		"allowPrivilegeEscalation: false",
-		"readinessProbe:",
-		"livenessProbe:",
 		"requests:",
 		"limits:",
+		"containerPort: 50051",
+		"--allow=",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
@@ -225,9 +230,46 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		t.Error("Deployment must run in the agentrunner-egress namespace")
 	}
 
+	// The manifest contract: the Deployment launches only flags
+	// cmd/decision-point implements (--allow, --server-options, --namespace,
+	// --service-account), exposes only the ext_proc port 50051 the Envoy
+	// bootstrap dials, and configures no HTTP probes: the binary serves no
+	// health listener (a health/metrics endpoint returns with the
+	// central-proctor draft).
+	args := regexp.MustCompile(`(?m)^\s+- --?(\S+)`).FindAllStringSubmatch(dep, -1)
+	if len(args) == 0 {
+		t.Error("Deployment must launch the decision-point binary with explicit flags")
+	}
+	implemented := map[string]bool{"--allow": true, "--server-options": true, "--namespace": true, "--service-account": true}
+	for _, m := range args {
+		flagName := "--" + strings.SplitN(m[1], "=", 2)[0]
+		if !implemented[flagName] {
+			t.Errorf("Deployment launches unimplemented flag %q: cmd/decision-point implements only --allow, --server-options, --namespace, --service-account", flagName)
+		}
+	}
+	ports := regexp.MustCompile(`(?m)containerPort:\s*(\d+)`).FindAllStringSubmatch(dep, -1)
+	if len(ports) != 1 || ports[0][1] != "50051" {
+		t.Errorf("Deployment must expose exactly one container port, 50051 (matching the Envoy bootstrap); found %v", ports)
+	}
+	for _, unwanted := range []string{"readinessProbe:", "livenessProbe:", "healthz"} {
+		if strings.Contains(dep, unwanted) {
+			t.Errorf("Deployment must not contain %q: the decision-point binary serves no health endpoint and no HTTP probes should be configured", unwanted)
+		}
+	}
+
 	svc := mustRead(t, "deploy/proctor-service.yaml")
-	if !strings.Contains(svc, "port: 8443") {
-		t.Error("Service must expose the ext_proc port 8443")
+	if !strings.Contains(svc, "port: 50051") {
+		t.Error("Service must expose the ext_proc port 50051 (matching deploy/envoy/proctor-bootstrap.yaml)")
+	}
+	if !strings.Contains(svc, "targetPort: grpc-extproc") {
+		t.Error("Service must target the grpc-extproc port by name")
+	}
+
+	// The Envoy bootstrap dials the decision-point on 50051; keep the
+	// manifests and the bootstrap in agreement.
+	bootstrap := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+	if !strings.Contains(bootstrap, "port_value: 50051") {
+		t.Error("Envoy bootstrap must dial the decision-point ext_proc port 50051")
 	}
 }
 
@@ -245,5 +287,10 @@ func TestDockerfile(t *testing.T) {
 	}
 	if strings.Contains(dockerfile, "apt-get") || strings.Contains(dockerfile, "apk ") {
 		t.Error("no package manager may remain in the final stage")
+	}
+	// The image builds the decision-point binary (the ext_proc server per
+	// docs/ARCHITECTURE.md).
+	if !strings.Contains(dockerfile, "./cmd/decision-point") {
+		t.Error("Dockerfile must build ./cmd/decision-point")
 	}
 }

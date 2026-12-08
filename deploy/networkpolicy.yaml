@@ -2,7 +2,7 @@
 #
 #   - Ingress: only pods labeled agentrunner.dev/role=envoy-sidecar in runner
 #     namespaces labeled agentrunner.dev/egress=enabled may reach the ext_proc
-#     port (8443). Label the runner namespaces/namespace with
+#     port (50051). Label the runner namespaces/namespace with
 #     agentrunner.dev/egress=enabled when the agentrunner envoyEgress render
 #     enables the envoy backend.
 #   - Request authentication is NOT the NetworkPolicy: Envoy sidecars present
@@ -32,7 +32,7 @@ spec:
   ingress:
     - ports:
         - protocol: TCP
-          port: 8443
+          port: 50051
       from:
         - namespaceSelector:
             matchLabels:

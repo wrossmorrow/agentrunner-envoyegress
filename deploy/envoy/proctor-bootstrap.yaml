@@ -1,7 +1,7 @@
 # Envoy bootstrap ConfigMap template for agentrunner egress enforcement.
 #
-# Enforcement layer: the ext_proc filter below calls cmd/proctor, which
-# evaluates the static allowlist and returns a structured 403 on deny.
+# Enforcement layer: the ext_proc filter below calls cmd/decision-point,
+# which evaluates the static allowlist and returns a structured 403 on deny.
 #
 # Fail-closed mapping: Envoy's `failure_mode_allow: false` is the spelling of
 # "failure_mode_deny: true" — on processor timeout or stream error Envoy
