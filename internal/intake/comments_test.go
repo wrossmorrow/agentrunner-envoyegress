@@ -64,6 +64,10 @@ func requestComment(host, ttl, reason string) IssueComment {
 	return requestCommentBody(Command + " " + host + " " + ttl + " " + reason)
 }
 
+// requestCommentBody builds a valid /egress-request comment. CreatedAt is one
+// second past the fixed test clock: NewCommentIntake seeds the poll cursor to
+// the boot time, so the comment must be created strictly after it (the fake
+// honors `since` like GitHub does).
 func requestCommentBody(body string) IssueComment {
 	return IssueComment{
 		ID:          101,
@@ -71,7 +75,7 @@ func requestCommentBody(body string) IssueComment {
 		Author:      "agent-runner",
 		HTMLURL:     "https://github.com/o/r/issues/7#issuecomment-101",
 		IssueNumber: 7,
-		CreatedAt:   time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+		CreatedAt:   time.Date(2026, 12, 8, 12, 0, 1, 0, time.UTC),
 	}
 }
 
@@ -271,7 +275,7 @@ func TestPollOnceRejectsInvalidRequests(t *testing.T) {
 			t.Parallel()
 			store := newFakeStore()
 			gh := &fakeGitHub{comments: []IssueComment{requestCommentBody(tc.body)}}
-			ci := NewCommentIntake(store, gh, "ns", nil)
+			ci := NewCommentIntake(store, gh, "ns", nil, testClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)))
 			if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 				t.Fatalf("PollOnce: %v", err)
 			}
@@ -296,7 +300,8 @@ func TestPollOnceRejectsInvalidRequests(t *testing.T) {
 func TestPollOnceIgnoresOrdinaryComments(t *testing.T) {
 	t.Parallel()
 	store := newFakeStore()
-	gh := &fakeGitHub{comments: []IssueComment{{ID: 5, Body: "thanks!", Author: "human", IssueNumber: 3}}}
+	gh := &fakeGitHub{comments: []IssueComment{{ID: 5, Body: "thanks!", Author: "human", IssueNumber: 3,
+		CreatedAt: time.Now().Add(time.Hour)}}}
 	ci := NewCommentIntake(store, gh, "ns", nil)
 	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 		t.Fatalf("PollOnce: %v", err)
@@ -374,7 +379,7 @@ func TestPollOnceWildcardRepeatDoesNotDuplicate(t *testing.T) {
 	store := newFakeStore()
 	base := time.Now().Truncate(time.Second)
 	cm := requestComment("*.example.com", "24h", "mirror traffic for the build")
-	cm.CreatedAt = base.Add(-time.Second)
+	cm.CreatedAt = base.Add(time.Second) // after the boot-seeded cursor
 	gh := &fakeGitHub{comments: []IssueComment{cm}}
 	ci := NewCommentIntake(store, gh, "ns", nil, testClock(base))
 
@@ -382,7 +387,7 @@ func TestPollOnceWildcardRepeatDoesNotDuplicate(t *testing.T) {
 		if i == 1 {
 			// The same request posted again as a fresh comment.
 			gh.comments = []IssueComment{{ID: 202, Body: cm.Body, Author: cm.Author,
-				HTMLURL: cm.HTMLURL, IssueNumber: cm.IssueNumber, CreatedAt: base.Add(time.Second)}}
+				HTMLURL: cm.HTMLURL, IssueNumber: cm.IssueNumber, CreatedAt: base.Add(2 * time.Second)}}
 		}
 		if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 			t.Fatalf("PollOnce: %v", err)
@@ -476,7 +481,7 @@ func TestPollOnceReplyFailureIsFailOpen(t *testing.T) {
 		comments: []IssueComment{requestComment("api.example.com", "1h", "need it for the migration")},
 		failPut:  errors.New("github: 500 Internal Server Error"),
 	}
-	ci := NewCommentIntake(store, gh, "ns", nil)
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)))
 
 	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 		t.Fatalf("PollOnce: %v", err)
@@ -508,7 +513,7 @@ func TestPollOnceCommitFailureRecordsError(t *testing.T) {
 	store := newFakeStore()
 	store.failCreate = errors.New("api server unavailable")
 	gh := &fakeGitHub{comments: []IssueComment{requestComment("api.example.com", "1h", "need it for the migration")}}
-	ci := NewCommentIntake(store, gh, "ns", nil)
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)))
 
 	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
 		t.Fatalf("PollOnce: %v", err)
@@ -549,6 +554,51 @@ func TestPollOnceOverlappingWindowsDoesNotReprocess(t *testing.T) {
 	// deduplicated by the ID high-water mark (asserted above).
 	if want := now.Add(-time.Second); !gh.since.Equal(want) {
 		t.Errorf("since = %v, want the poll start backed off one second (%v)", gh.since, want)
+	}
+}
+
+// TestPollOnceSeedsCursorAtBoot guards the cold-start replay fix: the cursor
+// is seeded to the boot time, so the first List goes out with a non-zero
+// `since` and pre-boot comments are never reprocessed — no stale replies on
+// old threads, and a lapsed (even approved) CR is never silently replaced on
+// a restart without a new human request.
+func TestPollOnceSeedsCursorAtBoot(t *testing.T) {
+	t.Parallel()
+	boot := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := requestCRName("api.example.com", "ns", "")
+	// A historical request whose CR lapsed long before boot: a replay would
+	// delete this record and commit a fresh pending CR with no new request.
+	store.seed(approvedCR("ns", name, "api.example.com", "1h", metav1.NewTime(boot.Add(-72*time.Hour)), "alice"))
+	gh := &fakeGitHub{comments: []IssueComment{
+		{ID: 50, Body: Command + " api.example.com 1h old request from before the restart",
+			Author: "agent-runner", HTMLURL: "https://github.com/o/r/issues/7#issuecomment-50",
+			IssueNumber: 7, CreatedAt: boot.Add(-time.Hour)},
+		requestComment("other.example.com", "1h", "new request after the restart"),
+	}}
+	ci := NewCommentIntake(store, gh, "ns", nil, testClock(boot))
+
+	if err := ci.PollOnce(context.Background(), "o/r"); err != nil {
+		t.Fatalf("PollOnce: %v", err)
+	}
+	if gh.since.IsZero() {
+		t.Fatal("first poll must pass the boot-seeded `since`, not the zero cursor (full-history replay)")
+	}
+	if !gh.since.Equal(boot) {
+		t.Errorf("since = %v, want the boot time %v", gh.since, boot)
+	}
+	// Only the post-boot comment is handled: exactly one reply, and the
+	// lapsed historical record is untouched (no provenance destroyed, no
+	// replacement CR committed without a new request for its tuple).
+	if len(gh.replies) != 1 || !strings.Contains(gh.replies[0].body, "pending") {
+		t.Fatalf("replies = %+v, want exactly one pending confirmation for the post-boot comment", gh.replies)
+	}
+	obj, err := store.Get(context.Background(), "ns", name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsPending(obj) {
+		t.Fatal("the lapsed approved record must survive the restart untouched: pre-boot comments are not replayed")
 	}
 }
 

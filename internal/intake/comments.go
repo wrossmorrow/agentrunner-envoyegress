@@ -176,9 +176,10 @@ type IssueComment struct {
 // "allow".
 type CommentClient interface {
 	// ListIssueComments returns issue/PR conversation comments created after
-	// since, oldest first. since is the previous poll's start time, so a
-	// comment created during an in-flight poll is picked up by the next one
-	// (overlapping windows are fine: comments are deduped by ID).
+	// since, oldest first. since is the previous poll's start time (seeded to
+	// the boot time on the first poll), so a comment created during an
+	// in-flight poll is picked up by the next one (overlapping windows are
+	// fine: comments are deduped by ID).
 	ListIssueComments(ctx context.Context, repo string, since time.Time) ([]IssueComment, error)
 	// ReplyToIssue posts a comment on the issue/PR conversation.
 	ReplyToIssue(ctx context.Context, repo string, issue int, body string) error
@@ -220,7 +221,9 @@ type CommentIntake struct {
 	now            func() time.Time
 	// since/lastID are the poll cursor: overlapping `since` windows plus a
 	// monotonic ID high-water mark keep one comment from being handled twice
-	// without an unbounded set of processed IDs.
+	// without an unbounded set of processed IDs. `since` is seeded to the
+	// boot time in NewCommentIntake, so the first List call after a restart
+	// never replays the repository's comment history (see there).
 	since  time.Time
 	lastID int64
 }
@@ -243,6 +246,16 @@ func WithCommentClock(now func() time.Time) CommentIntakeOption {
 // NewCommentIntake builds the comment intake. store and gh are required;
 // namespace is the Kubernetes namespace committed requests land in. A nil
 // logger falls back to slog.Default.
+//
+// The poll cursor is seeded to the boot time, so the first List call after a
+// (re)start passes a `since` and GitHub filters out the repo's earlier
+// comment history. Without this the zero cursor would replay every historical
+// comment on each rollout: stale replies on long-finished threads, and a
+// fresh pending CR committed in place of every lapsed record (including
+// lapsed approved ones), destroying approval provenance. The trade-off is
+// accepted: comments posted while this component was down are missed — a
+// missed request stays denied (fail-closed) and the agent can repost it,
+// while a replayed one would churn grants nobody asked for.
 func NewCommentIntake(store Store, gh CommentClient, namespace string, logger *slog.Logger, opts ...CommentIntakeOption) *CommentIntake {
 	if logger == nil {
 		logger = slog.Default()
@@ -251,10 +264,15 @@ func NewCommentIntake(store Store, gh CommentClient, namespace string, logger *s
 	for _, opt := range opts {
 		opt(c)
 	}
+	// Seed the cursor to process start (cold-start guard). Last-write-wins is
+	// irrelevant here: nothing else initializes since.
+	c.since = c.now()
 	return c
 }
 
-// PollOnce polls one repo once and handles every not-yet-seen comment.
+// PollOnce polls one repo once and handles every not-yet-seen comment. The
+// first poll after boot passes the boot-seeded cursor (see NewCommentIntake),
+// so pre-boot history is never replayed.
 //
 // Ordering is commit-then-notify per comment: the pending CR is committed
 // first, and only then is the reply comment posted. A reply failure is
