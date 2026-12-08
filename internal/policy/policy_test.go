@@ -30,9 +30,13 @@ func TestNewPolicyEvaluate(t *testing.T) {
 		{"", false, ReasonHostInvalid},
 		{"bad host", false, ReasonHostInvalid},
 		{"-leading.test", false, ReasonHostInvalid},
+		{"trailing-.example.com", false, ReasonHostInvalid},
+		{"example.com-", false, ReasonHostInvalid},
+		{"a.-b.example.com", false, ReasonHostInvalid},
 		{"trailing-dot.example.com.", true, ReasonAllowedStatic},
 		{".example.com", false, ReasonHostInvalid},
 		{"example..com", false, ReasonHostInvalid},
+		{"example.com..", false, ReasonHostInvalid},
 	}
 	for _, tc := range cases {
 		d := p.Evaluate(tc.host)
@@ -111,5 +115,16 @@ func TestDenyBodyMissingHost(t *testing.T) {
 	d := p.Evaluate("")
 	if got := d.DenyBody(); !strings.Contains(got, "(missing host)") {
 		t.Errorf("DenyBody() = %q, want (missing host)", got)
+	}
+}
+
+func TestNormalizeHostLabelBounds(t *testing.T) {
+	ok63 := strings.Repeat("a", 63) + ".example.com"
+	if got, ok := NormalizeHost(ok63); !ok || got != ok63 {
+		t.Errorf("NormalizeHost(63-char label) = (%q, %v), want (%q, true)", got, ok, ok63)
+	}
+	bad64 := strings.Repeat("a", 64) + ".example.com"
+	if got, ok := NormalizeHost(bad64); ok {
+		t.Errorf("NormalizeHost(64-char label) = (%q, %v), want false", got, ok)
 	}
 }

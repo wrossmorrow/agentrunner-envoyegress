@@ -171,9 +171,14 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 		return proctor.EgressGrant{}, errors.New("grants: spec.approvedBy missing: pending or unapproved CR; enforcement requires an approver")
 	}
 
+	ns := strings.TrimSpace(u.GetNamespace())
+	if ns == "" {
+		return proctor.EgressGrant{}, errors.New("grants: metadata.namespace missing; a grant cannot widen to all namespaces")
+	}
+
 	g, err := proctor.NewGrant(proctor.EgressGrant{
 		Hosts:          hosts,
-		Namespace:      u.GetNamespace(),
+		Namespace:      ns,
 		ServiceAccount: serviceAccount,
 		ExpiresAt:      created.Add(ttl),
 		Justification:  justification,
