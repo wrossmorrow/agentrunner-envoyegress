@@ -53,7 +53,8 @@ func escalationProcessor(t *testing.T, resolver EscalationResolver, hold time.Du
 	t.Helper()
 	p := policy.NewPolicy([]string{"pypi.org"})
 	dec := proctor.NewDecider(p, noGrants(), nil)
-	return NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(resolver, hold))
+	return NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+		WithEscalation(resolver, hold), WithDecisionPointID("agentrunner-runner-example-xyz"))
 }
 
 // discardLogger keeps escalation-path logs out of test output.
@@ -96,13 +97,17 @@ func TestEscalationHoldDenyCarriesEscalationGuidance(t *testing.T) {
 	if reason != proctor.ReasonGrantRequired {
 		t.Errorf("%s = %q, want %q", ReasonHeader, reason, proctor.ReasonGrantRequired)
 	}
-	// The Resolve request carries the enforcement inputs.
+	// The Resolve request carries the enforcement inputs plus the
+	// decision-point instance identifier (escalation provenance).
 	if fake.calls.Load() != 1 {
 		t.Fatalf("Resolve calls = %d, want 1", fake.calls.Load())
 	}
 	if fake.last.GetHost() != "evil.example.org" || fake.last.GetNamespace() != "agents" ||
 		fake.last.GetServiceAccount() != "agent-sa" || fake.last.GetReason() != proctor.ReasonGrantRequired {
 		t.Errorf("ResolveRequest = %+v, want the denied host + caller identity + reason", fake.last)
+	}
+	if got := fake.last.GetDecisionPointId(); got != "agentrunner-runner-example-xyz" {
+		t.Errorf("DecisionPointId = %q, want the wired instance identifier", got)
 	}
 }
 
@@ -205,6 +210,20 @@ func TestAllowsNeverInvokeEscalation(t *testing.T) {
 	}
 	if fake.calls.Load() != 0 {
 		t.Errorf("Resolve calls = %d, want 0: allows and non-escalatable denials must not invoke the RPC", fake.calls.Load())
+	}
+}
+
+func TestEscalationDecisionPointIDOptional(t *testing.T) {
+	// Without WithDecisionPointID the field stays empty (backward
+	// compatible); the hold path itself is unaffected.
+	fake := &fakeResolver{resp: &egressv1.ResolveResponse{Allowed: false}}
+	dec := proctor.NewDecider(policy.NewPolicy(nil), noGrants(), nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(fake, 5*time.Second))
+	if resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org")); resp.GetImmediateResponse() == nil {
+		t.Fatalf("expected 403")
+	}
+	if got := fake.last.GetDecisionPointId(); got != "" {
+		t.Errorf("DecisionPointId = %q, want empty when no instance identifier is wired", got)
 	}
 }
 

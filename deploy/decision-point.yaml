@@ -74,14 +74,18 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
-        # Escalation hold path: on EGRESS_GRANT_REQUIRED the decision point
-        # holds the request --escalation-hold while the central proctor
-        # Resolves {host, ns, sa} (proctor-service.yaml ClusterIP, port
-        # 8443). The hold must stay below the Envoy bootstrap's
-        # grpc_service.timeout / message_timeout (45s), else the hold
-        # degrades to a 504.
-        - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
-        - --escalation-hold=30s
+        # Escalation hold (docs/ARCHITECTURE.md "Escalation protocol") is
+        # deliberately NOT enabled in this reference manifest yet: the
+        # central proctor serves no gRPC Resolve server until session B,
+        # and deploy/networkpolicy.yaml admits no ingress on the proctor
+        # pod, so a --proctor-address here would only stall or fail every
+        # EGRESS_GRANT_REQUIRED denial for zero functional gain. When the
+        # proctor Resolve server and its ingress NetworkPolicy rule land,
+        # add --proctor-address (proctor-service.yaml ClusterIP, port
+        # 8443) and --escalation-hold (must stay below the Envoy
+        # bootstrap's grpc_service.timeout / message_timeout, 45s). The
+        # instance identifier below is wired now so provenance is in place
+        # when the hold is enabled.
         # --namespace / --service-account: stub flags, intentionally unset
         # until downward-API identity wiring lands (session B).
       ports:
@@ -97,6 +101,15 @@ spec:
         runAsNonRoot: true
         capabilities:
           drop: ["ALL"]
+      env:
+        # Decision-point instance identifier for escalation provenance
+        # (ResolveRequest.decision_point_id). Downward API populates env
+        # (not args), so the pod name is injected here and consumed via
+        # $EGRESS_INSTANCE_ID.
+        - name: EGRESS_INSTANCE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
       resources:
         requests:
           cpu: 50m

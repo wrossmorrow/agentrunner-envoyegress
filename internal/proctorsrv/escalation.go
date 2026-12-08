@@ -58,11 +58,18 @@ type EscalationResolver interface {
 
 // DialProctor opens a gRPC connection to the central proctor's
 // EgressService (addr is host:port, e.g. the deploy/proctor-service.yaml
-// ClusterIP on 8443) and returns a resolver plus a closer. The transport is
-// plaintext for now (loopback/cluster-local pairing); TLS/mTLS lands with a
-// later milestone. grpc.NewClient does not dial eagerly: a proctor that is
-// down surfaces as a Resolve error, which the hold path treats as fail-open
-// (ordinary deny).
+// ClusterIP on 8443) and returns a resolver plus a closer. grpc.NewClient
+// does not dial eagerly: a proctor that is down surfaces as a Resolve
+// error, which the hold path treats as fail-open (ordinary deny).
+//
+// SECURITY DEBT — HARD GATE for session B: the transport is plaintext
+// (insecure credentials) and the proctor cannot verify which workload is
+// asking. Today this degrades harmlessly to deny (the proctor serves no
+// Resolve yet). Before the proctor ever honors Allowed=true, this channel
+// needs mTLS (or at minimum SA-token authn plus a restrictive proctor
+// ingress NetworkPolicy admitting only decision-point identities); until
+// that gate is met the proctor side must stay deny-only. Plaintext must
+// never carry live allow decisions.
 func DialProctor(_ context.Context, addr string) (EscalationResolver, func() error, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -100,10 +107,11 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 	defer cancel()
 
 	resp, err := e.escalation.Resolve(holdCtx, &egressv1.ResolveRequest{
-		Host:           dec.Host,
-		Namespace:      caller.Namespace,
-		ServiceAccount: caller.ServiceAccount,
-		Reason:         dec.Reason,
+		Host:            dec.Host,
+		Namespace:       caller.Namespace,
+		ServiceAccount:  caller.ServiceAccount,
+		Reason:          dec.Reason,
+		DecisionPointId: e.decisionPointID,
 	})
 	if err != nil {
 		// Fail-open shipping: never change the deny on an escalation

@@ -110,6 +110,16 @@ Constraints and consequences:
   must tell the agent to back off, or a retry loop could pin decision-point
   streams. The documented escalation-denial body is defined in
   [Egress denial convention](#egress-denial-convention-ratified) below.
+- **Transport auth is a hard gate on session B** (blocking, not optional
+  polish): the decision-point→proctor Resolve channel is plaintext gRPC
+  (`internal/proctorsrv.DialProctor`), so no caller is authenticated and
+  anyone able to impersonate the ClusterIP path could assert any
+  {namespace, serviceAccount}. Today this degrades harmlessly to deny (the
+  proctor serves no Resolve yet). Before the proctor honors any
+  `Allowed=true` answer, the channel needs mTLS — or at minimum SA-token
+  authn plus a restrictive proctor ingress NetworkPolicy admitting only
+  decision-point identities — and the proctor side must stay deny-only
+  until that gate is met. Plaintext must never carry live allow decisions.
 
 ## Egress denial convention (ratified)
 

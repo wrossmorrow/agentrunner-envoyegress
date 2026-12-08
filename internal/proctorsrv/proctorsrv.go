@@ -78,11 +78,12 @@ func (DenyingCallerResolver) ResolveCaller(context.Context, extproc.AllHeaders) 
 // EgressProcessor implements extproc.RequestProcessor over a proctor.Decider
 // (static allowlist + dynamic EgressGrant tiers).
 type EgressProcessor struct {
-	decider    *proctor.Decider
-	callers    CallerResolver
-	logger     *slog.Logger
-	escalation EscalationResolver
-	hold       time.Duration
+	decider         *proctor.Decider
+	callers         CallerResolver
+	logger          *slog.Logger
+	escalation      EscalationResolver
+	hold            time.Duration
+	decisionPointID string
 }
 
 // Option customizes the EgressProcessor.
@@ -96,6 +97,18 @@ func WithEscalation(resolver EscalationResolver, hold time.Duration) Option {
 	return func(e *EgressProcessor) {
 		e.escalation = resolver
 		e.hold = hold
+	}
+}
+
+// WithDecisionPointID labels every escalation Resolve request with an
+// opaque identifier of this decision-point instance
+// (ResolveRequest.decision_point_id, proto field 5 — escalation
+// provenance). Wire the pod name via the downward API so the proctor can
+// attribute escalation records to a specific replica; empty leaves the
+// field unset.
+func WithDecisionPointID(id string) Option {
+	return func(e *EgressProcessor) {
+		e.decisionPointID = id
 	}
 }
 
