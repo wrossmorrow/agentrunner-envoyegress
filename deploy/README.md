@@ -26,6 +26,7 @@ escalation gRPC surface).
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
 | `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar on `127.0.0.1:8443`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
+| `smoke-test/gke-smoke-test.yaml`, `smoke-test/smoke-test.sh` | GKE Autopilot end-to-end smoke-test manifest and runner script |
 | `../images/proctor/Dockerfile` | Central proctor image (`./cmd/proctor`), multi-stage, distroless, non-root |
 | `../images/decision-point/Dockerfile` | Decision-point image (`./cmd/decision-point`), same shape |
 
@@ -272,6 +273,14 @@ denies (fail closed).
 
 End-to-end check on GKE Autopilot using `deploy/smoke-test/gke-smoke-test.yaml`
 and the published GHCR images (`:latest` or a pinned `:sha-<commit>`):
+
+```sh
+# Scripted end-to-end run (defaults IMAGE_TAG to sha-<7-char origin/main> and
+# auto-discovers the cluster API CIDR):
+./deploy/smoke-test/smoke-test.sh [IMAGE_TAG]
+```
+
+Or run the steps manually:
 
 ```sh
 # 1. Install the control plane (use your cluster's API server CIDR in networkpolicy.yaml

@@ -176,8 +176,13 @@ spec:
         - -c
         - /etc/envoy/envoy.yaml
       startupProbe:
-        tcpSocket:
-          port: 10000
+        # Envoy binds 127.0.0.1:10000 (loopback-only), whereas kubelet's
+        # tcpSocket probe dials the Pod IP; probe loopback via bash /dev/tcp.
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - "exec 3<>/dev/tcp/127.0.0.1/10000"
         initialDelaySeconds: 1
         periodSeconds: 2
         failureThreshold: 15

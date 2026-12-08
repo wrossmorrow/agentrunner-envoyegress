@@ -516,6 +516,14 @@ func TestGKESmokeTestManifest(t *testing.T) {
 				VolumeMounts []struct {
 					Name string `json:"name"`
 				} `json:"volumeMounts"`
+				StartupProbe *struct {
+					TCPSocket *struct {
+						Port any `json:"port"`
+					} `json:"tcpSocket"`
+					Exec *struct {
+						Command []string `json:"command"`
+					} `json:"exec"`
+				} `json:"startupProbe"`
 			} `json:"initContainers"`
 			Containers []struct {
 				Name string `json:"name"`
@@ -594,6 +602,16 @@ func TestGKESmokeTestManifest(t *testing.T) {
 			envoyFound = true
 			if c.Image != "envoyproxy/envoy:v1.40-latest" {
 				t.Errorf("envoy sidecar image = %q, want envoyproxy/envoy:v1.40-latest", c.Image)
+			}
+			if c.StartupProbe == nil {
+				t.Error("envoy sidecar missing startupProbe")
+			} else {
+				if c.StartupProbe.TCPSocket != nil {
+					t.Error("envoy sidecar startupProbe must not use tcpSocket (Envoy binds 127.0.0.1:10000, so tcpSocket dials the Pod IP and fails on GKE Autopilot)")
+				}
+				if c.StartupProbe.Exec == nil || len(c.StartupProbe.Exec.Command) == 0 {
+					t.Error("envoy sidecar startupProbe must use exec to probe loopback 127.0.0.1:10000")
+				}
 			}
 		}
 	}
