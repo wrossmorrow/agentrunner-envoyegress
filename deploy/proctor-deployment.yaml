@@ -7,10 +7,11 @@
 # on 50051 (matching deploy/envoy/proctor-bootstrap.yaml), and an HTTP
 # /metrics listener on :9090 (SDK default) that is deliberately not declared
 # in containerPorts, not behind the Service, and not admitted by the
-# NetworkPolicy. There is no HTTP health endpoint, so the readiness probe is
-# a native kubelet grpc probe against the 50051 listener: it gates pod Ready
-# on SERVING, so Envoy (failure_mode_allow: false) never routes to a pod
-# whose ext_proc listener is not up yet. No liveness probe: the SDK already
+# NetworkPolicy. The binary also serves HTTP /healthz on :8080 (--health-addr)
+# but that listener is deliberately left unexposed/unadmitted as well, so the
+# readiness probe is a native kubelet grpc probe against the 50051 listener:
+# it gates pod Ready on SERVING, so Envoy (failure_mode_allow: false) never
+# routes to a pod whose ext_proc listener is not up yet. No liveness probe: the SDK already
 # drains gracefully on SIGTERM via the health service (MarkUnready → drain →
 # stop), and a liveness probe racing that drain adds risk without covering a
 # failure mode the readiness gate misses.
@@ -68,9 +69,12 @@ spec:
           # Native gRPC readiness on the ext_proc listener: the SDK registers
           # grpc.health.v1.Health there (SERVING once listening, NOT_SERVING
           # on SIGTERM before draining), so no HTTP endpoint is involved.
+          # GRPCAction.port must be numeric — kubelet/api-server never resolve
+          # port names for grpc probes (named ports are only valid for
+          # httpGet/tcpSocket/Service targetPort).
           readinessProbe:
             grpc:
-              port: grpc-extproc
+              port: 50051
             periodSeconds: 5
             timeoutSeconds: 2
             failureThreshold: 3

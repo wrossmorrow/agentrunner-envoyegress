@@ -21,8 +21,8 @@
 //     capabilities, projected SA token, resource bounds), launches the
 //     decision-point binary with flags it actually implements, and settles
 //     the ext_proc port at 50051 across Deployment, Service, NetworkPolicy,
-//     and the Envoy bootstrap (no HTTP probes: the binary serves no HTTP
-//     health endpoint, so readiness is a native gRPC probe on 50051),
+//     and the Envoy bootstrap (readiness is a native gRPC probe on numeric
+//     port 50051 — grpc probes do not accept named ports),
 //   - the Dockerfile is multi-stage with a non-root final user and builds
 //     ./cmd/decision-point.
 //
@@ -234,9 +234,9 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	// cmd/decision-point implements (--allow, --server-options, --namespace,
 	// --service-account), exposes only the ext_proc port 50051 the Envoy
 	// bootstrap dials, and gates readiness with a native gRPC probe on that
-	// listener: the binary has no HTTP health endpoint (its SDK metrics
-	// listener on :9090 is deliberately unexposed), but envoy-extproc-sdk-go
-	// registers grpc.health.v1.Health on the ext_proc listener itself.
+	// listener: envoy-extproc-sdk-go registers grpc.health.v1.Health on the
+	// ext_proc listener itself (the binary's HTTP /healthz on :8080 and SDK
+	// metrics listener on :9090 are deliberately unexposed and unadmitted).
 	args := regexp.MustCompile(`(?m)^\s+- --?(\S+)`).FindAllStringSubmatch(dep, -1)
 	if len(args) == 0 {
 		t.Error("Deployment must launch the decision-point binary with explicit flags")
@@ -257,19 +257,23 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	}
 	// Probe policy: pods would otherwise go Ready at container start, before
 	// the ext_proc listener is up, and Envoy (failure_mode_allow: false)
-	// would 504 requests routed to them. The binary serves no HTTP health
-	// endpoint, so readiness must be a native kubelet grpc probe on the
-	// ext_proc listener (the SDK registers grpc.health.v1.Health there).
-	if !strings.Contains(dep, "readinessProbe:") || !strings.Contains(dep, "grpc:") {
-		t.Error("Deployment must configure a native grpc readinessProbe on the ext_proc listener: without it, pods go Ready before the listener is serving and Envoy (failure_mode_allow: false) 504s requests routed to them")
+	// would 504 requests routed to them, so readiness must be a native kubelet
+	// grpc probe on the ext_proc listener (the SDK registers
+	// grpc.health.v1.Health there). core/v1 GRPCAction.port is int32: the API
+	// server rejects named ports here (named ports are only valid for
+	// httpGet/tcpSocket/Service targetPort), so assert the numeric port
+	// literally — a bare "grpc:" check passes with a named port that kubectl
+	// apply would reject.
+	if !regexp.MustCompile(`(?ms)readinessProbe:\s*\n\s*grpc:\s*\n\s*port: 50051\b`).MatchString(dep) {
+		t.Error("Deployment must configure a native grpc readinessProbe on numeric port 50051 (GRPCAction.port is int32; named ports fail to decode): without it, pods go Ready before the listener is serving and Envoy (failure_mode_allow: false) 504s requests routed to them")
 	}
 	// Only grpc-type probes are admissible: httpGet/tcpSocket/exec probes
-	// would either target a nonexistent HTTP endpoint (9090 /metrics serves
-	// metrics, not health) or gate on a bare TCP accept, which is what the
-	// readiness-on-listener contract is meant to avoid.
-	for _, unwanted := range []string{"httpGet:", "tcpSocket:", "exec:", "healthz"} {
+	// would either target an HTTP endpoint the NetworkPolicy never admits
+	// (8080 /healthz, 9090 /metrics) or gate on a bare TCP accept, which is
+	// what the readiness-on-listener contract is meant to avoid.
+	for _, unwanted := range []string{"httpGet:", "tcpSocket:", "exec:"} {
 		if strings.Contains(dep, unwanted) {
-			t.Errorf("Deployment must not contain %q: the decision-point binary serves no HTTP health endpoint, so probes must be native grpc probes on 50051", unwanted)
+			t.Errorf("Deployment must not contain %q: readiness must be a native grpc probe on 50051", unwanted)
 		}
 	}
 
