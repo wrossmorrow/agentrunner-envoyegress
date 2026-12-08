@@ -47,6 +47,29 @@ func TestApproveTransitionsPendingToApproved(t *testing.T) {
 	if approvedBy != "admin-1" {
 		t.Errorf("approvedBy = %q, want admin-1", approvedBy)
 	}
+	// The approval state machine (issue #46): state flips to "approved" in
+	// the same update as approvedBy — atomically, in exactly one write, and
+	// carrying the resourceVersion observed at the pre-read (the RV guard:
+	// a concurrent mutation makes the commit conflict instead of clobbering).
+	state, _, _ := unstructured.NestedString(obj.Object, "spec", "state")
+	if state != "approved" {
+		t.Errorf("state = %q, want approved", state)
+	}
+	if store.updates != 1 {
+		t.Errorf("approval must commit in a single update, got %d updates", store.updates)
+	}
+	if lu := store.lastUpdate; lu == nil {
+		t.Error("approval must issue an update")
+	} else {
+		luState, _, _ := unstructured.NestedString(lu.Object, "spec", "state")
+		luApprovedBy, _, _ := unstructured.NestedString(lu.Object, "spec", "approvedBy")
+		if luState != "approved" || luApprovedBy != "admin-1" {
+			t.Errorf("the single update must carry state=approved + approvedBy together, got state=%q approvedBy=%q", luState, luApprovedBy)
+		}
+		if lu.GetResourceVersion() == "" {
+			t.Error("the update must carry the observed resourceVersion (RV-guarded commit)")
+		}
+	}
 	source, _, _ := unstructured.NestedString(obj.Object, "spec", "source")
 	if source != "agents/"+name {
 		t.Errorf("source (ApprovalRef) = %q, want the escalation CR ref", source)

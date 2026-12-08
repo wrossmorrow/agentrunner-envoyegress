@@ -7,6 +7,13 @@
 #     accepted (schema validation is best-effort; enforcement is fail-closed).
 #   - Provenance is required: spec.requestedBy and spec.reason must be present
 #     so every grant is attributable and git-recorded.
+#   - spec.state is the approval state machine (issue #46): pending | approved
+#     | denied, defaulting to pending. Transitions are only allowed from
+#     pending (approved and denied are terminal; the only way out is delete),
+#     and spec.approvedBy is required exactly when state=approved. The
+#     enforcement plane (internal/grants.ConvertGrant) additionally refuses
+#     any CR whose state is not explicitly "approved", so a bypassed
+#     admission can never yield an enforceable grant.
 #   - spec.hosts splits into agent-justifiable hosts (may come from an
 #     /egress-request flow with human approval) and admin-only hosts (require
 #     admin provenance and admin credentials to grant). At least one host must
@@ -66,6 +73,30 @@ spec:
                   message: >-
                     spec.hosts must list at least one host across
                     agentJustifiable and adminOnly
+                # State machine (issue #46): state transitions are only
+                # allowed from pending — approved and denied are terminal
+                # (denied in particular can never be reopened; a denied
+                # grant must be deleted and re-requested).
+                - rule: >-
+                    !has(oldSelf.state) || oldSelf.state == 'pending' ||
+                    self.state == oldSelf.state
+                  message: >-
+                    spec.state may only change from "pending": approved and
+                    denied are terminal states (delete and recreate instead)
+                # approvedBy is required exactly when state=approved
+                # (approvedBy present => approved; approved => approvedBy
+                # present).
+                - rule: >-
+                    !has(self.approvedBy) || self.state == 'approved'
+                  message: >-
+                    spec.approvedBy may only be set when spec.state is
+                    "approved" (pending and denied CRs must not carry an
+                    approver)
+                - rule: >-
+                    self.state != 'approved' || has(self.approvedBy)
+                  message: >-
+                    spec.approvedBy is required when spec.state is
+                    "approved": an approved grant must name its approver
               properties:
                 ttl:
                   type: string
@@ -98,11 +129,30 @@ spec:
                     URL, ticket, PR). Recommended for grants created from an
                     /egress-request flow.
                   maxLength: 1024
+                state:
+                  type: string
+                  description: >-
+                    Approval state of the grant (issue #46). Defaults to
+                    pending (CRD default); approval transitions the CR to
+                    approved together with spec.approvedBy, and a reviewer
+                    may set denied. State transitions are only allowed from
+                    pending: approved and denied are terminal (the CEL rules
+                    above enforce this; the only way out of a terminal state
+                    is delete). Enforcement converts only CRs whose state is
+                    explicitly "approved" (internal/grants.ConvertGrant).
+                  enum:
+                    - pending
+                    - approved
+                    - denied
+                  default: pending
                 approvedBy:
                   type: string
                   description: >-
-                    Optional identity of the human/admin that approved the
-                    grant. Required in practice for admin-only hosts.
+                    Identity of the human/admin that approved the grant.
+                    Required exactly when spec.state is "approved" (CEL
+                    enforced) and absent otherwise; enforcement refuses a
+                    CR without it even if state says approved (defense in
+                    depth, internal/grants.ConvertGrant).
                   maxLength: 253
                 scope:
                   type: object

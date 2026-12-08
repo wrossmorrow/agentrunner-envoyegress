@@ -169,6 +169,29 @@ func TestCRD(t *testing.T) {
 	if !strings.Contains(crd, "Reserved for observation only") {
 		t.Error("CRD status must be documented as observation-only")
 	}
+
+	// Approval state machine (issue #46): spec.state is a pending|approved|
+	// denied enum defaulting to pending; transitions are only allowed from
+	// pending (approved and denied are terminal — the only way out is
+	// delete); and approvedBy is required exactly when state=approved.
+	// Enforcement additionally converts only explicit state=approved CRs
+	// (internal/grants.ConvertGrant), so a drifted rule here would silently
+	// widen what can become enforceable.
+	for _, want := range []string{
+		"state:",
+		"- pending",
+		"- approved",
+		"- denied",
+		"default: pending",
+		"!has(oldSelf.state) || oldSelf.state == 'pending' ||",
+		"self.state == oldSelf.state",
+		"!has(self.approvedBy) || self.state == 'approved'",
+		"self.state != 'approved' || has(self.approvedBy)",
+	} {
+		if !strings.Contains(crd, want) {
+			t.Errorf("CRD missing spec.state element %q (issue #46 state machine)", want)
+		}
+	}
 }
 
 // verbsForGrants extracts the verbs on the egressgrants rule from a manifest.

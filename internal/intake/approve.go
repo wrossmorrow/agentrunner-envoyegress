@@ -93,7 +93,11 @@ var ErrDeadGrant = errors.New("intake: grant would already be expired (creation 
 //     positive TTL <= 168h, pending + unexpired escalation CR, hosts through
 //     proctor.NewGrant (the same invariants the decision core enforces), and
 //     the CRD's agentJustifiable/adminOnly split preserved.
-//  2. Commit: update the CR's spec (ttl, hosts, approvedBy, source). The CR
+//  2. Commit: update the CR's spec (ttl, hosts, state, approvedBy, source).
+//     spec.state flips to "approved" in the same update as approvedBy, so
+//     the CR is never observable as approved-state-without-approver or
+//     approver-without-approved-state (the CRD's CEL rules and the
+//     enforcement plane's state check both require the pair). The CR
 //     write IS the committed state. Commit failure returns an error and
 //     emits NO notification.
 //  3. Notify: record the approval (log + counter) as a separate outcome.
@@ -190,6 +194,16 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		return "", err
 	}
 	if err := unstructured.SetNestedField(obj.Object, req.ApprovedBy, "spec", "approvedBy"); err != nil {
+		return "", err
+	}
+	// The state machine (issue #46): the approval flips spec.state to
+	// "approved" in this same update — enforcement (grants.ConvertGrant)
+	// converts only CRs whose state is explicitly "approved", and the CRD
+	// requires approvedBy exactly when state=approved, so the two fields
+	// must land atomically. The update carries the object's resourceVersion
+	// (read at the pre-check above), so a concurrent mutation makes the
+	// commit fail with a conflict instead of clobbering it.
+	if err := unstructured.SetNestedField(obj.Object, "approved", "spec", "state"); err != nil {
 		return "", err
 	}
 	if err := unstructured.SetNestedField(obj.Object, source, "spec", "source"); err != nil {
