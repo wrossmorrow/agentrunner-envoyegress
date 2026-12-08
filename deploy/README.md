@@ -199,7 +199,7 @@ denies (fail closed).
   sidecar-audience token story on the deployment side. See comments in
   `proctor-deployment.yaml`.
 - `deploy/proctor-deployment.yaml` runs the current `./cmd/proctor` skeleton
-  (`/healthz` only) as `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:v0.0.0`;
+  (`/healthz` only) as `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0`;
   grant writes and escalation intake wire up in session B work items.
   `images/proctor/Dockerfile` builds `./cmd/proctor`; the ext_proc server is
   `images/decision-point/Dockerfile` building `./cmd/decision-point`.
