@@ -26,7 +26,10 @@
 // fanning out unbounded CRs. A CR in the terminal denied state
 // (spec.state=denied, issue #46/#48) is never re-committed: Resolve denies
 // referencing the denied CR, and the reaper spares it — a denied tuple
-// stays denied until an operator deletes the record.
+// stays denied until an operator deletes the record. The /egress-request
+// comment path (comments.go) enforces the same rule: a denied record is
+// never deleted or replaced, and its reply states the denial instead of
+// "already pending".
 //
 // The admin approval path (Approver) transitions the pending CR to an
 // approved grant through the same validated-write discipline: proctor.NewGrant
