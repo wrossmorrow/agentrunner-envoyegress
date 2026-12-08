@@ -49,7 +49,9 @@ Denials are 403s whose body is `policy.Decision.DenyBody()` —
 `EGRESS_HOST_NOT_ALLOWED`, and `EGRESS_HOST_INVALID`; the wire contract is
 defined in `internal/policy`. Enforcement is fail-closed: missing or invalid
 hosts are denied, and a proctor outage fails the request closed
-(`failure_mode_allow: false` / `AbortOnProcessorFailure: true`).
+(`failure_mode_allow: false` / `AbortOnProcessorFailure: true`). The ratified
+body-shape and `/egress-request` contract are documented in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § "Egress denial convention".
 
 ## Verification
 

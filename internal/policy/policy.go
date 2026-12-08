@@ -24,8 +24,12 @@ const (
 // what to do next. The exact request channel is documented by agentrunner;
 // proctor only points at it. It is exported so the internal/proctor decision
 // core can attach the same guidance without duplicating the string.
+//
+// Note: no trailing period — DenyBody terminates the guidance sentence with
+// exactly one '.', per the ratified body convention (docs/ARCHITECTURE.md,
+// "Egress denial convention").
 const RequestGuidance = "To request temporary access, post an /egress-request comment " +
-	"(see the agentrunner egress documentation for the channel and required fields)."
+	"(see the agentrunner egress documentation for the channel and required fields)"
 
 // Decision is the outcome of evaluating one host against the policy.
 type Decision struct {

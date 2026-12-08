@@ -87,6 +87,25 @@ func TestDenialsCarryGuidance(t *testing.T) {
 	}
 }
 
+func TestDenyBodyShape(t *testing.T) {
+	p := NewPolicy(nil)
+	d := p.Evaluate("wrossmorrowart.com")
+	got := d.DenyBody()
+	// Ratified convention (docs/ARCHITECTURE.md, "Egress denial
+	// convention"): `<REASON_CODE>: <host>. <guidance>.` — the guidance
+	// sentence is terminated by exactly one period, and the body is a
+	// single logical line.
+	if !strings.HasPrefix(got, ReasonHostNotAllowed+": wrossmorrowart.com. ") {
+		t.Errorf("DenyBody() = %q, want prefix %q", got, ReasonHostNotAllowed+": wrossmorrowart.com. ")
+	}
+	if !strings.HasSuffix(got, ").") || strings.HasSuffix(got, "..") {
+		t.Errorf("DenyBody() = %q, want exactly one terminating '.' after the guidance", got)
+	}
+	if strings.Contains(got, "\n") {
+		t.Errorf("DenyBody() = %q, want a single logical line", got)
+	}
+}
+
 func TestDenyBodyMissingHost(t *testing.T) {
 	p := NewPolicy(nil)
 	d := p.Evaluate("")
