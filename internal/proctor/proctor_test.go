@@ -166,6 +166,31 @@ func TestGrantProvenanceSurfaced(t *testing.T) {
 	}
 }
 
+// decision.Grant must point at a copy owned by the decision, not into the
+// GrantSource's backing array: a cache-backed source (informer, reused
+// scratch buffer) may mutate that array while callers still read the
+// decision for logging or metrics.
+func TestDecisionGrantDoesNotAliasSourceSlice(t *testing.T) {
+	g := mustGrant(t, EgressGrant{
+		Hosts: []string{"registry.example.com"}, Namespace: "agents", ExpiresAt: baseTime.Add(time.Hour),
+		Justification: "pull base image", RequestedBy: "alice", ApprovedBy: "carol", ApprovalRef: "pr/42",
+	})
+	scratch := []EgressGrant{g}
+	src := GrantFunc(func() ([]EgressGrant, error) { return scratch, nil })
+	d := NewDecider(nil, src, clockAt(baseTime))
+	got := d.Evaluate(Request{Namespace: "agents", ServiceAccount: "sa", Host: "registry.example.com"})
+	if !got.Allowed || got.Grant == nil {
+		t.Fatalf("want grant allow, got %+v", got.Decision)
+	}
+	// The source reuses its backing array and overwrites the entry in place;
+	// the decision must retain its own provenance fields.
+	scratch[0] = EgressGrant{Justification: "clobbered"}
+	if got.Grant.Justification != "pull base image" || got.Grant.RequestedBy != "alice" ||
+		got.Grant.ApprovedBy != "carol" || got.Grant.ApprovalRef != "pr/42" {
+		t.Errorf("decision.Grant aliases source-owned memory: %+v", got.Grant)
+	}
+}
+
 // A stale-but-readably-fetched cache can only cause denials: an old snapshot
 // whose grants have since expired must not allow.
 func TestStaleCacheOnlyDenies(t *testing.T) {
