@@ -32,6 +32,7 @@ type fakeResolver struct {
 	err         error
 	delay       time.Duration
 	cancel      bool          // honor ctx cancellation (mimics a real RPC)
+	release     chan struct{} // when non-nil, park until closed (deterministic hold end)
 	entered     chan struct{} // closed (once) when the first Resolve call starts
 	enteredOnce sync.Once
 }
@@ -42,7 +43,15 @@ func (f *fakeResolver) Resolve(ctx context.Context, in *egressv1.ResolveRequest,
 	if f.entered != nil {
 		f.enteredOnce.Do(func() { close(f.entered) })
 	}
-	if f.delay > 0 || f.cancel {
+	if f.release != nil {
+		// Deterministic parking: block until release is closed (a closed
+		// channel returns immediately), or the context is cancelled.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-f.release:
+		}
+	} else if f.delay > 0 || f.cancel {
 		if f.cancel {
 			select {
 			case <-ctx.Done():
@@ -306,21 +315,25 @@ func TestEscalationHoldConcurrencyBounded(t *testing.T) {
 	// cap of 1, a concurrent denied request skips the hold and gets the
 	// ordinary structured 403 immediately (no queueing, no second Resolve),
 	// and the slot is released for the next request once the first hold ends.
+	// Holds park on release instead of racing a timer against the hold
+	// context deadline (Issue #53): the test closes release to end the
+	// hold deterministically, so no timer-scheduling jitter can decide
+	// whether the hold completes or times out.
+	release := make(chan struct{})
 	fake := &fakeResolver{
 		resp:    &egressv1.ResolveResponse{Allowed: false}, // deny, no ref => fallback guidance
-		cancel:  true,
-		delay:   500 * time.Millisecond,
+		release: release,
 		entered: make(chan struct{}),
 	}
 	dec := proctor.NewDecider(policy.NewPolicy(nil), noGrants(), nil)
 	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
-		WithEscalation(fake, 500*time.Millisecond), WithMaxConcurrentHolds(1))
+		WithEscalation(fake, 5*time.Second), WithMaxConcurrentHolds(1))
 	plain := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "evil2.example.org"})
 
 	stream1, done1 := startStream(t, proc, context.Background(), hdr(":authority", "evil1.example.org"))
 	select {
 	case <-fake.entered: // first hold is in flight
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("first escalation hold never started")
 	}
 
@@ -332,7 +345,7 @@ func TestEscalationHoldConcurrencyBounded(t *testing.T) {
 		if err != nil {
 			t.Fatalf("second stream: %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("exhausted hold must deny immediately, but the request queued")
 	}
 	if got := string(stream2.sent[0].GetImmediateResponse().GetBody()); got != plain.DenyBody() {
@@ -342,27 +355,30 @@ func TestEscalationHoldConcurrencyBounded(t *testing.T) {
 		t.Fatalf("Resolve calls = %d, want 1 (exhausted hold must not call Resolve)", n)
 	}
 
-	// The first hold runs out its deadline and releases the slot.
+	// End the first hold deterministically: the parked Resolve returns and
+	// the hold completes with the escalation guidance, releasing the slot.
+	close(release)
 	select {
 	case err := <-done1:
 		if err != nil {
 			t.Fatalf("first stream: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first hold never completed")
 	}
 	if got := string(stream1.sent[0].GetImmediateResponse().GetBody()); !strings.Contains(got, EscalationDenyGuidanceFallback) {
 		t.Errorf("first-hold body = %q, want the escalation guidance", got)
 	}
 
-	// Slot released: a subsequent denial holds again.
+	// Slot released: a subsequent denial holds again. Its Resolve parks on
+	// release too, but release stays closed, so it returns promptly.
 	_, done3 := startStream(t, proc, context.Background(), hdr(":authority", "evil3.example.org"))
 	select {
 	case err := <-done3:
 		if err != nil {
 			t.Fatalf("third stream: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("hold slot was never released")
 	}
 	if n := fake.calls.Load(); n != 2 {
