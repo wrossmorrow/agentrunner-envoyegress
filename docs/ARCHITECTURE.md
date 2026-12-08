@@ -51,8 +51,9 @@ system, not a binary.
     `egressgrants.egress.agentrunner.dev` in its own namespace only (the
     grant scope key comes from the pod's own downward-API identity), so a
     namespaced Role/RoleBinding with `get/list/watch` per runner namespace
-    suffices; the proctor ClusterRole carries the same verbs cluster-wide
-    as the looser alternative.
+    suffices; do not bind the decision point to the proctor ClusterRole —
+    it carries full grant CRUD plus status writes, far beyond the read
+    access the enforcement sidecar needs.
   - Identity: the decision point *is* the pod's sidecar, so the
     {namespace, ServiceAccount} grant-scope key comes from the pod's own
     ServiceAccount (downward API or config) — no TokenReview on the hot

@@ -11,8 +11,9 @@ import "errors"
 //     with ReasonGrantSourceError.
 //   - Returning stale or partially populated data is safe with respect to
 //     expiry, because the Decider re-checks ExpiresAt against its own clock
-//     at decision time; a stale cache can only cause denials, never
-//     revocation-lag grants beyond their expiry. Implementations should
+//     at decision time; TTL is never extended by a stale cache. Revocation
+//     is not instantaneous: a grant deleted or narrowed in the API stays
+//     effective until the cache observes the change. Implementations should
 //     prefer returning an error over silently dropping entries they could
 //     not read.
 type GrantSource interface {

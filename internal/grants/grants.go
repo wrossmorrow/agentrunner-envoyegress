@@ -10,8 +10,11 @@
 // Everything fails closed:
 //
 //   - ListGrants returns an error while the informer has not yet synced, so
-//     the Decider denies with EGRESS_GRANT_SOURCE_ERROR. A stale cache may
-//     only cause denials, never stale allows.
+//     the Decider denies with EGRESS_GRANT_SOURCE_ERROR. Expiry is re-checked
+//     at decision time, so TTL is always enforced; deletion or narrowing of
+//     a grant lags until the watch delivers the delete/update, so a stale
+//     cache honors a revoked grant for that window. Relist-on-reconnect is
+//     the best-effort mitigation, not a guarantee of immediate revocation.
 //   - An object that cannot be converted to a valid proctor.EgressGrant
 //     (missing/invalid TTL, missing creationTimestamp, no hosts, invalid
 //     host pattern) is logged and skipped; it can never allow.
@@ -208,8 +211,10 @@ func StartSource(ctx context.Context, kubeconfig, namespace string, logger *slog
 		return nil, fmt.Errorf("grants: dynamic client: %w", err)
 	}
 	// No resync period: expiry is re-evaluated against the clock at decision
-	// time, so a stale cache can only deny; watch + relist-on-reconnect is
-	// sufficient distribution.
+	// time, so TTL never depends on the cache. Revocation lags until the
+	// watch delivers the delete/update; relist-on-reconnect is a best-effort
+	// mitigation, not a guarantee that a stale cache cannot honor a revoked
+	// grant in that window.
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dyn, 0, namespace, nil)
 	informer := factory.ForResource(egressGrantGVR).Informer()
 	go factory.Start(ctx.Done())
