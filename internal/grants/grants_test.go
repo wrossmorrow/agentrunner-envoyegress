@@ -37,6 +37,7 @@ func validSpec() map[string]any {
 		"ttl":         "15m",
 		"requestedBy": "agent-1",
 		"reason":      "need pypi for dependency install",
+		"state":       "approved",
 		"approvedBy":  "admin-1",
 		"source":      "https://example.test/pr/1",
 		"scope":       map[string]any{"serviceAccount": "builder"},
@@ -45,6 +46,18 @@ func validSpec() map[string]any {
 			"adminOnly":        []any{"*.internal.example.com"},
 		},
 	}
+}
+
+// specWithState overrides (or, for state == nil, removes) spec.state on an
+// otherwise valid spec.
+func specWithState(state any) map[string]any {
+	spec := validSpec()
+	if state == nil {
+		delete(spec, "state")
+	} else {
+		spec["state"] = state
+	}
+	return spec
 }
 
 func withCreated(obj *unstructured.Unstructured, ts string) *unstructured.Unstructured {
@@ -155,6 +168,20 @@ func TestConvertGrantMalformed(t *testing.T) {
 			"ttl": "15m", "requestedBy": "a", "reason": "why", "approvedBy": "   ",
 			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
 		}), "2026-01-01T00:00:00Z")},
+		// Approval state machine (issue #46): only an explicit
+		// spec.state: "approved" converts. Absent (the CRD default is
+		// pending), pending, denied, a mistyped value, or approved with a
+		// blank approvedBy (defense in depth) all fail closed.
+		{"state absent", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", specWithState(nil)), "2026-01-01T00:00:00Z")},
+		{"state pending", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", specWithState("pending")), "2026-01-01T00:00:00Z")},
+		{"state denied", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", specWithState("denied")), "2026-01-01T00:00:00Z")},
+		{"state wrong case", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", specWithState("Approved")), "2026-01-01T00:00:00Z")},
+		{"state mistyped", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", specWithState(42)), "2026-01-01T00:00:00Z")},
+		{"approved but blank approvedBy", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", func() map[string]any {
+			spec := specWithState("approved")
+			spec["approvedBy"] = "   "
+			return spec
+		}()), "2026-01-01T00:00:00Z")},
 		{"missing namespace", withCreated(grantCR("", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 		{"blank namespace", withCreated(grantCR("   ", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 	}
@@ -164,6 +191,20 @@ func TestConvertGrantMalformed(t *testing.T) {
 				t.Fatal("ConvertGrant should reject malformed objects")
 			}
 		})
+	}
+}
+
+// TestConvertGrantApprovedConverts: an explicitly approved CR (state
+// "approved" + approvedBy) converts — the state gate admits exactly the
+// approved pair, nothing else.
+func TestConvertGrantApprovedConverts(t *testing.T) {
+	obj := withCreated(grantCR("agents", "g1", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")
+	g, err := ConvertGrant(obj)
+	if err != nil {
+		t.Fatalf("ConvertGrant: %v", err)
+	}
+	if g.ApprovedBy != "admin-1" {
+		t.Errorf("ApprovedBy = %q, want admin-1", g.ApprovedBy)
 	}
 }
 

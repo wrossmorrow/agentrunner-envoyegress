@@ -40,6 +40,12 @@ type fakeStore struct {
 	updates int
 	deletes int
 	rvSeq   int
+
+	// lastUpdate records a deep copy of the object passed to the most recent
+	// successful Update, so tests can assert what the write path committed
+	// (e.g. that the approval landed state=approved + approvedBy in one
+	// resourceVersion-carrying update).
+	lastUpdate *unstructured.Unstructured
 }
 
 func newFakeStore() *fakeStore {
@@ -137,6 +143,7 @@ func (f *fakeStore) Update(_ context.Context, obj *unstructured.Unstructured) (*
 	stored.SetResourceVersion(f.nextRV())
 	f.objs[k] = stored
 	f.updates++
+	f.lastUpdate = obj.DeepCopy()
 	return stored.DeepCopy(), nil
 }
 
@@ -222,10 +229,13 @@ func pendingCR(namespace, name, host, ttl string, created metav1.Time) *unstruct
 	return obj
 }
 
-// approvedCR builds an already-approved grant CR (approvedBy set).
+// approvedCR builds an already-approved grant CR (state "approved" +
+// approvedBy set, the pair the CRD's CEL rules and enforcement require).
 func approvedCR(namespace, name, host, ttl string, created metav1.Time, approvedBy string) *unstructured.Unstructured {
 	obj := pendingCR(namespace, name, host, ttl, created)
-	obj.Object["spec"].(map[string]any)["approvedBy"] = approvedBy
+	spec := obj.Object["spec"].(map[string]any)
+	spec["state"] = "approved"
+	spec["approvedBy"] = approvedBy
 	return obj
 }
 

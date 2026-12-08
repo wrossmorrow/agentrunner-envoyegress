@@ -22,6 +22,11 @@
 //     #16): escalation intake commits pending EgressGrant CRs with no
 //     approver, and enforcement must never allow from a CR no human has
 //     approved — approval transitions the same CR by setting approvedBy.
+//   - The spec.state approval state machine (issue #46) is the primary
+//     gate: only a CR whose spec.state is explicitly "approved" converts.
+//     Absent (the CRD default is pending), "pending", and "denied" all
+//     fail closed, as does an approved-but-blank approvedBy (defense in
+//     depth).
 //
 // The watched objects are read as unstructured (no generated typeset): the
 // dynamic informer keeps the diff small, and the conversion re-validates
@@ -114,8 +119,9 @@ func (s *Source) ListGrants() ([]proctor.EgressGrant, error) {
 // dynamic informer) into a validated proctor.EgressGrant. It is fail
 // closed: any missing or malformed field — no hosts, missing or
 // unparseable TTL, TTL over the 168h cap, missing creationTimestamp (the
-// expiry is creationTimestamp + TTL), or an invalid host pattern — is an
-// error and the caller must skip the object.
+// expiry is creationTimestamp + TTL), an invalid host pattern, a
+// spec.state that is not explicitly "approved", or a missing
+// spec.approvedBy — is an error and the caller must skip the object.
 //
 // The grant scope is {metadata.namespace, spec.scope.serviceAccount}: the
 // object's namespace scopes the grant (the CRD spec has no namespace field),
@@ -162,6 +168,21 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 	requestedBy, _, _ := unstructured.NestedString(u.Object, "spec", "requestedBy")
 	approvedBy, _, _ := unstructured.NestedString(u.Object, "spec", "approvedBy")
 	approvalRef, _, _ := unstructured.NestedString(u.Object, "spec", "source")
+
+	// Approval state machine (issue #46): enforcement honors only a CR whose
+	// spec.state is explicitly "approved". Absent (the CRD default is
+	// "pending"), "pending", and "denied" all fail closed — the conversion
+	// never trusts anything but an explicit approval. The CEL rules pin
+	// approved <==> approvedBy on schema-validated writes, but schema
+	// validation is best-effort, so the approvedBy refusal below stays as
+	// defense in depth.
+	state, _, stateErr := unstructured.NestedString(u.Object, "spec", "state")
+	if stateErr != nil {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.state: %w", stateErr)
+	}
+	if state != "approved" {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.state %q is not \"approved\": pending, denied, or unset CRs are never enforceable", state)
+	}
 
 	// Pending state (issue #16): an EgressGrant with no approvedBy is a
 	// pending escalation or an unapproved draft, never an enforceable
