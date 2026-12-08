@@ -20,10 +20,11 @@ const (
 	ReasonHostInvalid = "EGRESS_HOST_INVALID"
 )
 
-// requestGuidance is appended to denials so the client (an LLM agent) knows
+// RequestGuidance is appended to denials so the client (an LLM agent) knows
 // what to do next. The exact request channel is documented by agentrunner;
-// proctor only points at it.
-const requestGuidance = "To request temporary access, post an /egress-request comment " +
+// proctor only points at it. It is exported so the internal/proctor decision
+// core can attach the same guidance without duplicating the string.
+const RequestGuidance = "To request temporary access, post an /egress-request comment " +
 	"(see the agentrunner egress documentation for the channel and required fields)."
 
 // Decision is the outcome of evaluating one host against the policy.
@@ -107,7 +108,7 @@ func NewPolicy(allowlist []string) *Policy {
 func (p *Policy) Evaluate(host string) Decision {
 	h, ok := NormalizeHost(host)
 	if !ok {
-		return Decision{Host: host, Reason: ReasonHostInvalid, Guidance: requestGuidance}
+		return Decision{Host: host, Reason: ReasonHostInvalid, Guidance: RequestGuidance}
 	}
 	if _, ok := p.exact[h]; ok {
 		return Decision{Host: h, Allowed: true, Reason: ReasonAllowedStatic}
@@ -117,7 +118,7 @@ func (p *Policy) Evaluate(host string) Decision {
 			return Decision{Host: h, Allowed: true, Reason: ReasonAllowedStatic}
 		}
 	}
-	return Decision{Host: h, Reason: ReasonHostNotAllowed, Guidance: requestGuidance}
+	return Decision{Host: h, Reason: ReasonHostNotAllowed, Guidance: RequestGuidance}
 }
 
 // NormalizeHost lowercases and trims a hostname, rejecting anything that is
