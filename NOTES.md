@@ -4,6 +4,12 @@ Context for future planning/agent sessions. Design handoff summary, decisions
 already made, current state, and candidate work items. Update as things land;
 this file is a scratchpad, not a spec.
 
+**Authoritative layout:** see `docs/ARCHITECTURE.md` (session-A outcomes:
+central proctor + per-runner decision-point split, config delivery,
+  escalation
+protocol). Where this file's older handoff wording conflicts, that document
+wins.
+
 ## Goal
 
 Replace/augment static Squid allowlists with an Envoy + ext_proc ("proctor")
@@ -12,10 +18,11 @@ agent does CI work behind a Squid allowlist sidecar + NetworkPolicy).
 
 Repo split:
 
-- **This repo (`agentrunner-envoyegress`)**: the proctor binary (ext_proc gRPC
-  server, admin write path, policy cache, audit emitter), the EgressGrant CRD
-  it owns, its image, and deploy manifests. Own Go module, own release
-  cadence. agentrunner core never imports any of this.
+- **This repo (`agentrunner-envoyegress`)**: the two-role system — central
+  proctor (CRD writes/admin path, escalation intake) and per-runner
+  decision-point (ext_proc server), the EgressGrant CRD, images, and deploy
+  manifests. Own Go module, own release cadence. agentrunner core never
+  imports any of this.
 - **`wrossmorrow/github-agent-runner`**: only an optional envoyEgress render —
   Envoy bootstrap ConfigMap + sidecar swap selected per deployment
   (`spec.agent.egress.backend: squid | envoy`, default squid). The proctor
@@ -24,25 +31,33 @@ Repo split:
 
 ## Decisions already made (don't relitigate without reason)
 
-- **Shared proctor, not per-pod.** Scale is tens of concurrent decisions; one
-  small Go binary, no sharding for now.
-- **Caller identity:** Envoy sidecars present projected ServiceAccount tokens
-  (audience = proctor); proctor does cached TokenReview → {namespace, SA} is
-  the grant scope key. NetworkPolicy in front of the proctor is the outer
-  layer.
+- **Two roles, one module, two artifacts** (session A, superseding the older
+  "shared proctor, not per-pod" wording): central `cmd/proctor` (source of
+  truth, CR writes, escalation intake) + distributed `cmd/decision-point`
+  (per-runner ext_proc server, local decisions from a watched CR cache).
+  Details in `docs/ARCHITECTURE.md`.
+- **Caller identity:** decision points know their own {namespace, SA} from
+  the pod's ServiceAccount (no TokenReview on the hot path); the older
+  projected-token/TokenReview story now applies to proctor↔k8s access only.
+  NetworkPolicy in front of the proctor is the outer layer.
 - **EgressGrant CRD, proctor-owned:** time-bound (mandatory TTL), scoped
   (namespace/deployment), with provenance fields (justification, requestedBy,
   approvedBy, approvalRef). Hosts split into agent-justifiable vs admin-only.
-- **Two trust domains in one binary:** enforcement path (ext_proc) is
-  read-only, cache fed by watching grants, validated against expiresAt at
-  decision time (stale cache can only fail closed). Admin path is separate
-  authN, validates invariants and writes CRs only — the k8s API is the single
-  source of truth, no private proctor-side grant store.
-- **Failure posture:** static allowlist baked into Envoy bootstrap (SNI
-  matcher, direct allow, no proctor round-trip); ext_proc
-  `failure_mode_deny: true`; proctor/API down ⇒ static egress still works,
-  dynamic grants stop (fail closed); audit shipping is fail-open (same
-  philosophy as agentrunner's transcript session-sink).
+- **Two trust domains:** enforcement (decision-point) is read-only, cache fed
+  by watching grants, validated against expiresAt at decision time (stale
+  cache can only fail closed). Admin path (proctor) has separate authN,
+  validates invariants and writes CRs only — the k8s API is the single source
+  of truth, no private grant store.
+- **Failure posture:** minimal static allowlist baked into Envoy bootstrap
+  (fallback only — see ARCHITECTURE.md for what to bake); ext_proc
+  `failure_mode_allow: false` / `AbortOnProcessorFailure`; proctor/API down ⇒
+  cached/baked egress still works, dynamic grants stop (fail closed),
+  escalations drop fail-open; audit shipping is fail-open (same philosophy as
+  agentrunner's transcript session-sink).
+- **Escalation on "can't decide":** decision point holds the request ~30s
+  (denials only, configurable, must stay under Envoy's stream timeout) and
+  asks the proctor via gRPC; proctor's initial answer is deny + record
+  (notification polish comes later). Full protocol in ARCHITECTURE.md.
 - **Documented denials:** 403 carries reason code, host, and how-to-request
   guidance. Motivating scenario: an agent got a bare Squid 403 for
   wrossmorrowart.com with no recourse — the denial must be actionable by an
@@ -74,77 +89,37 @@ Repo split:
 ## Current state
 
 - `internal/policy`: static allowlist decision core (exact + `*.domain`
-  wildcards incl. apex), fail-closed evaluation, reason-code taxonomy
-  (`EGRESS_ALLOWED_STATIC`, `EGRESS_HOST_NOT_ALLOWED`, `EGRESS_HOST_INVALID`),
-  `DenyBody()` emission with /egress-request guidance. Landed via PR #2
-  (incl. wildcard/exact dedup fix).
-- `deploy/` + `config/crd/` + `images/proctor/`: EgressGrant CRD
-  (`egress.agentrunner.dev/v1alpha1`: required TTL/`requestedBy`/`reason`/hosts,
-  CEL positive-TTL cap 168h, hosts split `agentJustifiable`/`adminOnly`,
-  observation-only status), disjoint RBAC (proctor: get/list/watch grants +
-  tokenreviews create; admin: create/update/patch only), NetworkPolicy
-  (ingress from labeled Envoy sidecars only; egress DNS + API server),
-  Deployment/Service, distroless Dockerfile (scaffolding until `cmd/proctor`
-  lands), and `deploy/README.md` runbook with the admin write-path rules
-  (CR-only writes, grant-commit-then-notify, no private grant store) and
-  smoke/negative checks. Landed via the issue #7 PR. Manifest smoke tests in
-  `deploy/manifests_test.go` (stdlib only).
-- Still missing: proctor binary (`cmd/proctor`), ext_proc server, image
-  build, k8s watcher/cache wiring.
+  wildcards incl. apex), fail-closed, reason codes, `DenyBody()` with
+  /egress-request guidance. (PR #2.)
+- `internal/proctor`: pure grant/cache/decision core — EgressGrant model
+  (mandatory TTL, scope selectors, provenance), `GrantSource` seam, `Decider`
+  with two-tier evaluation and stable reason codes (expired > scope mismatch
+  > malformed > required). Purity enforced by dependency test. (PR #5.)
+- `internal/proctorsrv` + `cmd/proctor`: ext_proc server skeleton on
+  envoy-extproc-sdk-go (request-headers phase, static-policy-only decisions,
+  structured 403s, caller identity stubbed), Envoy bootstrap ConfigMap with
+  baked SNI fallback, conformance notes. (PR #8.) **Note: this is the
+  decision-point role and `cmd/proctor` must be renamed per
+  docs/ARCHITECTURE.md.**
+- `config/crd/` + `deploy/` + `images/proctor/`: EgressGrant CRD
+  (`egress.agentrunner.dev/v1alpha1`: required TTL/`requestedBy`/`reason`/
+  hosts, CEL positive-TTL cap 168h, agentJustifiable/adminOnly split), RBAC,
+  NetworkPolicy, Deployment/Service, distroless Dockerfile, runbook. (PR #9.)
+  **Known drift:** manifests describe the central proctor but launch the
+  ext_proc binary with unimplemented flags (`--audience`), a health endpoint
+  it doesn't serve, and a port that disagrees with the bootstrap (8443 vs
+  50051) — settle in the rename follow-up.
+- Still missing: role split (rename + central proctor command), CR
+  watcher/cache wiring into decision-point, escalation RPC, admin write
+  path, image builds wired to CI, license.
 
 ## Candidate work items (for planning sessions)
 
-### 1. Proctor core library: grants, cache, decision logic
-
-Pure Go package, no gRPC/k8s/network deps: an `EgressGrant` domain model
-(host patterns, namespace/SA scope, mandatory TTL with `expiresAt`, provenance
-fields), a decision function answering "may this {namespace, serviceAccount}
-reach this host?" — static allowlist first, then grant scope+expiry, always
-fail-closed, denial reason codes extending `internal/policy` (invalid host, no
-static match, expired grant, scope mismatch, malformed cache entry). Cache
-interface designed here (`GrantSource` read by the decision layer, fed by a
-watcher in a wiring layer). Test story: stale cache only produces denials;
-expiry checked at decision time, not cache-fill time (clock injected);
-malformed CRs never panic or allow. `internal/policy` folds in as the static
-tier. Acceptance: table-driven tests for every reason code, expiry boundaries,
-scope matching; package imports nothing from controller-runtime or gRPC.
-
-### 2. ext_proc server skeleton on envoy-extproc-sdk-go + static fallback
-
-`cmd/proctor` implementing the SDK's `RequestProcessor`: request-headers phase
-only (SNI/CONNECT host extraction); milestone behavior = consult static policy,
-allow or return structured 403. `failure_mode_deny: true` semantics documented
-and exercised via SDK error paths. Caller identity stubbed behind an interface
-(real cached TokenReview lands later; fake {namespace, SA} in tests). Same
-item: Envoy bootstrap ConfigMap template with the static SNI-matcher allowlist
-baked in as the no-proctor fallback, and a conformance note pinning envoy/SDK
-versions via CONFORMANCE.md. Keep the Dockerfile out of this PR (item 3) so it
-stays automerge-eligible. Acceptance: `just check` green; SDK-level test
-driving header phases and asserting the 403 body; README section with the
-exact Envoy config snippet agentrunner's render would emit.
-
-### 3. Deployment mechanics: EgressGrant CRD, k8s wiring, deploy manifests
-
-The k8s-facing layer: EgressGrant CRD manifest (proctor-owned group; TTL
-mandatory at schema level + validated in core; provenance required; hosts split
-agent-justifiable vs admin-only), RBAC splitting the two trust domains
-(enforcement Deployment: grants watch + tokenreviews-create only; admin path:
-CR write), NetworkPolicy (proctor reachable only by runner-namespace Envoy
-sidecars presenting projected SA tokens, audience = proctor), Deployment/
-Service + Dockerfile under `images/` and `deploy/`. Admin write path:
-validate invariants, write CRs only, no private grant store;
-grant-commit-then-notify ordering (no network calls inside a transaction; the
-CR is the committed state, notification/audit a separately recorded outcome).
-Acceptance: manifest validation (kubectl dry-run or equivalent), `hadolint`,
-README runbook. PR needs human review by design (`deploy/**`, `images/**`,
-`config/crd/**` are automerge-blocked).
-
-**Seams:** 2 depends on 1's decision-function signature but can stub it; 3 is
-mostly independent until the Deployment references the proctor image; the
-agentrunner-side envoyEgress render is out of scope for all three (separate
-repo, coupled only by the proctor Service address). Suggested order: 1 → 2 → 3,
-with 3's CRD schema reviewable in parallel once the grant model from 1 is
-approved.
+The original three items (core library, ext_proc skeleton, deployment
+mechanics) have all landed — see Current state. The refined plan is in
+`docs/ARCHITECTURE.md` ("Session plan after this document"): session B
+(grant lifecycle wiring + escalation RPC) and session C (agentrunner render +
+conventions), preceded by the role-split rename follow-up.
 
 ## Open questions (still undecided)
 
