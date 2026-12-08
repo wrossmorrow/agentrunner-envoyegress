@@ -31,14 +31,15 @@ Naming: "proctor" always means the central component; the ext_proc binary is
 the "decision-point". The repo name `agentrunner-envoyegress` names the
 system, not a binary.
 
-> Migration note: `cmd/proctor` currently contains the ext_proc server (it
-> predates the role split). It must be renamed to `cmd/decision-point`, and
-> the `deploy/` manifests updated to match; the deployment manifests
-> currently describe the *central* proctor but launch the ext_proc binary
-> with flags it does not implement (`--audience`), probe a health endpoint it
-> does not serve (`/healthz:8080`), and disagree with the Envoy bootstrap on
-> the ext_proc port (8443 vs 50051). Fixing that drift is a follow-up task
-> and should settle one contract.
+> Migration note: the rename landed — the ext_proc server now lives in
+> `cmd/decision-point` (flags and behavior unchanged, plus a `--health-addr`
+> `/healthz` listener), and `cmd/proctor` is now the minimal **central**
+> skeleton described above (health listener only for now). Still open:
+> the `deploy/` manifests must be updated to match; they currently describe
+> the *central* proctor but launch the ext_proc binary with flags it does not
+> implement (`--audience`) and disagree with the Envoy bootstrap on the
+> ext_proc port (8443 vs 50051). Fixing that drift is a follow-up task and
+> should settle one contract.
 
 ## Config delivery
 
