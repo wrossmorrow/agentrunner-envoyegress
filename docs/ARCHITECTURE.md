@@ -33,15 +33,18 @@ system, not a binary.
 
 > Migration note: the rename landed — the ext_proc server now lives in
 > `cmd/decision-point` (flags and behavior unchanged, plus a `--health-addr`
-> `/healthz` listener), and `cmd/proctor` is now the minimal **central**
-> skeleton described above. The `deploy/` manifests have since been settled
-> (issue #12): the proctor Deployment/Service describe the central skeleton
-> (no ext_proc port, no sidecar-audience flag), `deploy/decision-point.yaml`
-> is the reference sidecar shape, RBAC splits the decision-point (read-only)
-> from the grant writer (proctor), and the Envoy bootstrap targets the local
-> decision-point sidecar on 8443 — one contract: ext_proc/escalation port
-> **8443**, no `--audience` flag, `/healthz` on `:8080` served by both
-> binaries.
+> `/healthz` listener), and `cmd/proctor` is the central component: it now
+> hosts the escalation-intake gRPC server (`Resolve`, always deny + commits a
+> pending `EgressGrant` CR) and the `proctor approve` admin path (issue #16),
+> alongside the grant-writer role described above. The `deploy/` manifests were
+> settled (issue #12) and updated for the intake server (issue #16): the proctor
+> Deployment/Service expose the escalation gRPC surface on 8443 (no ext_proc
+> port, no sidecar-audience flag), `deploy/decision-point.yaml` is the reference
+> sidecar shape, RBAC splits the decision-point (read-only) from the grant
+> writer (proctor), and the Envoy bootstrap targets the local decision-point
+> sidecar on 8443 — one contract: ext_proc/escalation port **8443**, no
+> `--audience` flag, `/healthz` served by both binaries (decision-point on
+> `:8080`; proctor on its `:8443` debug listener).
 
 ## Config delivery
 
@@ -66,6 +69,14 @@ system, not a binary.
   durable record (no second CRD, no private record store), then emits log +
   metric as the separately recorded notification (maintainer decision,
   supersedes earlier "log + metric only" wording; issue #16).
+  - **Pending-state convention (chosen):** pending lives on the existing
+    `EgressGrant` as an **empty/absent `spec.approvedBy`** — not a `status`
+    observation. A grant with no `approvedBy` is a pending escalation /
+    unapproved draft and is *never* enforced: the decision point's grant
+    conversion refuses it (fail closed), so it can never produce an allow.
+    Approval sets `spec.approvedBy` (plus TTL/provenance), flipping the CR to
+    an enforceable grant. This keeps a single CRD and one source of truth
+    (`spec`), and the pending→approved transition is a plain `spec` update.
 - **Envoy bootstrap bakes a minimal static fallback**, not the policy:
   - *What* to bake: the subset of hosts a runner needs to survive a
     proctor/API outage and still do basic CI — git host, container registry,
@@ -91,8 +102,16 @@ Flow:
    {host, namespace, serviceAccount}?"). HTTP would also be acceptable; gRPC
    is the lean because both sides are Go and it matches the ext_proc
    transport idiom.
-3. Proctor's initial answer: **deny**. The escalation is recorded (log +
-   metric for now); user-facing notification is later, isolated polish.
+3. Proctor's initial answer: **deny**. The escalation is recorded
+   commit-then-record: a pending `EgressGrant` CR is committed first (the
+   durable record, expiry-bounded TTL), then a structured log line + counter
+   metric are recorded as the separate notification (see
+   [Config delivery](#config-delivery)). A CR-write failure still answers
+   **deny** (fail closed on enforcement) and logs the failure but emits no
+   notification (fail open on recording). Duplicate/rapid-fire escalations for
+   the same {host, namespace, serviceAccount} upsert one CR (deterministic
+   name) so they cannot fan out unbounded CRs; lapsed pending CRs are reaped.
+   User-facing notification is later, isolated polish.
 4. Decision point returns a 403 whose guidance says the escalation was
    recorded and the agent should retry shortly (a `DenyBody()` variant),
    rather than the bare `/egress-request` guidance used for plain denials;
@@ -115,7 +134,8 @@ Constraints and consequences:
   (`internal/proctorsrv.DialProctor`), so no caller is authenticated and
   anyone able to impersonate the ClusterIP path could assert any
   {namespace, serviceAccount}. Today this degrades harmlessly to deny (the
-  proctor serves no Resolve yet). Before the proctor honors any
+  proctor serves a **deny-only** Resolve: it records escalations but never
+  answers `Allowed=true`). Before the proctor honors any
   `Allowed=true` answer, the channel needs mTLS — or at minimum SA-token
   authn plus a restrictive proctor ingress NetworkPolicy admitting only
   decision-point identities — and the proctor side must stay deny-only
@@ -242,12 +262,15 @@ EgressGrant itself.
 
 - **Session B (grant lifecycle):** CR → informer → `GrantSource` → `Decider`
   wiring lands in **decision-point** (not proctor). New proto surface: one
-  escalation RPC (e.g. `Resolve(host, ns, sa) → allow | deny | guidance`).
-  Pending-escalation recording commits an `EgressGrant` CR (pending state)
-  first, notification after (commit-then-notify); see issue #16. Includes
-  the admin-approval workflow (pending escalation → approved CR,
-  commit-then-notify ordering)
-  and decides the `/egress-request` comment intake owner.
+  escalation RPC (`Resolve(host, ns, sa) → allow | deny | guidance`); the
+  decision-point client + ~30s hold landed in #15. The central proctor
+  escalation-intake server and admin-approval workflow landed in #16: Resolve
+  always denies and commits a pending `EgressGrant` CR (pending state = empty
+  `spec.approvedBy`, see [Config delivery](#config-delivery)) with
+  commit-then-record notification, dedup by deterministic CR name, and a
+  reaper for lapsed pending CRs; `proctor approve` transitions a pending CR to
+  an approved grant through the same validated write path (commit-then-notify).
+  Still open: decide the `/egress-request` comment intake owner.
 - **Session C (agentrunner render + conventions):** the render contract
   above; the 403 body convention is ratified in
   [Egress denial convention](#egress-denial-convention-ratified) above —

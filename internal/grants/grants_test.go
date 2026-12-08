@@ -143,6 +143,18 @@ func TestConvertGrantMalformed(t *testing.T) {
 			"ttl": "15m", "requestedBy": "a", "reason": "why",
 			"hosts": map[string]any{"adminOnly": []any{42}},
 		}), "2026-01-01T00:00:00Z")},
+		// Pending state (issue #16): an EgressGrant with no approvedBy is a
+		// pending escalation / unapproved draft, never an enforceable grant.
+		// Enforcement must refuse the conversion so the Decider can never
+		// allow from it.
+		{"pending (no approvedBy)", withCreated(grantCR("agents", "pending", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why",
+			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
+		}), "2026-01-01T00:00:00Z")},
+		{"blank approvedBy", withCreated(grantCR("agents", "pending", "2026-01-01T00:00:00Z", map[string]any{
+			"ttl": "15m", "requestedBy": "a", "reason": "why", "approvedBy": "   ",
+			"hosts": map[string]any{"agentJustifiable": []any{"pypi.org"}},
+		}), "2026-01-01T00:00:00Z")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

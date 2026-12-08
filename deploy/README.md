@@ -7,7 +7,9 @@ Envoy bootstrap template, and the decision-point reference manifest. See
 `../docs/ARCHITECTURE.md` for the settled topology (central `cmd/proctor` +
 per-runner `cmd/decision-point` sidecar) and the settled contract: ext_proc /
 escalation port **8443**, no sidecar-audience flag (identity comes from the
-pod's own ServiceAccount), `/healthz` on `:8080` served by both binaries.
+pod's own ServiceAccount), `/healthz` served by both binaries (decision-point
+on `:8080`; central proctor on its `:8443` debug listener, alongside the
+escalation gRPC surface).
 
 > These paths (`config/crd/**`, `deploy/**`, `images/**`) are
 > automerge-blocked per `.github/automerge-policy.json`; changes here require
@@ -19,9 +21,9 @@ pod's own ServiceAccount), `/healthz` on `:8080` served by both binaries.
 | --- | --- |
 | `../config/crd/egress.agentrunner.dev_egressgrants.yaml` | `EgressGrant` CRD (`egress.agentrunner.dev/v1alpha1`) |
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (decision-point read-only, proctor grant writer, admin write path) |
-| `networkpolicy.yaml` | Central-proctor policy: no ingress (it serves no pod-facing port), egress DNS + API server |
-| `proctor-deployment.yaml` | Central proctor Deployment (skeleton: `/healthz` only; projected SA token, hardened securityContext) |
-| `proctor-service.yaml` | ClusterIP Service on 8443 — future escalation-gRPC surface (session B); no ready endpoints until the server lands |
+| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS), egress DNS + API server |
+| `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC + `/healthz` + `/metrics` on the `:8443` debug listener; projected SA token, hardened securityContext) |
+| `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
 | `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar on `127.0.0.1:8443`, baked SNI fallback |
 | `../images/proctor/Dockerfile` | Central proctor image (`./cmd/proctor`), multi-stage, distroless, non-root |
@@ -44,10 +46,12 @@ pod's own ServiceAccount), `/healthz` on `:8080` served by both binaries.
   full CRUD + `status` writes on `egressgrants`, cluster-scoped (grants are
   written in runner namespaces). The admin write path below validates
   invariants before these writes; there is no private grant store.
-- **Admin write path** (SA `agentrunner-egress/egress-admin`): `create/update/patch`
-  on `egressgrants` only. No watch on runtime config, no pod access. Bind only
-  to human/automation identities holding admin credentials; never to `proctor`
-  or `decision-point`.
+- **Admin write path** (SA `agentrunner-egress/egress-admin`): `get` +
+  `create/update/patch` on `egressgrants` only. No list/watch on runtime
+  config, no pod access. `get` is the approval flow's mandatory pre-read
+  (`proctor approve` reads the pending CR before validating and writing it).
+  Bind only to human/automation identities holding admin credentials; never
+  to `proctor` or `decision-point`.
   The admin role is a **ClusterRole** on purpose: an `EgressGrant` authorizes
   the namespace its object lives in (the core compares the grant's namespace
   selector to the caller's namespace; empty = wildcard, and the CRD `spec`
@@ -57,7 +61,7 @@ pod's own ServiceAccount), `/healthz` on `:8080` served by both binaries.
   shipped binding shape must be cluster-scoped. If your policy requires
   tighter scoping, replace the admin `ClusterRole`/`ClusterRoleBinding` in
   `rbac.yaml` with a per-runner-namespace `Role`/`RoleBinding` (same
-  create/update/patch verbs) — that per-namespace binding step is then
+  get + create/update/patch verbs) — that per-namespace binding step is then
   mandatory for each runner namespace, otherwise grants created in
   `agentrunner-egress` will silently never match a caller there. The failure
   mode is fail-closed (no matching grant = deny), never a bypass.
@@ -89,6 +93,54 @@ doc comments on the admin service package):
    `approvedBy`) and admin credentials — the admin path must reject
    admin-only hosts on a non-admin write, and the CRD keeps the two lists
    separate so this is auditable from the CR alone.
+
+## Escalation intake and admin approval (issue #16)
+
+The central proctor hosts the `EgressService/Resolve` gRPC server on its
+`:8443` debug listener (h2c; the same listener serves `GET /healthz` and
+`GET /metrics`). Its initial answer policy is **always DENY**: a decision
+point that cannot decide escalates, and the proctor's job is to record the
+escalation, not to allow it.
+
+The escalation record is a **pending `EgressGrant` CR** — there is no private
+proctor-side record store and no second CRD (the Kubernetes API is the single
+source of truth). Pending state is carried on the existing `EgressGrant` as an
+**empty/absent `spec.approvedBy`**; an `EgressGrant` with no `approvedBy` is a
+pending escalation / unapproved draft and is *never* enforced (the decision
+point's grant conversion refuses it, fail closed).
+
+The flow is **commit-then-record** on both paths:
+
+1. **Intake (Resolve).** The proctor commits a pending `EgressGrant` CR
+   (deterministic name derived from `{host, namespace, serviceAccount}` so
+   duplicate/rapid-fire escalations upsert instead of fanning out unbounded
+   CRs), then records the outcome as a separate structured log line +
+   counter metric. A CR-write failure still answers **deny** (fail closed on
+   enforcement) and logs the failure, but emits **no** notification (fail open
+   on recording). Pending CRs carry an expiry-bounded TTL and are reaped on a
+   timer so unanswered escalations lapse.
+2. **Approval (`proctor approve`).** An operator transitions a pending CR to
+   an approved grant through the same validated write path:
+
+   ```sh
+   proctor approve \
+     --escalation <namespace>/<name> \
+     --approved-by <operator> \
+     --ttl <duration>            # positive, <= 168h (the CRD CEL cap)
+     [--host <host> ...]         # agent-justifiable hosts (default: the escalation's)
+     [--admin-host <host> ...]   # admin-only hosts
+     [--source <ref>]            # approval reference (ticket/comment URL)
+     [--kubeconfig <path>]
+   ```
+
+   Approval validates the result against the CRD/enforcement invariants
+   (positive TTL within the 168h cap, provenance populated — `requestedBy` =
+   the escalation requester, `approvedBy` = the operator, `source` = the
+   approval reference — and the agent-justifiable/admin-only host split), then
+   commits the spec update and records the notification as a separately
+   recorded outcome. As with intake, the commit is the source of truth: a
+   notification failure does not roll back or error the approval, and a commit
+   failure emits no notification.
 
 ## Install order
 
@@ -176,7 +228,9 @@ kubectl auth can-i create egressgrants.egress.agentrunner.dev \
 kubectl auth can-i delete egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:proctor          # expect: yes
 
-# 5. Admin SA: can write (cluster-scoped), cannot watch/list.
+# 5. Admin SA: can get + write (cluster-scoped), cannot watch/list.
+kubectl auth can-i get egressgrants.egress.agentrunner.dev \
+  --as system:serviceaccount:agentrunner-egress:egress-admin   # expect: yes
 kubectl auth can-i create egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:egress-admin   # expect: yes
 kubectl auth can-i watch egressgrants.egress.agentrunner.dev \
@@ -201,10 +255,11 @@ denies (fail closed).
   without a custom audience so the kube-apiserver accepts it; there is no
   sidecar-audience token story on the deployment side. See comments in
   `proctor-deployment.yaml`.
-- `deploy/proctor-deployment.yaml` runs the current `./cmd/proctor` skeleton
-  (`/healthz` only) as `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0`;
-  grant writes and escalation intake wire up in session B work items.
-  `images/proctor/Dockerfile` builds `./cmd/proctor`; the ext_proc server is
+- `deploy/proctor-deployment.yaml` runs `./cmd/proctor` (escalation intake
+  gRPC + `/healthz` + `/metrics` on the `:8443` debug listener) as
+  `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0`; grant writes
+  and escalation intake are wired (issue #16). `images/proctor/Dockerfile`
+  builds `./cmd/proctor`; the ext_proc server is
   `images/decision-point/Dockerfile` building `./cmd/decision-point`.
 - Manifests are validated in review with `kubeconform -strict -summary
   config/crd/ deploy/` when available; CEL rules are skipped by

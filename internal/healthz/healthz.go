@@ -25,11 +25,18 @@ func Mux() *http.ServeMux {
 // listener address (useful with a :0 port) and a stop function that
 // gracefully shuts the server down.
 func Start(addr string) (net.Addr, func(), error) {
+	return StartWithHandler(addr, Mux())
+}
+
+// StartWithHandler is Start with an explicit handler: the central proctor
+// serves the escalation gRPC surface, /metrics, and /healthz from one small
+// debug listener, so the mux is assembled by the caller.
+func StartWithHandler(addr string, h http.Handler) (net.Addr, func(), error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, nil, err
 	}
-	srv := &http.Server{Handler: Mux()}
+	srv := &http.Server{Handler: h}
 	go func() { _ = srv.Serve(ln) }()
 	stop := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

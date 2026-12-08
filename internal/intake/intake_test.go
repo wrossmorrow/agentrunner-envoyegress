@@ -1,0 +1,477 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+)
+
+// fakeNotifier records notified events and can be made to fail, which is how
+// the commit-then-notify ordering and fail-open notification are exercised.
+type fakeNotifier struct {
+	escalations []EscalationEvent
+	approvals   []ApprovalEvent
+	fail        error
+}
+
+func (f *fakeNotifier) NotifyEscalation(_ context.Context, ev EscalationEvent) error {
+	if f.fail != nil {
+		return f.fail
+	}
+	f.escalations = append(f.escalations, ev)
+	return nil
+}
+
+func (f *fakeNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error {
+	if f.fail != nil {
+		return f.fail
+	}
+	f.approvals = append(f.approvals, ev)
+	return nil
+}
+
+func resolveReq(host, ns, sa string) *egressv1.ResolveRequest {
+	return &egressv1.ResolveRequest{
+		Host:           host,
+		Namespace:      ns,
+		ServiceAccount: sa,
+		Reason:         "EGRESS_GRANT_REQUIRED",
+	}
+}
+
+// (a) Resolve commits a pending CR and returns deny + guidance + reference.
+func TestResolveCommitsPendingAndDenies(t *testing.T) {
+	store := newFakeStore()
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must always deny")
+	}
+	if resp.GetReason() != "EGRESS_GRANT_REQUIRED" {
+		t.Errorf("reason = %q", resp.GetReason())
+	}
+	if resp.GetEscalationRef() == "" {
+		t.Fatalf("expected a recorded escalation reference, got resp %+v", resp)
+	}
+	if !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+		t.Errorf("guidance %q must carry the reference %q", resp.GetGuidance(), resp.GetEscalationRef())
+	}
+
+	// A pending CR was committed.
+	if store.count() != 1 {
+		t.Fatalf("expected exactly 1 committed CR, got %d", store.count())
+	}
+	if notifier.escalations == nil || len(notifier.escalations) != 1 {
+		t.Fatalf("expected 1 escalation notification, got %+v", notifier.escalations)
+	}
+	ev := notifier.escalations[0]
+	if ev.Outcome != OutcomeCommitted {
+		t.Errorf("outcome = %q, want committed", ev.Outcome)
+	}
+	if ev.Host != "pypi.org" || ev.Namespace != "agents" || ev.ServiceAccount != "builder" {
+		t.Errorf("event tuple = %+v", ev)
+	}
+
+	// The committed CR is pending (no approvedBy) and labeled.
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 {
+		t.Fatalf("committed CR must carry the escalation label, got %d", len(objs))
+	}
+	if !IsPending(objs[0]) {
+		t.Error("committed escalation must be pending (no approvedBy)")
+	}
+}
+
+// (a, fail-closed) Even when the CR write fails, Resolve still answers deny.
+func TestResolveFailsClosedOnCommitError(t *testing.T) {
+	store := newFakeStore()
+	store.failCreate = errors.New("api server unreachable")
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve must not return a gRPC error on a commit failure: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("commit failure must still deny (fail closed)")
+	}
+	if strings.Contains(resp.GetGuidance(), "escalation recorded as") {
+		t.Errorf("commit failure must not claim a recorded reference, got %q", resp.GetGuidance())
+	}
+	// (e) A commit failure emits no notification.
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("commit failure must emit no notification, got %+v", notifier.escalations)
+	}
+}
+
+// Invalid requests deny without committing a CR.
+func TestResolveRejectsUnattributable(t *testing.T) {
+	store := newFakeStore()
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+
+	for _, req := range []*egressv1.ResolveRequest{
+		{Host: "", Namespace: "agents", ServiceAccount: "builder"},            // no host
+		{Host: "pypi.org", Namespace: "", ServiceAccount: "builder"},          // no namespace
+		{Host: "pypi.org", Namespace: "agents", ServiceAccount: ""},           // no sa
+		{Host: "not a host!", Namespace: "agents", ServiceAccount: "builder"}, // invalid host
+	} {
+		resp, err := srv.Resolve(context.Background(), req)
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		if resp.GetAllowed() {
+			t.Fatalf("invalid request %+v must deny", req)
+		}
+	}
+	if store.count() != 0 {
+		t.Fatalf("invalid requests must not commit CRs, got %d", store.count())
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("invalid requests must not notify, got %+v", notifier.escalations)
+	}
+}
+
+// (f) Duplicate Resolve for the same {host, ns, sa} does not fan out CRs.
+func TestResolveDeduplicates(t *testing.T) {
+	store := newFakeStore()
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+
+	for i := 0; i < 5; i++ {
+		if _, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder")); err != nil {
+			t.Fatalf("Resolve #%d: %v", i, err)
+		}
+	}
+	if store.count() != 1 {
+		t.Fatalf("duplicate Resolve must reuse one CR, got %d CRs", store.count())
+	}
+	// First is committed, the rest are reuses.
+	commits, reuses := 0, 0
+	for _, ev := range notifier.escalations {
+		switch ev.Outcome {
+		case OutcomeCommitted:
+			commits++
+		case OutcomeReused:
+			reuses++
+		}
+	}
+	if commits != 1 || reuses != 4 {
+		t.Fatalf("outcomes = committed:%d reused:%d, want 1/4", commits, reuses)
+	}
+}
+
+// Different tuples get different CRs (dedup is per {host, ns, sa}).
+func TestResolveDistinctTuples(t *testing.T) {
+	store := newFakeStore()
+	srv := NewServer(store, &fakeNotifier{}, nil)
+	if _, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "other")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Resolve(context.Background(), resolveReq("example.com", "agents", "builder")); err != nil {
+		t.Fatal(err)
+	}
+	if store.count() != 3 {
+		t.Fatalf("distinct tuples must get distinct CRs, got %d", store.count())
+	}
+}
+
+// (b) A lapsed pending escalation is reaped and replaced on the next Resolve.
+func TestResolveReapsLapsedPending(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	// Seed a pending CR whose TTL (1h) lapsed long before "now".
+	lapsed := pendingCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base))
+	store.seed(lapsed)
+
+	clock := base.Add(48 * time.Hour)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }))
+
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	// Still exactly one CR: the lapsed one was reaped and a fresh one committed.
+	if store.count() != 1 {
+		t.Fatalf("expected the lapsed CR to be replaced (count 1), got %d", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || !IsPending(objs[0]) {
+		t.Fatalf("expected a single fresh pending CR, got %+v", objs)
+	}
+}
+
+// An already-approved, non-expired CR for the same tuple is reused (still
+// denies), never re-created or un-approved.
+func TestResolveReusesApproved(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "168h", metav1.NewTime(base), "admin-1"))
+
+	// Pin the clock inside the grant's TTL so the approved CR is not lapsed.
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return base.Add(time.Hour) }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy denies even when an approved CR exists")
+	}
+	if store.count() != 1 {
+		t.Fatalf("approved CR must be reused, not duplicated (count %d)", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if IsPending(objs[0]) {
+		t.Fatal("reusing an approved CR must not flip it back to pending")
+	}
+}
+
+// An approved CR whose grant has lapsed must not wedge re-escalation: Resolve
+// deletes it and commits a fresh pending escalation for the same tuple, so
+// the escalation path re-opens instead of silently absorbing every retry.
+func TestResolveReopensEscalationAfterApprovedGrantExpiry(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base), "admin-1"))
+
+	clock := base.Add(48 * time.Hour) // the 1h grant lapsed long ago
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the lapsed approved CR must be replaced by a fresh escalation (count %d)", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || !IsPending(objs[0]) {
+		t.Fatalf("expected a single fresh pending CR after grant expiry, got %+v", objs)
+	}
+	if len(notifier.escalations) != 1 || notifier.escalations[0].Outcome != OutcomeCommitted {
+		t.Fatalf("expected a committed outcome for the successor escalation, got %+v", notifier.escalations)
+	}
+	if resp.GetEscalationRef() != Ref(objs[0]) {
+		t.Errorf("reference %q must point at the fresh CR %q", resp.GetEscalationRef(), Ref(objs[0]))
+	}
+}
+
+// A concurrent mutation of the lapsed approved CR (e.g. a re-approval that
+// refreshes its TTL between the read and the delete) must not be destroyed:
+// the guarded delete carries a resourceVersion precondition and Resolve
+// falls back to reusing the changed CR.
+func TestResolveLapsedApprovedDoesNotDestroyConcurrentChange(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base), "admin-1"))
+
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "168h", "spec", "ttl"); err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent re-approval: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must always deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently changed CR must survive the guarded delete, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || objs[0].GetResourceVersion() == "" {
+		t.Fatalf("the concurrently changed CR must stand, got %+v", objs)
+	}
+}
+
+// (d) A notification failure after a successful commit does not roll back or
+// error the escalation: the CR stands and the answer is unchanged.
+func TestResolveNotifyFailureIsFailOpen(t *testing.T) {
+	store := newFakeStore()
+	notifier := &fakeNotifier{fail: errors.New("slack is down")}
+	srv := NewServer(store, notifier, nil)
+
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("notify failure must not error the RPC: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the committed CR must stand despite a notify failure, got %d", store.count())
+	}
+}
+
+// Oversized caller-controlled fields are clamped to the CRD's maxLength
+// limits (spec.reason 1024, spec.requestedBy 253) so the Create cannot be
+// rejected and the escalation record is never silently lost.
+func TestResolveClampsCallerControlledFields(t *testing.T) {
+	store := newFakeStore()
+	srv := NewServer(store, &fakeNotifier{}, nil)
+
+	longReason := strings.Repeat("é", 2000) // runes, not bytes
+	longSA := strings.Repeat("s", 300)      // over 253 with ns/
+	req := resolveReq("pypi.org", "agents", longSA)
+	req.Reason = longReason
+	resp, err := srv.Resolve(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetEscalationRef() == "" {
+		t.Fatalf("expected a recorded escalation reference, got %+v", resp)
+	}
+
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 {
+		t.Fatalf("expected exactly 1 committed CR, got %d", len(objs))
+	}
+	reason, _, _ := unstructured.NestedString(objs[0].Object, "spec", "reason")
+	requestedBy, _, _ := unstructured.NestedString(objs[0].Object, "spec", "requestedBy")
+	if got := len([]rune(reason)); got > maxReasonLen {
+		t.Errorf("reason = %d runes, want <= %d", got, maxReasonLen)
+	}
+	if !strings.HasPrefix(reason, "cannot decide: ") || !strings.Contains(reason, "é") {
+		t.Errorf("reason = %q, want the clamped 'cannot decide: …' form", reason)
+	}
+	if got := len([]rune(requestedBy)); got > maxRequestedByLen {
+		t.Errorf("requestedBy = %d runes, want <= %d", got, maxRequestedByLen)
+	}
+	if !strings.HasPrefix(requestedBy, "agents/") {
+		t.Errorf("requestedBy = %q, want the clamped ns/sa form", requestedBy)
+	}
+}
+
+// A concurrent approval that lands between the reaper's list read and its
+// delete must not be destroyed: the delete carries a resourceVersion
+// precondition, so the reaper skips the changed CR (fail closed for the
+// operator-approved grant and its audit record).
+func TestReapSkipsConcurrentlyApprovedCR(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base)))
+
+	// Simulate the race: an approval commits after the reaper's read but
+	// before its Delete executes.
+	store.beforeDeleteIfUnchanged = func(namespace, name string) {
+		obj, err := store.Get(context.Background(), namespace, name)
+		if err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "admin-1", "spec", "approvedBy"); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+	}
+
+	n, err := ReapExpiredPending(context.Background(), store, base.Add(48*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("ReapExpiredPending: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("a concurrently approved CR must not be reaped, got n=%d", n)
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently approved CR must survive the reaper, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || IsPending(objs[0]) {
+		t.Fatalf("the approval must stand (no longer pending), got %+v", objs)
+	}
+}
+
+// Same precondition guarantee on the intake path: a lapsed pending CR that
+// gets approved concurrently (between commitEscalation's read and its reap
+// delete) must not be destroyed — Resolve reuses the approved CR and still
+// denies.
+func TestResolveLapsedReapDoesNotDestroyConcurrentApproval(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := escalationCRName("pypi.org", "agents", "builder")
+	store.seed(pendingCR("agents", name, "pypi.org", "1h", metav1.NewTime(base)))
+
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "admin-1", "spec", "approvedBy"); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour)
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must always deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently approved CR must survive the reap, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || IsPending(objs[0]) {
+		t.Fatalf("the approval must stand (no longer pending), got %+v", objs)
+	}
+}
+
+// WithPendingTTL stamps the configured TTL and rejects out-of-range values.
+func TestPendingTTLOption(t *testing.T) {
+	store := newFakeStore()
+	srv := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(6*time.Hour))
+	if srv.pendingTT != 6*time.Hour {
+		t.Fatalf("pendingTT = %v, want 6h", srv.pendingTT)
+	}
+	// Out-of-range falls back to the default.
+	srv2 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(0))
+	if srv2.pendingTT != DefaultPendingTTL {
+		t.Errorf("pendingTT = %v, want default", srv2.pendingTT)
+	}
+	srv3 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(200*time.Hour))
+	if srv3.pendingTT != DefaultPendingTTL {
+		t.Errorf("pendingTT = %v, want default (over cap)", srv3.pendingTT)
+	}
+}

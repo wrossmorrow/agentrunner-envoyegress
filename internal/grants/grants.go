@@ -17,7 +17,11 @@
 //     the best-effort mitigation, not a guarantee of immediate revocation.
 //   - An object that cannot be converted to a valid proctor.EgressGrant
 //     (missing/invalid TTL, missing creationTimestamp, no hosts, invalid
-//     host pattern) is logged and skipped; it can never allow.
+//     host pattern, or a missing spec.approvedBy) is logged and skipped; it
+//     can never allow. A missing approvedBy is the pending state (issue
+//     #16): escalation intake commits pending EgressGrant CRs with no
+//     approver, and enforcement must never allow from a CR no human has
+//     approved — approval transitions the same CR by setting approvedBy.
 //
 // The watched objects are read as unstructured (no generated typeset): the
 // dynamic informer keeps the diff small, and the conversion re-validates
@@ -30,6 +34,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -158,6 +163,14 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 	approvedBy, _, _ := unstructured.NestedString(u.Object, "spec", "approvedBy")
 	approvalRef, _, _ := unstructured.NestedString(u.Object, "spec", "source")
 
+	// Pending state (issue #16): an EgressGrant with no approvedBy is a
+	// pending escalation or an unapproved draft, never an enforceable
+	// grant. Fail closed: refuse the conversion so the Decider can never
+	// allow from it.
+	if strings.TrimSpace(approvedBy) == "" {
+		return proctor.EgressGrant{}, errors.New("grants: spec.approvedBy missing: pending or unapproved CR; enforcement requires an approver")
+	}
+
 	g, err := proctor.NewGrant(proctor.EgressGrant{
 		Hosts:          hosts,
 		Namespace:      u.GetNamespace(),
@@ -202,7 +215,7 @@ func StartSource(ctx context.Context, kubeconfig, namespace string, logger *slog
 	if logger == nil {
 		logger = slog.Default()
 	}
-	cfg, err := restConfig(kubeconfig)
+	cfg, err := RestConfig(kubeconfig)
 	if err != nil {
 		return nil, fmt.Errorf("grants: kubernetes config: %w", err)
 	}
@@ -221,10 +234,11 @@ func StartSource(ctx context.Context, kubeconfig, namespace string, logger *slog
 	return NewSource(informerCache{informer}, logger), nil
 }
 
-// restConfig resolves Kubernetes credentials: an explicit kubeconfig path,
+// RestConfig resolves Kubernetes credentials: an explicit kubeconfig path,
 // else in-cluster, else the default loading rules ($KUBECONFIG,
-// ~/.kube/config).
-func restConfig(kubeconfig string) (*rest.Config, error) {
+// ~/.kube/config). Exported for the central proctor binary, which writes
+// EgressGrant CRs through the same credential resolution.
+func RestConfig(kubeconfig string) (*rest.Config, error) {
 	overrides := &clientcmd.ConfigOverrides{}
 	if kubeconfig != "" {
 		return clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
