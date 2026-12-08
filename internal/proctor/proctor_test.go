@@ -116,6 +116,11 @@ func TestEvaluate(t *testing.T) {
 		// Denial reason precedence: expired > mismatch.
 		{"expired beats scope mismatch", GrantFuncList([]EgressGrant{{Hosts: []string{"registry.example.com"}, Namespace: "agents", ServiceAccount: "someone-else", ExpiresAt: baseTime.Add(time.Hour)}, expired}),
 			Request{Namespace: "agents", ServiceAccount: "agent-runner", Host: "registry.example.com"}, false, ReasonGrantExpired, false},
+		// A single grant that is both expired and out of scope must count
+		// as expired (per-grant order must honor the documented precedence).
+		{"expired-and-mismatched grant reports expired", GrantFuncList([]EgressGrant{{
+			Hosts: []string{"registry.example.com"}, Namespace: "other-ns", ServiceAccount: "someone-else", ExpiresAt: baseTime.Add(-time.Hour),
+		}}), Request{Namespace: "agents", ServiceAccount: "agent-runner", Host: "registry.example.com"}, false, ReasonGrantExpired, false},
 	}
 
 	for _, tc := range cases {

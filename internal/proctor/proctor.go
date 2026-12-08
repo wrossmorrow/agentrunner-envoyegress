@@ -138,12 +138,15 @@ func (d *Decider) Evaluate(req Request) Decision {
 		if !g.matchesHost(host) {
 			continue
 		}
-		if !g.scopeMatches(req.Namespace, req.ServiceAccount) {
-			mismatch++
-			continue
-		}
+		// Check expiry before scope so a grant that is BOTH expired and
+		// out of scope counts as expired, honoring the documented
+		// precedence (expired > scope mismatch) per grant.
 		if g.expired(now) {
 			expired++
+			continue
+		}
+		if !g.scopeMatches(req.Namespace, req.ServiceAccount) {
+			mismatch++
 			continue
 		}
 		// Copy the per-iteration value and its Hosts backing array,
