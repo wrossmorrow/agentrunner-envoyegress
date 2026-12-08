@@ -78,7 +78,19 @@ Repo split:
   (`EGRESS_ALLOWED_STATIC`, `EGRESS_HOST_NOT_ALLOWED`, `EGRESS_HOST_INVALID`),
   `DenyBody()` emission with /egress-request guidance. Landed via PR #2
   (incl. wildcard/exact dedup fix).
-- Nothing else exists yet: no binary, no gRPC, no CRD, no image, no manifests.
+- `deploy/` + `config/crd/` + `images/proctor/`: EgressGrant CRD
+  (`egress.agentrunner.dev/v1alpha1`: required TTL/`requestedBy`/`reason`/hosts,
+  CEL positive-TTL cap 168h, hosts split `agentJustifiable`/`adminOnly`,
+  observation-only status), disjoint RBAC (proctor: get/list/watch grants +
+  tokenreviews create; admin: create/update/patch only), NetworkPolicy
+  (ingress from labeled Envoy sidecars only; egress DNS + API server),
+  Deployment/Service, distroless Dockerfile (scaffolding until `cmd/proctor`
+  lands), and `deploy/README.md` runbook with the admin write-path rules
+  (CR-only writes, grant-commit-then-notify, no private grant store) and
+  smoke/negative checks. Landed via the issue #7 PR. Manifest smoke tests in
+  `deploy/manifests_test.go` (stdlib only).
+- Still missing: proctor binary (`cmd/proctor`), ext_proc server, image
+  build, k8s watcher/cache wiring.
 
 ## Candidate work items (for planning sessions)
 

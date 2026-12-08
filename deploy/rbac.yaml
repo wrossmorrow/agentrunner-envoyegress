@@ -1,0 +1,117 @@
+# RBAC for agentrunner-envoyegress. The two trust domains stay disjoint:
+#
+#   - Proctor enforcement plane (SA "proctor"): read-only on EgressGrants
+#     (get/list/watch) plus create on tokenreviews for authenticating Envoy
+#     sidecar callers. No CR write verbs, nothing else.
+#   - Admin write path (SA "egress-admin"): create/update/patch on
+#     EgressGrants only. No watch/list on runtime config, no pod access. This
+#     ClusterRoleBinding is explicitly NOT granted to the proctor SA, and the
+#     proctor ClusterRole carries no CR write verbs.
+#
+# Why the admin write path is cluster-scoped: an EgressGrant authorizes the
+# namespace its object lives in (spec has no namespace field; the core
+# compares the grant's namespace selector to the caller's namespace, empty =
+# wildcard). A namespaced admin Role in agentrunner-egress therefore only
+# ever produces grants for callers in agentrunner-egress, which contains no
+# agent workloads. Runner namespaces are unknown at manifest time, so the
+# shipped binding shape must be cluster-scoped (create/update/patch on
+# egressgrants only). If you prefer tighter scoping, replace the
+# ClusterRole/ClusterRoleBinding below with per-runner-namespace
+# Role/RoleBindings — that is a required install step in that case, or
+# grants will silently never match (the failure mode is fail-closed: no
+# grant, no allow).
+#
+# Apply order: this file before the NetworkPolicy and Deployment.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agentrunner-egress
+  labels:
+    agentrunner.dev/egress: control-plane
+---
+# Enforcement plane: the proctor Deployment runs as this SA.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: proctor
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: proctor
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentrunner-envoyegress-proctor
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+rules:
+  # Grant watch for the in-memory decision cache. Stale cache can only cause
+  # denials (fail closed); the proctor never writes grants.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "watch"]
+  # Caller authentication: TokenReview of projected Envoy sidecar tokens
+  # (audience: agentrunner-envoyegress). Verification errors fail closed.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentrunner-envoyegress-proctor
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentrunner-envoyegress-proctor
+subjects:
+  - kind: ServiceAccount
+    name: proctor
+    namespace: agentrunner-egress
+---
+# Admin write path: separate SA, separate credentials. Bind only to human or
+# automation identities that hold admin credentials; never to "proctor".
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: egress-admin
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: admin
+---
+# Cluster-scoped on purpose: grants must be creatable in the namespaces of
+# the callers they authorize (runner namespaces), which are not known at
+# manifest time. Verbs stay create/update/patch on egressgrants only.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentrunner-envoyegress-admin
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: admin
+rules:
+  # Write the CR only — the Kubernetes API is the single source of truth for
+  # grants. No watch/list on runtime config, no pod access, no secrets.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agentrunner-envoyegress-admin
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: admin
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agentrunner-envoyegress-admin
+subjects:
+  - kind: ServiceAccount
+    name: egress-admin
+    namespace: agentrunner-egress

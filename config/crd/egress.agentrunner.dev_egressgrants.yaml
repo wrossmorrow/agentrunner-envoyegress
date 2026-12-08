@@ -1,0 +1,157 @@
+# EgressGrant: a time-bound, provenance-carrying temporary egress grant.
+#
+# Schema rules (mirrored, not replaced, by the Go core):
+#   - spec.ttl is required and must be a positive duration <= 168h (7 days).
+#     There is no "no expiry" grant. The core re-validates TTL on read and
+#     denies on missing/expired/invalid TTL regardless of what the API server
+#     accepted (schema validation is best-effort; enforcement is fail-closed).
+#   - Provenance is required: spec.requestedBy and spec.reason must be present
+#     so every grant is attributable and git-recorded.
+#   - spec.hosts splits into agent-justifiable hosts (may come from an
+#     /egress-request flow with human approval) and admin-only hosts (require
+#     admin provenance and admin credentials to grant). At least one host must
+#     be listed across the two lists.
+#   - status is reserved for observation only; the CR spec is the committed
+#     grant state. The Kubernetes API is the single source of truth for grants
+#     (no private grant store, no cache-as-authority).
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: egressgrants.egress.agentrunner.dev
+spec:
+  group: egress.agentrunner.dev
+  names:
+    kind: EgressGrant
+    listKind: EgressGrantList
+    plural: egressgrants
+    singular: egressgrant
+    shortNames:
+      - egressgrant
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+        - name: TTL
+          type: string
+          jsonPath: .spec.ttl
+        - name: RequestedBy
+          type: string
+          jsonPath: .spec.requestedBy
+      schema:
+        openAPIV3Schema:
+          description: >-
+            EgressGrant is a temporary, TTL-bound egress grant for hosts not
+            on the static allowlist. The namespace of the object scopes the
+            grant; optional spec.scope.serviceAccount narrows it further.
+          type: object
+          properties:
+            spec:
+              type: object
+              required:
+                - ttl
+                - requestedBy
+                - reason
+                - hosts
+              x-kubernetes-validations:
+                - rule: >-
+                    (has(self.hosts.agentJustifiable) && self.hosts.agentJustifiable.size() > 0) ||
+                    (has(self.hosts.adminOnly) && self.hosts.adminOnly.size() > 0)
+                  message: >-
+                    spec.hosts must list at least one host across
+                    agentJustifiable and adminOnly
+              properties:
+                ttl:
+                  type: string
+                  description: >-
+                    Positive duration the grant is valid for (e.g. "15m", "2h").
+                    Must be > 0s and <= 168h; the grant is denied after expiry.
+                  x-kubernetes-validations:
+                    - rule: >-
+                        duration(self) > duration('0s') && duration(self) <= duration('168h')
+                      message: >-
+                        spec.ttl must be a positive duration no greater than
+                        168h (fail-closed: no "no expiry" grants)
+                requestedBy:
+                  type: string
+                  description: >-
+                    Identity (user or workload) that requested the grant.
+                    Provenance is mandatory; grants must be attributable.
+                  minLength: 1
+                  maxLength: 253
+                reason:
+                  type: string
+                  description: >-
+                    Human-readable justification for the grant.
+                  minLength: 3
+                  maxLength: 1024
+                source:
+                  type: string
+                  description: >-
+                    Optional reference backing the grant (approval comment
+                    URL, ticket, PR). Recommended for grants created from an
+                    /egress-request flow.
+                  maxLength: 1024
+                approvedBy:
+                  type: string
+                  description: >-
+                    Optional identity of the human/admin that approved the
+                    grant. Required in practice for admin-only hosts.
+                  maxLength: 253
+                scope:
+                  type: object
+                  description: >-
+                    Optional narrowing within the object's namespace. Without
+                    this, the grant applies to the whole namespace.
+                  properties:
+                    serviceAccount:
+                      type: string
+                      description: >-
+                        ServiceAccount name the grant is scoped to. The grant
+                        scope key is {namespace, serviceAccount}.
+                      minLength: 1
+                      maxLength: 253
+                hosts:
+                  type: object
+                  description: >-
+                    Hosts covered by this grant, split by who may justify
+                    them. Exact hostnames or "*.example.com" wildcards (the
+                    wildcard also matches the bare apex domain).
+                  properties:
+                    agentJustifiable:
+                      type: array
+                      description: >-
+                        Hosts an agent may justify via the /egress-request
+                        flow (subject to human approval). Never include
+                        admin-only hosts here.
+                      items:
+                        type: string
+                        maxLength: 253
+                        pattern: >-
+                          ^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    adminOnly:
+                      type: array
+                      description: >-
+                        Hosts only admins may grant. Creating a grant that
+                        lists these requires admin provenance and admin
+                        credentials; the enforcement plane treats them as
+                        higher-trust state.
+                      items:
+                        type: string
+                        maxLength: 253
+                        pattern: >-
+                          ^(\*\.)?[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+            status:
+              type: object
+              description: >-
+                Reserved for observation only (conditions, last-notified
+                timestamp, etc.). The CR spec is the committed grant state;
+                nothing in status is consulted for enforcement, and no
+                controller reconciles status into policy.
+              x-kubernetes-preserve-unknown-fields: true
