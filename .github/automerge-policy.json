@@ -1,0 +1,19 @@
+{
+  "dryRun": true,
+  "requireAgentAudit": true,
+  "allowedBranchPrefixes": ["bot/"],
+  "optInLabel": "automerge",
+  "blockLabels": ["needs-human", "do-not-merge", "skip-automerge"],
+  "maxChangedFiles": 10,
+  "maxChangedLines": 500,
+  "blockedPaths": [
+    ".github/**",
+    "**/CODEOWNERS",
+    "config/crd/**",
+    "charts/**",
+    "deploy/**",
+    "images/**",
+    "go.mod",
+    "go.sum"
+  ]
+}

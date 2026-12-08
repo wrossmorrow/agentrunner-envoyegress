@@ -1,0 +1,4 @@
+.dev/
+bin/
+*.out
+.DS_Store

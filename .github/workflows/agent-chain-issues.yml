@@ -1,0 +1,36 @@
+name: Agent Chain Issues
+
+on:
+  issues:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log candidate unblocked issues without claiming labels or solving
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+  actions: read
+
+concurrency:
+  group: agent-chain-issues
+  cancel-in-progress: false
+
+jobs:
+  chain:
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (!github.event.issue.pull_request && github.event.issue.state_reason == 'completed')
+      }}
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-chain-issues.yml@v0
+    with:
+      author-runner: agentrunner-envoyegress-author
+      trigger-issue: ${{ github.event.issue.number }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      verify-command: "just check"

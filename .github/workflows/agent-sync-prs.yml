@@ -1,0 +1,39 @@
+name: Agent Sync PRs
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log intended branch updates without mutating PRs
+        required: false
+        type: boolean
+        default: true
+      auto_conflict_fix:
+        description: Automatically resolve dirty (conflicted) PRs on the author runner
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: read
+  actions: read
+
+concurrency:
+  group: agent-sync-prs
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    uses: wrossmorrow/github-agent-runner/.github/workflows/reusable-sync-prs.yml@v0
+    with:
+      author-runner: agentrunner-envoyegress-author
+      merge-bot-app-id: ${{ vars.MERGE_BOT_APP_ID }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+      auto-conflict-fix: ${{ github.event_name != 'workflow_dispatch' || inputs.auto_conflict_fix }}
+    secrets:
+      MERGE_BOT_PRIVATE_KEY: ${{ secrets.MERGE_BOT_PRIVATE_KEY }}
