@@ -336,6 +336,105 @@ func TestResolveCreateRaceWithDeniedWinnerReportsDenied(t *testing.T) {
 	}
 }
 
+// Cross-door denial (issue #48): a terminal denial recorded under a
+// DIFFERENT intake door's name — here an /egress-request comment-path
+// denial (egress-req-*, the same {host, ns, sa} input under a different
+// prefix) — also blocks Resolve: no fresh egress-esc- CR is committed and
+// nothing is notified. Denial is terminal per-tuple, not per-name.
+func TestResolveCrossDoorDenialBlocksEscalation(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	denied := deniedCR("agents", requestCRName("api.example.com", "agents", "builder"), "api.example.com", "1h", metav1.NewTime(base))
+	denied.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(denied)
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != Ref(denied) {
+		t.Errorf("ref = %q, want the denied comment-path CR %q", resp.GetEscalationRef(), Ref(denied))
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation "+Ref(denied)+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance", resp.GetGuidance())
+	}
+	if store.count() != 1 || store.creates != 0 {
+		t.Fatalf("no fresh escalation CR may be committed: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// A wildcard denial covers subdomains symmetrically: a denial for
+// "*.example.com" also blocks a Resolve for api.example.com (the scan
+// reuses coversRequest, the comment path's host matcher).
+func TestResolveWildcardDenialCoversSubdomain(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	denied := deniedCR("agents", requestCRName("*.example.com", "agents", "builder"), "*.example.com", "1h", metav1.NewTime(base))
+	denied.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(denied)
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != Ref(denied) {
+		t.Errorf("ref = %q, want the wildcard-denied CR %q", resp.GetEscalationRef(), Ref(denied))
+	}
+	if store.count() != 1 || store.creates != 0 {
+		t.Fatalf("no fresh escalation CR may be committed: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// Denial is the only cross-door blocker: a NON-denied covering record
+// (a lapsed pending comment-path CR for the same tuple) must not stop a
+// fresh escalation commit — only IsDenied blocks.
+func TestResolveNonDeniedCoveringRecordDoesNotBlock(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	// A lapsed pending comment-path CR for the same tuple: covering, but
+	// not a denial, so escalation must still be able to open.
+	stale := pendingCR("agents", requestCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base))
+	stale.SetLabels(map[string]string{RequestLabel: "true"})
+	store.seed(stale)
+
+	clock := base.Add(48 * time.Hour) // well past the stale CR's TTL
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must still deny")
+	}
+	wantRef := "agents/" + escalationCRName("pypi.org", "agents", "builder")
+	if resp.GetEscalationRef() != wantRef {
+		t.Errorf("ref = %q, want the fresh escalation CR %q", resp.GetEscalationRef(), wantRef)
+	}
+	if store.count() != 2 || store.creates != 1 {
+		t.Fatalf("a non-denied covering record must not block: count=%d creates=%d", store.count(), store.creates)
+	}
+	if len(notifier.escalations) != 1 || notifier.escalations[0].Outcome != OutcomeCommitted {
+		t.Fatalf("want one committed notification, got %+v", notifier.escalations)
+	}
+}
+
 // The reaper spares terminal denied CRs: their TTL windows may pass, but a
 // denial is a deliberate record, not garbage (reaping it would let a denied
 // tuple silently re-open, issue #48).
