@@ -1,9 +1,10 @@
 # Central proctor Deployment (cmd/proctor). Per docs/ARCHITECTURE.md the
 # proctor is the source of truth: EgressGrant CR writes (grant writer, see
-# rbac.yaml) and escalation intake from decision points. The image is the
-# current skeleton — /healthz only; no ext_proc port (that is the
-# decision-point role, deploy/decision-point.yaml) and no gRPC server yet
-# (escalation intake lands in session B).
+# rbac.yaml) and escalation intake from decision points. The image serves the
+# escalation intake gRPC server (EgressService/Resolve) plus GET /healthz and
+# GET /metrics on a single debug listener (default :8443, the settled
+# escalation/ext_proc port). It serves no ext_proc port — that is the
+# decision-point role (deploy/decision-point.yaml).
 #
 # Service account token: projected (not automounted) and kept at the
 # cluster's default API audience so the proctor can reach the Kubernetes API
@@ -46,9 +47,14 @@ spec:
         - name: proctor
           image: ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0
           imagePullPolicy: IfNotPresent
+          # Debug listener: escalation intake gRPC (h2c) + GET /healthz +
+          # GET /metrics, all on :8443 (the settled escalation port). The
+          # binary defaults to this; stated explicitly for operators.
+          args:
+            - --addr=:8443
           ports:
-            - name: health
-              containerPort: 8080
+            - name: escalation
+              containerPort: 8443
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false
@@ -65,13 +71,13 @@ spec:
           readinessProbe:
             httpGet:
               path: /healthz
-              port: health
+              port: escalation
             initialDelaySeconds: 2
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
-              port: health
+              port: escalation
             initialDelaySeconds: 10
             periodSeconds: 20
           volumeMounts:

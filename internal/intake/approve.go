@@ -1,0 +1,223 @@
+package intake
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+// ApproveRequest is one admin approval of a pending escalation.
+type ApproveRequest struct {
+	// Namespace and Name identify the pending escalation CR.
+	Namespace string
+	Name      string
+	// ApprovedBy is the operator identity; mandatory (provenance: every
+	// approved grant is attributable).
+	ApprovedBy string
+	// TTL is the granted duration: mandatory, positive, and capped at 168h
+	// (the CRD's CEL maximum, re-validated here so a bypassed admission
+	// cannot extend a grant past the cap).
+	TTL time.Duration
+	// Hosts optionally overrides the agent-justifiable host list; empty
+	// carries the escalation's hosts through.
+	Hosts []string
+	// AdminHosts optionally overrides the admin-only host list; empty
+	// carries the escalation's list through. The agentJustifiable/adminOnly
+	// split from the CRD is preserved (agent flow vs. higher-trust state).
+	AdminHosts []string
+	// Source is the approval reference (ticket/comment URL) recorded as
+	// spec.source / proctor ApprovalRef. Empty defaults to the escalation
+	// CR's own reference.
+	Source string
+}
+
+// Approver transitions a pending escalation CR to an approved grant through
+// the validated write path, commit-then-notify.
+type Approver struct {
+	store    Store
+	notifier Notifier
+	logger   *slog.Logger
+	now      func() time.Time
+}
+
+// ApproverOption customizes an Approver.
+type ApproverOption func(*Approver)
+
+// WithApproverClock overrides the clock (tests).
+func WithApproverClock(now func() time.Time) ApproverOption {
+	return func(a *Approver) { a.now = now }
+}
+
+// NewApprover builds the admin approval path. store and notifier are
+// required; a nil logger falls back to slog.Default.
+func NewApprover(store Store, notifier Notifier, logger *slog.Logger, opts ...ApproverOption) *Approver {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	a := &Approver{store: store, notifier: notifier, logger: logger, now: time.Now}
+	for _, opt := range opts {
+		opt(a)
+	}
+	return a
+}
+
+// ErrAlreadyApproved is returned when the target CR is no longer pending
+// (already approved) — approving twice is refused, never double-applied.
+var ErrAlreadyApproved = errors.New("intake: escalation is already approved")
+
+// ErrNotPending is returned when the target CR is not an escalation CR or
+// is not pending.
+var ErrNotPending = errors.New("intake: CR is not a pending escalation")
+
+// ErrLapsed is returned when the pending escalation's TTL has lapsed: a
+// lapsed escalation must be re-escalated, not approved retroactively.
+var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
+
+// Approve transitions the pending escalation CR to an approved grant.
+//
+// Write discipline (commit-then-notify):
+//  1. Validate everything up front: mandatory operator identity, mandatory
+//     positive TTL <= 168h, pending + unexpired escalation CR, hosts through
+//     proctor.NewGrant (the same invariants the decision core enforces), and
+//     the CRD's agentJustifiable/adminOnly split preserved.
+//  2. Commit: update the CR's spec (ttl, hosts, approvedBy, source). The CR
+//     write IS the committed state. Commit failure returns an error and
+//     emits NO notification.
+//  3. Notify: record the approval (log + counter) as a separate outcome.
+//     Notification failure is fail-open: it never rolls the commit back and
+//     never fails the approval.
+//
+// Provenance: spec.requestedBy stays the escalation requester, spec.approvedBy
+// becomes the operator, and spec.source (ApprovalRef) records the approval
+// reference (default: the escalation CR's own reference).
+//
+// It returns the approved CR's reference ("namespace/name").
+func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, error) {
+	if a == nil || a.store == nil || a.notifier == nil {
+		return "", errors.New("intake: approver not wired")
+	}
+	if req.ApprovedBy == "" {
+		return "", errors.New("intake: ApprovedBy (operator identity) is mandatory")
+	}
+	if req.TTL <= 0 {
+		return "", errors.New("intake: TTL is mandatory and must be positive")
+	}
+	if req.TTL > maxTTL {
+		return "", fmt.Errorf("intake: TTL %v exceeds the %v cap", req.TTL, maxTTL)
+	}
+
+	obj, err := a.store.Get(ctx, req.Namespace, req.Name)
+	if err != nil {
+		return "", fmt.Errorf("intake: fetch escalation %s/%s: %w", req.Namespace, req.Name, err)
+	}
+	if !IsPending(obj) {
+		return "", fmt.Errorf("%w: %s", ErrAlreadyApproved, Ref(obj))
+	}
+	if !IsEscalation(obj) {
+		return "", fmt.Errorf("%w (not labeled as an escalation)", ErrNotPending)
+	}
+	if exp, ok := Expiry(obj); ok && !a.now().Before(exp) {
+		return "", fmt.Errorf("%w: %s lapsed at %v", ErrLapsed, Ref(obj), exp)
+	}
+
+	// Hosts: override or carry through; preserve the CRD split.
+	agentJustifiable, aoErr := hostList(obj, "agentJustifiable")
+	if aoErr != nil {
+		return "", aoErr
+	}
+	adminOnly, aoErr := hostList(obj, "adminOnly")
+	if aoErr != nil {
+		return "", aoErr
+	}
+	if len(req.Hosts) > 0 {
+		agentJustifiable = req.Hosts
+	}
+	if len(req.AdminHosts) > 0 {
+		adminOnly = req.AdminHosts
+	}
+	if len(agentJustifiable)+len(adminOnly) == 0 {
+		return "", errors.New("intake: approved grant must list at least one host (CRD invariant)")
+	}
+
+	// Validate through the same constructor the decision core uses.
+	scopeSA, _, _ := unstructured.NestedString(obj.Object, "spec", "scope", "serviceAccount")
+	if _, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          append(append([]string{}, agentJustifiable...), adminOnly...),
+		Namespace:      obj.GetNamespace(),
+		ServiceAccount: scopeSA,
+		ExpiresAt:      a.now().Add(req.TTL),
+	}); err != nil {
+		return "", fmt.Errorf("intake: invalid approved spec: %w", err)
+	}
+
+	// Commit: transition the same CR (no second CRD, no private store).
+	source := req.Source
+	if source == "" {
+		source = Ref(obj) // ApprovalRef = escalation CR ref
+	}
+	if err := unstructured.SetNestedField(obj.Object, req.TTL.String(), "spec", "ttl"); err != nil {
+		return "", err
+	}
+	if err := unstructured.SetNestedField(obj.Object, req.ApprovedBy, "spec", "approvedBy"); err != nil {
+		return "", err
+	}
+	if err := unstructured.SetNestedField(obj.Object, source, "spec", "source"); err != nil {
+		return "", err
+	}
+	hosts := map[string]any{}
+	if len(agentJustifiable) > 0 {
+		hosts["agentJustifiable"] = anySlice(agentJustifiable)
+	}
+	if len(adminOnly) > 0 {
+		hosts["adminOnly"] = anySlice(adminOnly)
+	}
+	if err := unstructured.SetNestedMap(obj.Object, hosts, "spec", "hosts"); err != nil {
+		return "", err
+	}
+
+	updated, err := a.store.Update(ctx, obj)
+	if err != nil {
+		// Commit failure: no notification, error surfaced to the operator.
+		return "", fmt.Errorf("intake: commit approval for %s failed (no notification emitted): %w", Ref(obj), err)
+	}
+	if updated == nil {
+		updated = obj
+	}
+
+	// Notify (fail-open): recorded after the commit; failure never rolls it
+	// back and never fails the approval.
+	nerr := a.notifier.NotifyApproval(ctx, ApprovalEvent{
+		Ref:        Ref(updated),
+		Hosts:      append(append([]string{}, agentJustifiable...), adminOnly...),
+		ApprovedBy: req.ApprovedBy,
+		TTL:        req.TTL,
+	})
+	if nerr != nil {
+		a.logger.Warn("approval notification failed (fail-open; commit stands)",
+			slog.String("ref", Ref(updated)), slog.String("error", nerr.Error()))
+	}
+	return Ref(updated), nil
+}
+
+// hostList reads one of the spec.hosts lists, failing closed on a mistyped
+// value (a dropped or widened host list would silently alter the grant).
+func hostList(obj *unstructured.Unstructured, key string) ([]string, error) {
+	v, _, err := unstructured.NestedStringSlice(obj.Object, "spec", "hosts", key)
+	if err != nil {
+		return nil, fmt.Errorf("intake: spec.hosts.%s: %w", key, err)
+	}
+	return v, nil
+}
+
+func anySlice(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}

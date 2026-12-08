@@ -1,0 +1,435 @@
+// Package intake is the central proctor's escalation intake and admin
+// approval path (issue #16, docs/ARCHITECTURE.md § Config delivery).
+//
+// Escalation intake uses the same commit-then-record flow as grants:
+//
+//  1. Each Resolve call commits an EgressGrant CR carrying the escalation
+//     (requested host, requesting {namespace, serviceAccount}, a
+//     "cannot decide" reason, and an expiry-bounded TTL so pending
+//     escalations lapse). The CR write IS the committed state — the
+//     Kubernetes API is the single source of truth; there is no private
+//     proctor-side record store and no second CRD.
+//  2. Only after the commit succeeds is a notification recorded: a
+//     structured log line plus a counter metric, via a Notifier. A
+//     notification failure is fail-open (logged, never rolls the commit
+//     back); a commit failure emits no notification at all.
+//  3. Enforcement stays fail closed throughout: a CR-write failure still
+//     answers deny (just without an escalation reference).
+//
+// Pending state: a pending escalation is an EgressGrant whose spec.approvedBy
+// is empty/absent (see IsPending). The enforcement plane never allows from a
+// pending CR (internal/grants refuses the conversion), so a committed
+// escalation can never open egress by itself.
+//
+// Dedup: the CR name is derived from {host, namespace, serviceAccount}, so
+// duplicate or rapid-fire Resolve calls reuse the one open CR instead of
+// fanning out unbounded CRs.
+//
+// The admin approval path (Approver) transitions the pending CR to an
+// approved grant through the same validated-write discipline: proctor.NewGrant
+// invariants, mandatory TTL (CEL cap 168h), and provenance (RequestedBy =
+// escalation requester, ApprovedBy = operator, ApprovalRef = escalation CR
+// ref), then commits, then notifies.
+package intake
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
+)
+
+// DefaultPendingTTL bounds how long a committed escalation stays pending
+// before it lapses (and is reaped). Pending escalations are expiry-bounded
+// by design: an unanswered escalation must not sit around forever.
+const DefaultPendingTTL = 24 * time.Hour
+
+// Guidance strings rendered into the ResolveResponse (and thus into the
+// decision point's 403 body — it passes the guidance through rather than
+// inventing its own text). The back-off wording is required: each retry
+// re-holds a decision-point stream.
+const (
+	// GuidanceRecorded renders when the escalation was recorded; %s is the
+	// escalation CR reference. No trailing period: the decision point's
+	// DenyBody appends one.
+	GuidanceRecorded = "escalation recorded as %s; retry shortly with exponential backoff"
+	// GuidanceUnrecorded renders when nothing could be recorded (invalid
+	// request or CR-write failure). Enforcement still denies (fail closed);
+	// only the recording failed open.
+	GuidanceUnrecorded = "escalation could not be recorded; retry shortly with exponential backoff"
+)
+
+// Outcome labels for the escalation/approval counters.
+const (
+	OutcomeCommitted    = "committed"
+	OutcomeReused       = "reused"
+	OutcomeApproved     = "approved"
+	OutcomeCommitFailed = "commit_failed"
+)
+
+// EscalationEvent is the recorded outcome of one escalation intake: emitted
+// only after the CR commit succeeded (commit-then-notify).
+type EscalationEvent struct {
+	// Ref is the escalation CR reference "namespace/name".
+	Ref string
+	// Outcome is OutcomeCommitted or OutcomeReused (dedup hit).
+	Outcome         string
+	Host            string
+	Namespace       string
+	ServiceAccount  string
+	Reason          string
+	DecisionPointID string
+}
+
+// ApprovalEvent is the recorded outcome of one admin approval, emitted only
+// after the CR commit succeeded.
+type ApprovalEvent struct {
+	// Ref is the approved grant's CR reference "namespace/name".
+	Ref string
+	// Hosts is the full approved host set (agentJustifiable + adminOnly).
+	Hosts []string
+	// ApprovedBy is the operator identity.
+	ApprovedBy string
+	// TTL is the granted duration.
+	TTL time.Duration
+}
+
+// Notifier records the separately-recorded outcome of a commit (log line +
+// counter metric today; Slack/UI later, in isolation). Implementations must
+// never be called before the corresponding CR commit succeeds, and their
+// failure must never roll the commit back or change the caller's answer:
+// notification is fail-open by contract.
+type Notifier interface {
+	NotifyEscalation(ctx context.Context, ev EscalationEvent) error
+	NotifyApproval(ctx context.Context, ev ApprovalEvent) error
+}
+
+// Metrics holds the intake/approval counters on a private registry so the
+// binary can serve them (promhttp) without touching the default
+// registerer.
+type Metrics struct {
+	registry    *prometheus.Registry
+	escalations *prometheus.CounterVec
+	approvals   *prometheus.CounterVec
+}
+
+// NewMetrics builds the counters on a fresh registry (nil registry => new).
+func NewMetrics(registry *prometheus.Registry) *Metrics {
+	if registry == nil {
+		registry = prometheus.NewRegistry()
+	}
+	m := &Metrics{
+		registry: registry,
+		escalations: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agentrunner_egress_escalations_total",
+			Help: "Escalation intakes recorded by the central proctor, by outcome (committed|reused).",
+		}, []string{"outcome"}),
+		approvals: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agentrunner_egress_approvals_total",
+			Help: "Admin approvals of pending escalations, by outcome.",
+		}, []string{"outcome"}),
+	}
+	registry.MustRegister(m.escalations, m.approvals)
+	return m
+}
+
+// Registry returns the registry the counters live on (for promhttp).
+func (m *Metrics) Registry() *prometheus.Registry { return m.registry }
+
+// LogNotifier is the default Notifier: a structured log line plus a counter
+// metric — the "recorded outcome" of the commit-then-record flow.
+type LogNotifier struct {
+	Logger  *slog.Logger
+	Metrics *Metrics
+}
+
+// NotifyEscalation records an escalation intake outcome.
+func (n *LogNotifier) NotifyEscalation(_ context.Context, ev EscalationEvent) error {
+	if n.Logger != nil {
+		n.Logger.Info("escalation recorded",
+			slog.String("ref", ev.Ref),
+			slog.String("outcome", ev.Outcome),
+			slog.String("host", ev.Host),
+			slog.String("namespace", ev.Namespace),
+			slog.String("service_account", ev.ServiceAccount),
+			slog.String("reason", ev.Reason),
+			slog.String("decision_point_id", ev.DecisionPointID))
+	}
+	if n.Metrics != nil {
+		n.Metrics.escalations.WithLabelValues(ev.Outcome).Inc()
+	}
+	return nil
+}
+
+// NotifyApproval records an admin approval outcome.
+func (n *LogNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error {
+	if n.Logger != nil {
+		n.Logger.Info("escalation approved",
+			slog.String("ref", ev.Ref),
+			slog.String("approved_by", ev.ApprovedBy),
+			slog.Any("hosts", ev.Hosts),
+			slog.Duration("ttl", ev.TTL))
+	}
+	if n.Metrics != nil {
+		n.Metrics.approvals.WithLabelValues(OutcomeApproved).Inc()
+	}
+	return nil
+}
+
+// Server implements egressv1.EgressServiceServer: the escalation intake
+// endpoint the decision points call over gRPC.
+type Server struct {
+	egressv1.UnimplementedEgressServiceServer
+	store     Store
+	notifier  Notifier
+	logger    *slog.Logger
+	metrics   *Metrics
+	pendingTT time.Duration
+	now       func() time.Time
+}
+
+// ServerOption customizes a Server.
+type ServerOption func(*Server)
+
+// WithPendingTTL sets the expiry-bounded TTL stamped on pending escalation
+// CRs. Values <= 0 or over the 168h cap fall back to DefaultPendingTTL
+// (fail safe: never an unbounded pending record).
+func WithPendingTTL(d time.Duration) ServerOption {
+	return func(s *Server) {
+		if d > 0 && d <= maxTTL {
+			s.pendingTT = d
+		}
+	}
+}
+
+// WithClock overrides the clock (tests).
+func WithClock(now func() time.Time) ServerOption {
+	return func(s *Server) { s.now = now }
+}
+
+// NewServer builds the escalation intake server. store and notifier are
+// required; a nil logger falls back to slog.Default.
+func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...ServerOption) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	s := &Server{
+		store:     store,
+		notifier:  notifier,
+		logger:    logger,
+		pendingTT: DefaultPendingTTL,
+		now:       time.Now,
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+// SetMetrics wires the counters (nil-safe; used by the binary's wiring).
+func (s *Server) SetMetrics(m *Metrics) { s.metrics = m }
+
+// Resolve answers a decision point's "can't decide" call.
+//
+// Initial answer policy (docs/ARCHITECTURE.md): ALWAYS deny. The escalation
+// is recorded by committing a pending EgressGrant CR first (the durable
+// record), and the log+metric notification is recorded only after the commit
+// succeeds. Fail closed on enforcement, fail open on recording: a CR-write
+// failure still answers deny, just without an escalation reference.
+//
+// Resolve never returns a gRPC error for a well-formed call: transport-level
+// failures at the decision point already mean "deny" (fail closed), and an
+// error answer would only add noise. Only programmer errors (nil store)
+// surface as status errors.
+func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*egressv1.ResolveResponse, error) {
+	if s == nil || s.store == nil || s.notifier == nil {
+		return nil, status.Error(codes.Internal, "intake: server not wired")
+	}
+	reason := req.GetReason()
+	if reason == "" {
+		reason = proctor.ReasonGrantRequired
+	}
+	deny := func(guidance, ref string) *egressv1.ResolveResponse {
+		return &egressv1.ResolveResponse{
+			Allowed:       false,
+			Reason:        reason,
+			Guidance:      guidance,
+			EscalationRef: ref,
+		}
+	}
+
+	host, ok := policy.NormalizeHost(req.GetHost())
+	if !ok || req.GetNamespace() == "" || req.GetServiceAccount() == "" {
+		// Nothing attributable to record; deny (fail closed) without a CR.
+		s.logger.Warn("escalation intake rejected an unattributable request",
+			slog.String("host", req.GetHost()),
+			slog.String("namespace", req.GetNamespace()),
+			slog.String("service_account", req.GetServiceAccount()))
+		return deny(GuidanceUnrecorded, ""), nil
+	}
+
+	ref, outcome, err := s.commitEscalation(ctx, host, req)
+	if err != nil {
+		// Commit failure: fail closed on enforcement (still deny), fail open
+		// on recording — log the failure and emit NO notification.
+		s.logger.Error("failed to commit escalation CR; denying without a reference",
+			slog.String("host", host),
+			slog.String("namespace", req.GetNamespace()),
+			slog.String("service_account", req.GetServiceAccount()),
+			slog.String("error", err.Error()))
+		return deny(GuidanceUnrecorded, ""), nil
+	}
+
+	// Commit succeeded: record the notification as a separate outcome.
+	// Notification failure is fail-open and never changes the answer.
+	nerr := s.notifier.NotifyEscalation(ctx, EscalationEvent{
+		Ref:             ref,
+		Outcome:         outcome,
+		Host:            host,
+		Namespace:       req.GetNamespace(),
+		ServiceAccount:  req.GetServiceAccount(),
+		Reason:          reason,
+		DecisionPointID: req.GetDecisionPointId(),
+	})
+	if nerr != nil {
+		s.logger.Warn("escalation notification failed (fail-open; commit stands)",
+			slog.String("ref", ref), slog.String("error", nerr.Error()))
+	}
+	return deny(fmt.Sprintf(GuidanceRecorded, ref), ref), nil
+}
+
+// commitEscalation commits the pending escalation CR for {host, ns, sa},
+// reusing the deterministic-name CR when one is already open (dedup) and
+// reaping a lapsed one first. It returns the CR reference and the outcome
+// (committed|reused).
+func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, err error) {
+	name := escalationCRName(host, req.GetNamespace(), req.GetServiceAccount())
+	existing, gerr := s.store.Get(ctx, req.GetNamespace(), name)
+	switch {
+	case gerr == nil:
+		switch {
+		case !IsPending(existing):
+			// Already approved: the grant (if any) is enforced by the
+			// decision point locally; the initial answer policy is still
+			// deny, and the existing CR is the reference.
+			return Ref(existing), OutcomeReused, nil
+		default:
+			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
+				// Lapsed pending escalation: reap it and commit a fresh one
+				// (a new creationTimestamp restarts the TTL window).
+				s.logger.Info("reaping lapsed pending escalation",
+					slog.String("ref", Ref(existing)))
+				if derr := s.store.Delete(ctx, existing.GetNamespace(), existing.GetName()); derr != nil && !notFound(derr) {
+					return "", "", fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
+				}
+			} else {
+				// Open pending escalation: reuse it (debounce).
+				return Ref(existing), OutcomeReused, nil
+			}
+		}
+	case !notFound(gerr):
+		return "", "", fmt.Errorf("look up escalation CR: %w", gerr)
+	}
+
+	obj, err := s.pendingCR(host, req, name)
+	if err != nil {
+		return "", "", err
+	}
+	if _, cerr := s.store.Create(ctx, obj); cerr != nil {
+		if alreadyExists(cerr) {
+			// Lost a create race for the same deterministic name: reuse the
+			// winner's CR rather than fanning out.
+			if got, rerr := s.store.Get(ctx, req.GetNamespace(), name); rerr == nil {
+				return Ref(got), OutcomeReused, nil
+			}
+		}
+		return "", "", fmt.Errorf("commit escalation CR: %w", cerr)
+	}
+	return obj.GetNamespace() + "/" + obj.GetName(), OutcomeCommitted, nil
+}
+
+// pendingCR builds the pending EgressGrant CR for one escalation. The spec
+// satisfies the CRD invariants (ttl, requestedBy, reason, hosts split) and
+// the proctor.NewGrant invariants; approvedBy is deliberately absent so the
+// CR is pending (IsPending) and can never be enforced as a grant.
+func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name string) (*unstructured.Unstructured, error) {
+	reason := fmt.Sprintf("cannot decide: %s", req.GetReason())
+	if dp := req.GetDecisionPointId(); dp != "" {
+		reason += fmt.Sprintf(" (decision-point %s)", dp)
+	}
+	// Validate through the same constructor the decision core uses, so a
+	// malformed escalation can never be committed (fail closed on writes).
+	if _, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          []string{host},
+		Namespace:      req.GetNamespace(),
+		ServiceAccount: req.GetServiceAccount(),
+		ExpiresAt:      s.now().Add(s.pendingTT),
+		Justification:  reason,
+		RequestedBy:    req.GetNamespace() + "/" + req.GetServiceAccount(),
+	}); err != nil {
+		return nil, fmt.Errorf("escalation spec invalid: %w", err)
+	}
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "egress.agentrunner.dev/v1alpha1",
+		"kind":       "EgressGrant",
+		"metadata": map[string]any{
+			"name":      name,
+			"namespace": req.GetNamespace(),
+			"labels":    map[string]any{EscalationLabel: "true"},
+		},
+		"spec": map[string]any{
+			"ttl":         s.pendingTT.String(),
+			"requestedBy": req.GetNamespace() + "/" + req.GetServiceAccount(),
+			"reason":      reason,
+			"scope":       map[string]any{"serviceAccount": req.GetServiceAccount()},
+			"hosts": map[string]any{
+				"agentJustifiable": []any{host},
+			},
+		},
+	}}
+	return obj, nil
+}
+
+// ReapExpiredPending deletes pending escalation CRs whose TTL has lapsed
+// (or whose expiry is not decidable — fail closed: garbage pending records
+// go too). Approved grants are never touched; expiry is re-checked against
+// now at reap time. Returns the number of CRs reaped.
+func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger *slog.Logger) (int, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	objs, err := store.List(ctx, "", EscalationLabel)
+	if err != nil {
+		return 0, fmt.Errorf("list escalations for reap: %w", err)
+	}
+	reaped := 0
+	for _, obj := range objs {
+		if !IsPending(obj) {
+			continue
+		}
+		exp, ok := Expiry(obj)
+		if ok && now.Before(exp) {
+			continue // still open
+		}
+		if err := store.Delete(ctx, obj.GetNamespace(), obj.GetName()); err != nil {
+			if notFound(err) {
+				continue
+			}
+			logger.Warn("failed to reap lapsed escalation",
+				slog.String("ref", Ref(obj)), slog.String("error", err.Error()))
+			continue
+		}
+		reaped++
+		logger.Info("reaped lapsed pending escalation", slog.String("ref", Ref(obj)))
+	}
+	return reaped, nil
+}

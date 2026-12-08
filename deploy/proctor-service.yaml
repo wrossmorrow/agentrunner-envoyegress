@@ -1,10 +1,11 @@
-# Service in front of the central proctor. The current skeleton
-# (cmd/proctor) serves no gRPC yet, so this Service has no ready endpoints;
-# it is kept as the future escalation-gRPC surface (session B): decision
-# points resolve "can't decide" requests here on 8443 (the settled ext_proc /
-# escalation port contract shared with deploy/envoy/proctor-bootstrap.yaml
-# and the decision-point reference manifest). Only this port is exposed; the
-# NetworkPolicy narrows who may connect once the server exists.
+# Service in front of the central proctor. cmd/proctor serves the escalation
+# intake gRPC server (EgressService/Resolve) here on 8443 (the settled
+# ext_proc / escalation port contract shared with
+# deploy/envoy/proctor-bootstrap.yaml and the decision-point reference
+# manifest); decision points resolve "can't decide" requests here. Only this
+# port is exposed. The same listener also serves GET /healthz and GET /metrics
+# (plain HTTP/1.1) for probes and scraping. deploy/networkpolicy.yaml gates
+# who may connect.
 apiVersion: v1
 kind: Service
 metadata:

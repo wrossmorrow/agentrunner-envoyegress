@@ -9,7 +9,9 @@
 //     read regardless; enforcement is fail-closed),
 //   - the settled contract (docs/ARCHITECTURE.md, issue #12): ext_proc /
 //     escalation port is 8443 everywhere it appears, no sidecar-audience
-//     flag anywhere, /healthz on :8080 served by both binaries — and none
+//     flag anywhere, /healthz served by both binaries (decision-point on
+//     :8080; central proctor on its :8443 debug listener alongside the
+//     escalation gRPC surface) — and none
 //     of the drifted spellings (the old cross-pod ext_proc port, the
 //     sidecar-audience flag) may reappear, see TestSettledContractNoDrift
 //     (which walks deploy/ and images/, including this file, so its
@@ -24,8 +26,9 @@
 //     a namespaced admin Role could never serve them; nothing requests
 //     TokenReview create (caller identity comes from the pod's own
 //     ServiceAccount),
-//   - the NetworkPolicy admits no ingress to the central proctor (it serves
-//     no pod-facing port) and restricts egress to DNS + the Kubernetes API
+//   - the NetworkPolicy admits 8443 ingress to the central proctor (its
+//     escalation gRPC surface, deny-only until mTLS) and restricts egress to
+//     DNS + the Kubernetes API
 //     server, with the API server CIDR shipping as a fail-closed unroutable
 //     placeholder that must be edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
@@ -278,10 +281,17 @@ func TestNetworkPolicy(t *testing.T) {
 			t.Errorf("NetworkPolicy missing %q", want)
 		}
 	}
-	// The central proctor serves no pod-facing port anymore: no 8443 ingress
-	// rule may remain (ext_proc lives in the runner-pod decision-point).
-	if strings.Contains(np, "8443") {
-		t.Error("NetworkPolicy must not admit 8443 ingress: the central proctor no longer serves ext_proc")
+	// The central proctor now serves the escalation intake gRPC surface on
+	// 8443 (plus /healthz + /metrics on the same debug listener), so an
+	// explicit 8443 ingress rule is required. It is admitted from any source
+	// because the surface is deny-only until mTLS/audience verification
+	// lands (see the policy header); ext_proc itself still lives in the
+	// runner-pod decision-point, not here.
+	if !strings.Contains(np, "port: 8443") {
+		t.Error("NetworkPolicy must admit 8443 ingress for the escalation gRPC surface")
+	}
+	if !strings.Contains(np, "deny-only") && !strings.Contains(np, "DENY-ONLY") {
+		t.Error("NetworkPolicy 8443 ingress must be documented as safe only while the surface is deny-only")
 	}
 	// Egress must be limited: only DNS + API server ports, nothing broader.
 	egress := np[strings.Index(np, "  egress:"):]
@@ -313,8 +323,10 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"livenessProbe:",
 		"requests:",
 		"limits:",
-		// /healthz on :8080 is served by the central skeleton binary.
-		"containerPort: 8080",
+		// The proctor serves the escalation gRPC surface + /healthz + /metrics
+		// on the single debug listener :8443 (the settled escalation port).
+		"containerPort: 8443",
+		"--addr=:8443",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
@@ -327,10 +339,10 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	// token (see requireInClusterProjection).
 	requireInClusterProjection(t, dep, "proctor Deployment")
 	// Settled contract: the central proctor has no ext_proc port and no
-	// sidecar-audience flag (see TestSettledContractNoDrift for the
-	// assembled needle).
-	if strings.Contains(dep, "8443") || strings.Contains(dep, audienceFlag) {
-		t.Error("central proctor Deployment must not expose 8443 or pass the sidecar-audience flag: ext_proc is the decision-point role")
+	// sidecar-audience flag (ext_proc is the decision-point role). It does
+	// expose 8443 for the escalation gRPC surface (see above).
+	if strings.Contains(dep, audienceFlag) {
+		t.Error("central proctor Deployment must not pass the sidecar-audience flag: ext_proc is the decision-point role")
 	}
 
 	svc := mustRead(t, "deploy/proctor-service.yaml")

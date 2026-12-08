@@ -1,0 +1,164 @@
+package intake
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"strings"
+	"time"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+)
+
+// maxTTL mirrors the CRD's CEL cap on spec.ttl (168h). The schema is
+// best-effort; every write path re-validates so a bypassed admission can
+// never extend a grant past the documented maximum.
+const maxTTL = 168 * time.Hour
+
+// EscalationLabel marks EgressGrant CRs committed by escalation intake.
+// Reaper and admin tooling select on it; the label alone never affects
+// enforcement (see IsPending).
+const EscalationLabel = "agentrunner.dev/egress-escalation"
+
+// egressGrantGVR is the managed resource: egressgrants.egress.agentrunner.dev/v1alpha1.
+var egressGrantGVR = schema.GroupVersionResource{
+	Group:    "egress.agentrunner.dev",
+	Version:  "v1alpha1",
+	Resource: "egressgrants",
+}
+
+// Store is the minimal EgressGrant CR surface the intake server and the
+// admin approval path use. The Kubernetes API is the single source of truth
+// (no private proctor-side record store); a successful Create/Update *is*
+// the committed state, and notification is a separate outcome recorded
+// after it (commit-then-notify).
+type Store interface {
+	// Get returns the CR; a missing object yields an apierrors NotFound.
+	Get(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error)
+	// List returns CRs in namespace ("" = all namespaces) whose labels
+	// match labelSelector.
+	List(ctx context.Context, namespace, labelSelector string) ([]*unstructured.Unstructured, error)
+	// Create commits a new CR; an existing object yields apierrors
+	// AlreadyExists.
+	Create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error)
+	// Update commits changes to an existing CR.
+	Update(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error)
+	// Delete removes the CR.
+	Delete(ctx context.Context, namespace, name string) error
+}
+
+// dynamicStore implements Store over a client-go dynamic client.
+type dynamicStore struct{ dyn dynamic.Interface }
+
+// NewStore returns a Store backed by a dynamic client.
+func NewStore(dyn dynamic.Interface) Store { return dynamicStore{dyn: dyn} }
+
+func (s dynamicStore) Get(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error) {
+	u, err := s.dyn.Resource(egressGrantGVR).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return nil, err
+	}
+	return u, nil
+}
+
+func (s dynamicStore) List(ctx context.Context, namespace, labelSelector string) ([]*unstructured.Unstructured, error) {
+	l, err := s.dyn.Resource(egressGrantGVR).Namespace(namespace).List(ctx, metav1.ListOptions{LabelSelector: labelSelector})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*unstructured.Unstructured, 0, len(l.Items))
+	for i := range l.Items {
+		u := l.Items[i].DeepCopy()
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func (s dynamicStore) Create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return s.dyn.Resource(egressGrantGVR).Namespace(obj.GetNamespace()).Create(ctx, obj, metav1.CreateOptions{})
+}
+
+func (s dynamicStore) Update(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	return s.dyn.Resource(egressGrantGVR).Namespace(obj.GetNamespace()).Update(ctx, obj, metav1.UpdateOptions{})
+}
+
+func (s dynamicStore) Delete(ctx context.Context, namespace, name string) error {
+	return s.dyn.Resource(egressGrantGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+}
+
+// IsEscalation reports whether the CR carries the escalation-intake label.
+func IsEscalation(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	v, ok := u.GetLabels()[EscalationLabel]
+	return ok && v == "true"
+}
+
+// IsPending reports whether the CR is in the pending state.
+//
+// Pending-state convention (issue #16, documented in docs/ARCHITECTURE.md):
+// a pending escalation (or any unapproved grant draft) is an EgressGrant
+// whose spec.approvedBy is empty or absent. The enforcement plane never
+// allows from a pending CR (internal/grants refuses the conversion), so a
+// committed-but-unapproved escalation can never open egress. Approval
+// transitions the same CR by setting spec.approvedBy (plus TTL/hosts/
+// provenance); there is no second CRD and no status-based state.
+func IsPending(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	v, _, err := unstructured.NestedString(u.Object, "spec", "approvedBy")
+	return err == nil && strings.TrimSpace(v) == ""
+}
+
+// Expiry computes the CR's expiry (creationTimestamp + spec.ttl). ok is
+// false when the TTL or the creation timestamp is missing or unparseable —
+// callers treat that as "not decidable" and fail closed (skip, never allow).
+func Expiry(u *unstructured.Unstructured) (exp time.Time, ok bool) {
+	if u == nil {
+		return time.Time{}, false
+	}
+	ttlRaw, found, err := unstructured.NestedString(u.Object, "spec", "ttl")
+	if err != nil || !found || ttlRaw == "" {
+		return time.Time{}, false
+	}
+	ttl, err := time.ParseDuration(ttlRaw)
+	if err != nil || ttl <= 0 || ttl > maxTTL {
+		return time.Time{}, false
+	}
+	created := u.GetCreationTimestamp()
+	if created.IsZero() {
+		return time.Time{}, false
+	}
+	return created.Add(ttl), true
+}
+
+// Ref returns the canonical CR reference "namespace/name" used in
+// escalation references and approval provenance.
+func Ref(u *unstructured.Unstructured) string {
+	if u == nil {
+		return ""
+	}
+	return u.GetNamespace() + "/" + u.GetName()
+}
+
+// escalationCRName derives a deterministic CR name from the dedup key
+// {host, namespace, serviceAccount}: duplicate/rapid-fire Resolve calls for
+// the same tuple reuse one open CR instead of fanning out unbounded CRs.
+// The name is a DNS-1123 label (prefix + 16 hex chars of the SHA-256).
+func escalationCRName(host, namespace, serviceAccount string) string {
+	sum := sha256.Sum256([]byte(host + "\x00" + namespace + "\x00" + serviceAccount))
+	return "egress-esc-" + hex.EncodeToString(sum[:])[:16]
+}
+
+// notFound is a small helper so callers can branch on missing objects
+// without importing apierrors at every call site.
+func notFound(err error) bool { return apierrors.IsNotFound(err) }
+
+// alreadyExists is the counterpart of notFound for create races.
+func alreadyExists(err error) bool { return apierrors.IsAlreadyExists(err) }

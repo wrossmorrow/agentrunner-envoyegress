@@ -1,40 +1,222 @@
-// Command proctor is the central component (source of truth) for agentrunner
-// egress: it owns EgressGrant CR writes and escalation intake from decision
-// points. Both responsibilities are wired in later work items — see
-// docs/ARCHITECTURE.md. This skeleton serves the health endpoint only; there
-// is no gRPC server, CRD surface, or policy wiring yet.
+// Command proctor is the central component (source of truth) for
+// agentrunner egress (docs/ARCHITECTURE.md § Two roles):
+//
+//   - escalation intake: it serves the egress.v1.EgressService Resolve RPC
+//     the decision points call when they cannot decide. The initial answer
+//     policy is always deny + a recorded escalation reference: each call
+//     commits a pending EgressGrant CR first (the durable record — the
+//     Kubernetes API is the single source of truth), then records the log +
+//     metric notification as a separate outcome (commit-then-notify).
+//   - admin approval: `proctor approve` transitions a pending escalation CR
+//     to an approved grant through the validated write path (proctor.NewGrant
+//     invariants, mandatory TTL capped at 168h, provenance), commit-then-notify.
 //
 // The Envoy ext_proc server (the "decision-point" role) is a separate binary:
 // cmd/decision-point.
+//
+// Usage:
+//
+//	proctor [serve] [--addr :8443] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
+//	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
+//	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
+//
+// The serve listener is one small debug port serving the escalation gRPC
+// surface (h2c), GET /healthz, and GET /metrics (deploy/proctor-service.yaml
+// targets it on the settled escalation port 8443).
 package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/grants"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
+	"k8s.io/client-go/dynamic"
 )
+
+// stringList collects repeatable flags.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(v string) error {
+	*l = append(*l, v)
+	return nil
+}
 
 func main() {
 	logger := slog.Default()
-	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
-	flag.Parse()
+	args := flag.Args()
+	subcommand := "serve"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		subcommand = args[0]
+		args = args[1:]
+	}
 
-	addr, stop, err := healthz.Start(*healthAddr)
+	switch subcommand {
+	case "serve":
+		if err := serve(args, logger); err != nil {
+			logger.Error("proctor exited", "error", err)
+			os.Exit(1)
+		}
+	case "approve":
+		if err := approve(args, logger); err != nil {
+			logger.Error("approval failed", "error", err)
+			os.Exit(1)
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown subcommand %q; expected one of: serve, approve\n", subcommand)
+		os.Exit(2)
+	}
+}
+
+// serve runs the central proctor: the escalation intake gRPC server, the
+// /healthz + /metrics debug listener, and the pending-escalation reaper.
+func serve(args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	addr := fs.String("addr", ":8443", "address of the debug listener serving the escalation gRPC surface (h2c), GET /healthz, and GET /metrics")
+	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for EgressGrant CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
+	pendingTTL := fs.Duration("pending-ttl", intake.DefaultPendingTTL, "expiry-bounded TTL stamped on pending escalation CRs so unanswered escalations lapse (must be positive and <= 168h)")
+	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := grants.RestConfig(*kubeconfig)
 	if err != nil {
-		logger.Error("failed to bind health listener", "addr", *healthAddr, "error", err)
-		os.Exit(1)
+		return fmt.Errorf("kubernetes config: %w", err)
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("dynamic client: %w", err)
+	}
+
+	metrics := intake.NewMetrics(nil)
+	notifier := &intake.LogNotifier{Logger: logger, Metrics: metrics}
+	store := intake.NewStore(dyn)
+	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL))
+	srv.SetMetrics(metrics)
+
+	grpcServer := grpc.NewServer()
+	egressv1.RegisterEgressServiceServer(grpcServer, srv)
+
+	mux := healthz.Mux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+	mux.Handle("/", grpcServer) // gRPC over h2c; anything else falls through to gRPC's 404
+
+	// Decision points dial the escalation surface with insecure (h2c) gRPC,
+	// while /healthz and /metrics are plain HTTP/1.1. gRPC's ServeHTTP rides
+	// Go's standard HTTP/2 server, which a cleartext net/http listener does
+	// not enable by default; h2c.NewHandler accepts HTTP/2 prior-knowledge
+	// (gRPC) and passes HTTP/1.1 (health/metrics) through to the same mux.
+	handler := h2c.NewHandler(mux, &http2.Server{})
+
+	lnAddr, stop, err := healthz.StartWithHandler(*addr, handler)
+	if err != nil {
+		return fmt.Errorf("bind %s: %w", *addr, err)
 	}
 	defer stop()
-	logger.Info("proctor (central) skeleton starting", "health-addr", addr.String())
+	logger.Info("proctor (central) listening",
+		"addr", lnAddr.String(),
+		"pending_ttl", *pendingTTL,
+		"reap_interval", *reapInterval)
 
-	// Block until interrupted; the real wiring lands in later work items.
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+
+	// Periodic bookkeeping: lapsed pending escalations are reaped so the
+	// durable record does not accumulate dead CRs (ARCHITECTURE: central
+	// role owns "expiring stale escalations").
+	if *reapInterval > 0 {
+		go reapLoop(ctx, store, *reapInterval, logger)
+	}
+
 	<-ctx.Done()
-	logger.Info("proctor (central) skeleton shutting down")
+	logger.Info("proctor (central) shutting down")
+	grpcServer.GracefulStop()
+	return nil
+}
+
+// reapLoop deletes lapsed pending escalation CRs on a ticker until ctx ends.
+func reapLoop(ctx context.Context, store intake.Store, interval time.Duration, logger *slog.Logger) {
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			n, err := intake.ReapExpiredPending(ctx, store, time.Now(), logger)
+			if err != nil {
+				logger.Warn("escalation reap failed", "error", err.Error())
+				continue
+			}
+			if n > 0 {
+				logger.Info("reaped lapsed pending escalations", "count", n)
+			}
+		}
+	}
+}
+
+// approve runs the admin approval path: transition a pending escalation CR
+// to an approved grant (commit-then-notify).
+func approve(args []string, logger *slog.Logger) error {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	escalation := fs.String("escalation", "", "pending escalation CR reference <namespace>/<name> (required)")
+	ttl := fs.Duration("ttl", 0, "granted duration; required, positive, capped at 168h (the CRD's CEL maximum)")
+	approvedBy := fs.String("approved-by", "", "operator identity recorded as spec.approvedBy; required (provenance)")
+	var hosts, adminHosts stringList
+	fs.Var(&hosts, "host", "agent-justifiable host (repeatable; defaults to the escalation's hosts)")
+	fs.Var(&adminHosts, "admin-host", "admin-only host (repeatable; defaults to the escalation's admin-only list)")
+	source := fs.String("source", "", "approval reference (ticket/comment URL) recorded as the grant's ApprovalRef; defaults to the escalation CR's own reference")
+	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for the CR write; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	namespace, name, ok := strings.Cut(*escalation, "/")
+	if !ok || namespace == "" || name == "" {
+		return errors.New("--escalation must be <namespace>/<name>")
+	}
+
+	cfg, err := grants.RestConfig(*kubeconfig)
+	if err != nil {
+		return fmt.Errorf("kubernetes config: %w", err)
+	}
+	dyn, err := dynamic.NewForConfig(cfg)
+	if err != nil {
+		return fmt.Errorf("dynamic client: %w", err)
+	}
+
+	notifier := &intake.LogNotifier{Logger: logger, Metrics: intake.NewMetrics(nil)}
+	approver := intake.NewApprover(intake.NewStore(dyn), notifier, logger)
+	ref, err := approver.Approve(context.Background(), intake.ApproveRequest{
+		Namespace:  namespace,
+		Name:       name,
+		ApprovedBy: *approvedBy,
+		TTL:        *ttl,
+		Hosts:      hosts,
+		AdminHosts: adminHosts,
+		Source:     *source,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("approved %s\n", ref)
+	return nil
 }
