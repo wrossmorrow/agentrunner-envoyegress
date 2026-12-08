@@ -78,13 +78,10 @@ var ErrNotPending = errors.New("intake: CR is not a pending escalation")
 // lapsed escalation must be re-escalated, not approved retroactively.
 var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
 
-// ErrDeadGrant is returned when the requested TTL cannot produce a grant
-// that expires in the future: enforcement computes expiry as
-// metadata.creationTimestamp + spec.ttl (internal/grants.ConvertGrant), so
-// approving an escalation older than the requested TTL would commit a grant
-// that is already expired. Fail closed: tell the operator instead of
-// silently committing a dead grant.
-var ErrDeadGrant = errors.New("intake: grant would already be expired (creation time + TTL is in the past)")
+// ErrDeadGrant is retired (issue #47): enforcement now anchors the expiry
+// on spec.approvedAt (set in this same update), so an approved grant always
+// expires at approvalTime + TTL — a late approval of a short-TTL escalation
+// can never commit an already-expired grant.
 
 // Approve transitions the pending escalation CR to an approved grant.
 //
@@ -93,13 +90,16 @@ var ErrDeadGrant = errors.New("intake: grant would already be expired (creation 
 //     positive TTL <= 168h, pending + unexpired escalation CR, hosts through
 //     proctor.NewGrant (the same invariants the decision core enforces), and
 //     the CRD's agentJustifiable/adminOnly split preserved.
-//  2. Commit: update the CR's spec (ttl, hosts, state, approvedBy, source).
-//     spec.state flips to "approved" in the same update as approvedBy, so
-//     the CR is never observable as approved-state-without-approver or
-//     approver-without-approved-state (the CRD's CEL rules and the
-//     enforcement plane's state check both require the pair). The CR
-//     write IS the committed state. Commit failure returns an error and
-//     emits NO notification.
+//  2. Commit: update the CR's spec (ttl, hosts, state, approvedBy,
+//     approvedAt, source). spec.state flips to "approved", and the approval
+//     timestamp (spec.approvedAt, RFC3339) plus approvedBy land in the same
+//     update, so the CR is never observable as approved-state-without-
+//     approver or approver-without-approved-state (the CRD's CEL rules and
+//     the enforcement plane's state check both require the pair). spec.approvedAt
+//     anchors the TTL (issue #47): enforcement expires the grant at
+//     approvedAt + spec.ttl, so a grant approved long after its escalation
+//     still gets its full TTL. The CR write IS the committed state. Commit
+//     failure returns an error and emits NO notification.
 //  3. Notify: record the approval (log + counter) as a separate outcome.
 //     Notification failure is fail-open: it never rolls the commit back and
 //     never fails the approval.
@@ -145,14 +145,6 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 	}
 	if exp, ok := Expiry(obj); ok && !a.now().Before(exp) {
 		return "", fmt.Errorf("%w: %s lapsed at %v", ErrLapsed, Ref(obj), exp)
-	}
-	// Enforcement expires the approved grant at creationTimestamp + spec.ttl,
-	// so the effective window is creationTime + req.TTL, not approvalTime +
-	// req.TTL. An escalation older than the requested TTL would commit an
-	// already-expired grant — refuse so the operator is told (a longer TTL or
-	// a re-escalation) instead of silently approving a dead grant.
-	if created := obj.GetCreationTimestamp(); !created.IsZero() && !a.now().Before(created.Time.Add(req.TTL)) {
-		return "", fmt.Errorf("%w: %s (created at %v, requested TTL %v)", ErrDeadGrant, Ref(obj), created.Time, req.TTL)
 	}
 
 	// Hosts: override or carry through; preserve the CRD split.
@@ -204,6 +196,12 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 	// (read at the pre-check above), so a concurrent mutation makes the
 	// commit fail with a conflict instead of clobbering it.
 	if err := unstructured.SetNestedField(obj.Object, "approved", "spec", "state"); err != nil {
+		return "", err
+	}
+	// The approval timestamp (issue #47): stamped in this same RV-guarded
+	// update, so the grant's expiry (approvedAt + spec.ttl) is anchored at
+	// the approval moment and is immutable afterwards (CRD CEL rule).
+	if err := unstructured.SetNestedField(obj.Object, a.now().UTC().Format(time.RFC3339), "spec", "approvedAt"); err != nil {
 		return "", err
 	}
 	if err := unstructured.SetNestedField(obj.Object, source, "spec", "source"); err != nil {

@@ -58,6 +58,15 @@ import (
 // never extend a grant past the documented maximum.
 const maxTTL = 168 * time.Hour
 
+// approvedAtMaxSkew bounds how far spec.approvedAt may lead the local
+// clock. approvedAt is client-writable and the CEL transition rules only
+// guard updates (not creates), so a hand-committed CR can carry a
+// far-future approvedAt that would push the expiry (approvedAt + TTL)
+// arbitrarily far out and silently void the maxTTL cap. Back-dating is
+// harmless (the grant is instantly expired); only forward-dating beyond
+// this small clock-skew allowance is rejected (fail closed).
+const approvedAtMaxSkew = 10 * time.Minute
+
 // egressGrantGVR is the watched resource: egressgrants.egress.agentrunner.dev/v1alpha1.
 var egressGrantGVR = schema.GroupVersionResource{
 	Group:    "egress.agentrunner.dev",
@@ -118,8 +127,9 @@ func (s *Source) ListGrants() ([]proctor.EgressGrant, error) {
 // ConvertGrant converts an EgressGrant CR (unstructured, as held by the
 // dynamic informer) into a validated proctor.EgressGrant. It is fail
 // closed: any missing or malformed field — no hosts, missing or
-// unparseable TTL, TTL over the 168h cap, missing creationTimestamp (the
-// expiry is creationTimestamp + TTL), an invalid host pattern, a
+// unparseable TTL, TTL over the 168h cap, missing creationTimestamp or
+// unparseable spec.approvedAt (the expiry anchors on approvedAt when
+// present, creationTimestamp otherwise), an invalid host pattern, a
 // spec.state that is not explicitly "approved", or a missing
 // spec.approvedBy — is an error and the caller must skip the object.
 //
@@ -168,6 +178,10 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 	requestedBy, _, _ := unstructured.NestedString(u.Object, "spec", "requestedBy")
 	approvedBy, _, _ := unstructured.NestedString(u.Object, "spec", "approvedBy")
 	approvalRef, _, _ := unstructured.NestedString(u.Object, "spec", "source")
+	approvedAtRaw, approvedAtFound, aaErr := unstructured.NestedString(u.Object, "spec", "approvedAt")
+	if aaErr != nil {
+		return proctor.EgressGrant{}, fmt.Errorf("grants: spec.approvedAt: %w", aaErr)
+	}
 
 	// Approval state machine (issue #46): enforcement honors only a CR whose
 	// spec.state is explicitly "approved". Absent (the CRD default is
@@ -192,6 +206,26 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 		return proctor.EgressGrant{}, errors.New("grants: spec.approvedBy missing: pending or unapproved CR; enforcement requires an approver")
 	}
 
+	// TTL anchor (issue #47): approved CRs carry spec.approvedAt (an
+	// immutable RFC3339 timestamp), and the expiry is approvedAt + TTL — a
+	// grant approved long after its escalation still gets its full TTL from
+	// the approval moment. Version-compat window: an approved CR predating
+	// the field has no approvedAt, so the expiry falls back to
+	// creationTimestamp + TTL (the pre-#47 behavior) rather than refusing a
+	// legacy CR that was enforceable under the old schema. An
+	// unparseable approvedAt is a malformed CR: skip it, never fall back.
+	anchor := created.Time
+	if approvedAtFound && strings.TrimSpace(approvedAtRaw) != "" {
+		parsed, err := time.Parse(time.RFC3339, approvedAtRaw)
+		if err != nil {
+			return proctor.EgressGrant{}, fmt.Errorf("grants: spec.approvedAt %q is not an RFC3339 timestamp: %w", approvedAtRaw, err)
+		}
+		if limit := time.Now().Add(approvedAtMaxSkew); parsed.After(limit) {
+			return proctor.EgressGrant{}, fmt.Errorf("grants: spec.approvedAt %q is more than %v in the future: refusing an unbounded expiry anchor (clock skew only)", approvedAtRaw, approvedAtMaxSkew)
+		}
+		anchor = parsed
+	}
+
 	ns := strings.TrimSpace(u.GetNamespace())
 	if ns == "" {
 		return proctor.EgressGrant{}, errors.New("grants: metadata.namespace missing; a grant cannot widen to all namespaces")
@@ -201,7 +235,7 @@ func ConvertGrant(u *unstructured.Unstructured) (proctor.EgressGrant, error) {
 		Hosts:          hosts,
 		Namespace:      ns,
 		ServiceAccount: serviceAccount,
-		ExpiresAt:      created.Add(ttl),
+		ExpiresAt:      anchor.Add(ttl),
 		Justification:  justification,
 		RequestedBy:    requestedBy,
 		ApprovedBy:     approvedBy,

@@ -69,6 +69,10 @@ func TestApproveTransitionsPendingToApproved(t *testing.T) {
 		if lu.GetResourceVersion() == "" {
 			t.Error("the update must carry the observed resourceVersion (RV-guarded commit)")
 		}
+		luApprovedAt, _, _ := unstructured.NestedString(lu.Object, "spec", "approvedAt")
+		if luApprovedAt == "" {
+			t.Error("the approval update must stamp spec.approvedAt in the same write (issue #47)")
+		}
 	}
 	source, _, _ := unstructured.NestedString(obj.Object, "spec", "source")
 	if source != "agents/"+name {
@@ -96,10 +100,17 @@ func TestApproveTransitionsPendingToApproved(t *testing.T) {
 	if g.ApprovedBy != "admin-1" || g.RequestedBy != "agents/builder" {
 		t.Errorf("provenance = %+v", g)
 	}
-	// Expiry = creationTimestamp + new TTL, within the 168h cap.
-	wantExp := base.Add(4 * time.Hour)
+	// Expiry = approvedAt (the approval moment) + new TTL, within the 168h
+	// cap (issue #47: TTL is anchored on spec.approvedAt, not the
+	// creationTimestamp).
+	wantExp := base.Add(time.Hour).Add(4 * time.Hour)
 	if !g.ExpiresAt.Equal(wantExp) {
 		t.Errorf("ExpiresAt = %v, want %v", g.ExpiresAt, wantExp)
+	}
+	// The approval stamps spec.approvedAt in the same update.
+	approvedAtRaw, _, _ := unstructured.NestedString(obj.Object, "spec", "approvedAt")
+	if approvedAtRaw != base.Add(time.Hour).Format(time.RFC3339) {
+		t.Errorf("approvedAt = %q, want %q", approvedAtRaw, base.Add(time.Hour).Format(time.RFC3339))
 	}
 
 	// Notification recorded after the commit.
@@ -115,39 +126,37 @@ func TestApproveTransitionsPendingToApproved(t *testing.T) {
 	}
 }
 
-// Approving an escalation whose age exceeds the requested TTL would commit a
-// grant that enforcement (expiry = creationTimestamp + spec.ttl) considers
-// already expired: refuse with ErrDeadGrant instead of silently committing a
-// dead grant.
-func TestApproveRefusesDeadGrant(t *testing.T) {
+// Issue #47: the TTL is anchored on spec.approvedAt, so a late approval of
+// a short-TTL grant is legitimate — a grant approved 20m (or longer) after
+// its escalation still gets its full requested TTL from the approval moment,
+// instead of being refused with the retired ErrDeadGrant check.
+func TestApproveLateApprovalGetsFullTTL(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store := newFakeStore()
-	// Pending CR created at base (TTL 24h — not lapsed); "now" is base+2h.
+	// Pending CR created at base with a long requested TTL (not lapsed);
+	// the operator approves 20m later with a short 15m TTL. Under the old
+	// creationTimestamp anchor this would have committed an already-expired
+	// grant; approvedAt anchoring gives it the full 15m from approval.
 	store.seed(pendingCR("agents", "e1", "pypi.org", "24h", metav1.NewTime(base)))
 	notifier := &fakeNotifier{}
-	approver := NewApprover(store, notifier, nil, WithApproverClock(func() time.Time { return base.Add(2 * time.Hour) }))
+	now := base.Add(20 * time.Minute)
+	approver := NewApprover(store, notifier, nil, WithApproverClock(func() time.Time { return now }))
 
-	// Requested TTL 1h < escalation age 2h => creation + TTL is in the past.
-	_, err := approver.Approve(context.Background(), ApproveRequest{
-		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: time.Hour,
-	})
-	if !errors.Is(err, ErrDeadGrant) {
-		t.Fatalf("err = %v, want ErrDeadGrant", err)
-	}
-	// The CR is untouched (still pending) and nothing was notified.
-	obj, _ := store.Get(context.Background(), "agents", "e1")
-	if !IsPending(obj) {
-		t.Fatal("a refused approval must leave the CR pending")
-	}
-	if len(notifier.approvals) != 0 {
-		t.Fatalf("a refused approval must emit no notification, got %+v", notifier.approvals)
-	}
-
-	// A TTL longer than the escalation age commits (expiry in the future).
 	if _, err := approver.Approve(context.Background(), ApproveRequest{
-		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: 4 * time.Hour,
+		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: 15 * time.Minute,
 	}); err != nil {
-		t.Fatalf("Approve with TTL > escalation age: %v", err)
+		t.Fatalf("late approval of a short-TTL grant must commit: %v", err)
+	}
+	obj, _ := store.Get(context.Background(), "agents", "e1")
+	g, err := grants.ConvertGrant(obj)
+	if err != nil {
+		t.Fatalf("approved CR must convert: %v", err)
+	}
+	if want := now.Add(15 * time.Minute); !g.ExpiresAt.Equal(want) {
+		t.Errorf("ExpiresAt = %v, want %v (approvedAt + TTL)", g.ExpiresAt, want)
+	}
+	if len(notifier.approvals) != 1 {
+		t.Errorf("expected 1 approval notification, got %+v", notifier.approvals)
 	}
 }
 

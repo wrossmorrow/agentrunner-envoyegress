@@ -182,6 +182,27 @@ func TestConvertGrantMalformed(t *testing.T) {
 			spec["approvedBy"] = "   "
 			return spec
 		}()), "2026-01-01T00:00:00Z")},
+		// approvedAt (issue #47): a malformed approval timestamp is a
+		// malformed CR — skip it, never silently fall back to creationTimestamp.
+		{"approvedAt not RFC3339", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", func() map[string]any {
+			spec := validSpec()
+			spec["approvedAt"] = "yesterday-ish"
+			return spec
+		}()), "2026-01-01T00:00:00Z")},
+		{"approvedAt mistyped", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", func() map[string]any {
+			spec := validSpec()
+			spec["approvedAt"] = 42
+			return spec
+		}()), "2026-01-01T00:00:00Z")},
+		// approvedAt is client-writable and CEL guards only updates, so a
+		// far-future approvedAt (hand-committed CR) would push the expiry
+		// out indefinitely and void the TTL cap. Only small clock-skew
+		// forward-dating is tolerated; reject anything beyond it.
+		{"approvedAt far future", withCreated(grantCR("agents", "g", "2026-01-01T00:00:00Z", func() map[string]any {
+			spec := validSpec()
+			spec["approvedAt"] = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+			return spec
+		}()), "2026-01-01T00:00:00Z")},
 		{"missing namespace", withCreated(grantCR("", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 		{"blank namespace", withCreated(grantCR("   ", "g", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")},
 	}
@@ -196,7 +217,9 @@ func TestConvertGrantMalformed(t *testing.T) {
 
 // TestConvertGrantApprovedConverts: an explicitly approved CR (state
 // "approved" + approvedBy) converts — the state gate admits exactly the
-// approved pair, nothing else.
+// approved pair, nothing else. The CR predates spec.approvedAt, so the
+// expiry falls back to creationTimestamp + TTL (the documented
+// version-compat window for legacy approved CRs).
 func TestConvertGrantApprovedConverts(t *testing.T) {
 	obj := withCreated(grantCR("agents", "g1", "2026-01-01T00:00:00Z", validSpec()), "2026-01-01T00:00:00Z")
 	g, err := ConvertGrant(obj)
@@ -205,6 +228,27 @@ func TestConvertGrantApprovedConverts(t *testing.T) {
 	}
 	if g.ApprovedBy != "admin-1" {
 		t.Errorf("ApprovedBy = %q, want admin-1", g.ApprovedBy)
+	}
+	if want := time.Date(2026, 1, 1, 0, 15, 0, 0, time.UTC); !g.ExpiresAt.Equal(want) {
+		t.Errorf("legacy CR without approvedAt must fall back to creationTimestamp + TTL: ExpiresAt = %v, want %v", g.ExpiresAt, want)
+	}
+}
+
+// TestConvertGrantApprovedAtAnchor (issue #47): an approved CR carrying
+// spec.approvedAt anchors its expiry at approvedAt + TTL — a grant approved
+// long after its escalation still gets its full TTL from the approval
+// moment, not the creationTimestamp.
+func TestConvertGrantApprovedAtAnchor(t *testing.T) {
+	spec := validSpec()
+	spec["approvedAt"] = "2026-01-01T00:20:00Z" // approved 20m after creation
+	obj := withCreated(grantCR("agents", "g1", "2026-01-01T00:00:00Z", spec), "2026-01-01T00:00:00Z")
+	g, err := ConvertGrant(obj)
+	if err != nil {
+		t.Fatalf("ConvertGrant: %v", err)
+	}
+	want := time.Date(2026, 1, 1, 0, 35, 0, 0, time.UTC) // approvedAt + 15m TTL
+	if !g.ExpiresAt.Equal(want) {
+		t.Errorf("ExpiresAt = %v, want %v (approvedAt + TTL)", g.ExpiresAt, want)
 	}
 }
 
