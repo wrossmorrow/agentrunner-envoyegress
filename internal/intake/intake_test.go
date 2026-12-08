@@ -239,6 +239,103 @@ func TestResolveDeniedDoesNotRecommit(t *testing.T) {
 	}
 }
 
+// Race window on the reap path: an operator's pending->denied transition
+// lands between commitEscalation's read and its guarded reap delete. The RV
+// precondition fails (conflict); the stale-state fallback must re-check the
+// CR and report a denied hit — not a reused/recorded escalation.
+func TestResolveConcurrentDenialDuringReapReportsDenied(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := escalationCRName("pypi.org", "agents", "builder")
+	store.seed(pendingCR("agents", name, "pypi.org", "1h", metav1.NewTime(base)))
+
+	// Simulate the race: the denial commits after the read but before the
+	// guarded delete executes.
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "denied", "spec", "state"); err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent denial: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour) // the 1h window lapsed: the reap path runs
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != "agents/"+name {
+		t.Errorf("ref = %q, want the denied CR", resp.GetEscalationRef())
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation agents/"+name+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance (not 'recorded; retry')", resp.GetGuidance())
+	}
+	if store.deletes != 0 || store.creates != 0 {
+		t.Fatalf("a concurrent denial must not be reaped or re-committed: creates=%d deletes=%d", store.creates, store.deletes)
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
+// denyOnCreateStore injects a denied CR right before the first Create: the
+// caller's initial read saw no CR, but by commit time an operator (or a
+// pre-created record) has denied the tuple, so the Create loses the race
+// with the denied CR as the winner.
+type denyOnCreateStore struct {
+	*fakeStore
+	denied *unstructured.Unstructured
+	once   sync.Once
+}
+
+func (d *denyOnCreateStore) Create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+	d.once.Do(func() { d.seed(d.denied) })
+	return d.fakeStore.Create(ctx, obj)
+}
+
+// Race window on the create path: the winning CR of the create race is a
+// terminal denied CR (e.g. the operator pre-created the tuple's denial
+// while this Resolve was in flight). The alreadyExists fallback must
+// report a denied hit, not a reused/recorded escalation.
+func TestResolveCreateRaceWithDeniedWinnerReportsDenied(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	name := escalationCRName("pypi.org", "agents", "builder")
+	inner := newFakeStore()
+	store := &denyOnCreateStore{fakeStore: inner, denied: deniedCR("agents", name, "pypi.org", "1h", metav1.NewTime(base))}
+
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil)
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("must deny")
+	}
+	if resp.GetEscalationRef() != "agents/"+name {
+		t.Errorf("ref = %q, want the denied CR", resp.GetEscalationRef())
+	}
+	if !strings.HasPrefix(resp.GetGuidance(), "escalation agents/"+name+" was denied") {
+		t.Errorf("guidance = %q, want the denial guidance (not 'recorded; retry')", resp.GetGuidance())
+	}
+	if inner.count() != 1 {
+		t.Fatalf("the denied winner must stand, got %d CRs", inner.count())
+	}
+	if len(notifier.escalations) != 0 {
+		t.Fatalf("a denied hit commits nothing and must notify nothing, got %+v", notifier.escalations)
+	}
+}
+
 // The reaper spares terminal denied CRs: their TTL windows may pass, but a
 // denial is a deliberate record, not garbage (reaping it would let a denied
 // tuple silently re-open, issue #48).

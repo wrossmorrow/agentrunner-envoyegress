@@ -449,6 +449,14 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 					slog.String("ref", Ref(existing)))
 				if derr := s.store.DeleteIfUnchanged(ctx, existing.GetNamespace(), existing.GetName(), existing.GetResourceVersion()); derr != nil && !notFound(derr) {
 					if conflict(derr) {
+						// The RV precondition failed: the CR changed concurrently
+						// (e.g. an operator transitioned it pending->denied
+						// between the read above and this delete). Re-fetch so a
+						// terminal denial landing in the race window is reported
+						// as a denied hit, never as a normal reused escalation.
+						if cur, gerr := s.store.Get(ctx, existing.GetNamespace(), existing.GetName()); gerr == nil && IsDenied(cur) {
+							return Ref(cur), OutcomeDenied, nil
+						}
 						return Ref(existing), OutcomeReused, nil
 					}
 					return "", "", fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
@@ -469,8 +477,14 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 	if _, cerr := s.store.Create(ctx, obj); cerr != nil {
 		if alreadyExists(cerr) {
 			// Lost a create race for the same deterministic name: reuse the
-			// winner's CR rather than fanning out.
+			// winner's CR rather than fanning out. Re-check its state: if the
+			// winner is a terminal denied CR (e.g. an operator denied the
+			// tuple while this commit was in flight), report a denied hit —
+			// not a reused/recorded escalation (issue #48 invariant).
 			if got, rerr := s.store.Get(ctx, req.GetNamespace(), name); rerr == nil {
+				if IsDenied(got) {
+					return Ref(got), OutcomeDenied, nil
+				}
 				return Ref(got), OutcomeReused, nil
 			}
 		}
