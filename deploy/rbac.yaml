@@ -1,12 +1,22 @@
-# RBAC for agentrunner-envoyegress. The two trust domains stay disjoint:
+# RBAC for agentrunner-envoyegress. Role split per docs/ARCHITECTURE.md —
+# the three trust domains stay disjoint:
 #
-#   - Proctor enforcement plane (SA "proctor"): read-only on EgressGrants
-#     (get/list/watch) plus create on tokenreviews for authenticating Envoy
-#     sidecar callers. No CR write verbs, nothing else.
+#   - Central proctor (SA "proctor"): the grant writer. Full CRUD on
+#     EgressGrants plus status writes (the admin write path validates
+#     invariants and writes CRs; the Kubernetes API is the single source of
+#     truth — no private grant store). Cluster-scoped because grants must be
+#     writable in runner namespaces, which are unknown at manifest time.
+#   - Decision-point (SA "decision-point"): the enforcement plane, running
+#     as a sidecar in runner pods. Namespaced read-only get/list/watch on
+#     EgressGrants — its local decision cache is fed by watching grants; a
+#     stale cache can only produce denials (fail closed). No write verbs, no
+#     TokenReview (nothing in code does TokenReview today; caller identity
+#     comes from the pod's own ServiceAccount, and tokenreviews create is
+#     re-added only with the escalation identity threat model).
 #   - Admin write path (SA "egress-admin"): create/update/patch on
-#     EgressGrants only. No watch/list on runtime config, no pod access. This
-#     ClusterRoleBinding is explicitly NOT granted to the proctor SA, and the
-#     proctor ClusterRole carries no CR write verbs.
+#     EgressGrants only. No watch/list on runtime config, no pod access.
+#     This ClusterRoleBinding is explicitly NOT granted to the proctor or
+#     decision-point SAs.
 #
 # Why the admin write path is cluster-scoped: an EgressGrant authorizes the
 # namespace its object lives in (spec has no namespace field; the core
@@ -29,7 +39,7 @@ metadata:
   labels:
     agentrunner.dev/egress: control-plane
 ---
-# Enforcement plane: the proctor Deployment runs as this SA.
+# Central proctor: grant writer (admin path validates, then writes CRs).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -39,6 +49,8 @@ metadata:
     app.kubernetes.io/name: agentrunner-envoyegress
     app.kubernetes.io/component: proctor
 ---
+# Cluster-scoped on purpose: the proctor writes grants in runner namespaces
+# (unknown at manifest time). Full CRUD + status writes on egressgrants.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -46,16 +58,15 @@ metadata:
   labels:
     app.kubernetes.io/name: agentrunner-envoyegress
 rules:
-  # Grant watch for the in-memory decision cache. Stale cache can only cause
-  # denials (fail closed); the proctor never writes grants.
+  # Grant writes (CRUD) — the admin write path validates invariants and
+  # writes the CR only; the API server is the single source of truth.
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants"]
-    verbs: ["get", "list", "watch"]
-  # Caller authentication: TokenReview of projected Envoy sidecar tokens
-  # (audience: agentrunner-envoyegress). Verification errors fail closed.
-  - apiGroups: ["authentication.k8s.io"]
-    resources: ["tokenreviews"]
-    verbs: ["create"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  # Status writes for grant lifecycle observation.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants/status"]
+    verbs: ["get", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -72,8 +83,56 @@ subjects:
     name: proctor
     namespace: agentrunner-egress
 ---
+# Decision-point: enforcement plane, runs as a sidecar in runner pods.
+# Namespaced read-only on egressgrants. This Role/RoleBinding in
+# agentrunner-egress is the reference shape; the agentrunner envoyEgress
+# render (session C) must replicate the ServiceAccount + Role + RoleBinding
+# into each runner namespace the decision-point is injected into — a grant
+# only authorizes the namespace its object lives in.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: decision-point
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentrunner-envoyegress-decision-point
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+rules:
+  # Grant watch for the local decision cache. Read-only: a stale cache can
+  # only cause denials (fail closed); the decision-point never writes grants.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentrunner-envoyegress-decision-point
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentrunner-envoyegress-decision-point
+subjects:
+  - kind: ServiceAccount
+    name: decision-point
+    namespace: agentrunner-egress
+---
 # Admin write path: separate SA, separate credentials. Bind only to human or
-# automation identities that hold admin credentials; never to "proctor".
+# automation identities that hold admin credentials; never to "proctor" or
+# "decision-point".
 apiVersion: v1
 kind: ServiceAccount
 metadata:

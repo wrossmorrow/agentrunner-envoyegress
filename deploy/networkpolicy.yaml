@@ -1,19 +1,18 @@
-# NetworkPolicy for the proctor. Defense in depth around caller identity:
+# NetworkPolicy for the central proctor (cmd/proctor). The proctor no longer
+# serves ext_proc (that is the per-runner decision-point sidecar), so this
+# policy admits no ingress at all — the pod is selected by the policy and
+# ingress defaults to deny (policyTypes keeps Ingress explicit).
 #
-#   - Ingress: only pods labeled agentrunner.dev/role=envoy-sidecar in runner
-#     namespaces labeled agentrunner.dev/egress=enabled may reach the ext_proc
-#     port (50051). Label the runner namespaces/namespace with
-#     agentrunner.dev/egress=enabled when the agentrunner envoyEgress render
-#     enables the envoy backend.
-#   - Request authentication is NOT the NetworkPolicy: Envoy sidecars present
-#     projected ServiceAccount tokens with audience "agentrunner-envoyegress",
-#     and the proctor verifies them via TokenReview. TokenReview errors fail
-#     closed (deny); the NetworkPolicy only narrows who may even try.
-#   - Egress: DNS plus the Kubernetes API server only (grant watch +
-#     TokenReview). The API server ipBlock below is an UNROUTABLE
-#     documentation placeholder (192.0.2.1/32, RFC 5737 TEST-NET-1): applied
-#     unedited it fails closed — the proctor can reach nothing on the API
-#     server and denies everything. You MUST set it to your cluster's actual
+#   - Decision-point ingress does NOT belong here: the decision-point runs
+#     inside runner pods, so its ingress policy (Envoy -> sidecar on the
+#     runner pod network) is emitted by the agentrunner envoyEgress render
+#     (session C) in each runner namespace, and its API egress (grant watch)
+#     gets a matching per-namespace NetworkPolicy there.
+#   - Egress: DNS plus the Kubernetes API server only (grant writes). The
+#     API server ipBlock below is an UNROUTABLE documentation placeholder
+#     (192.0.2.1/32, RFC 5737 TEST-NET-1): applied unedited it fails closed —
+#     the proctor can reach nothing on the API server and grant writes fail
+#     (deny by absence). You MUST set it to your cluster's actual
 #     control-plane/API load-balancer CIDR before applying (see README.md).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -29,17 +28,10 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  ingress:
-    - ports:
-        - protocol: TCP
-          port: 50051
-      from:
-        - namespaceSelector:
-            matchLabels:
-              agentrunner.dev/egress: enabled
-          podSelector:
-            matchLabels:
-              agentrunner.dev/role: envoy-sidecar
+  # No ingress rules: the central proctor serves no pod-facing port (the
+  # skeleton only serves /healthz for kubelet probes; the future escalation
+  # gRPC surface, when it lands, gets its own explicit rule). Decision-point
+  # ingress belongs in runner namespaces (agentrunner render).
   egress:
     # DNS (kube-dns / CoreDNS pods in kube-system).
     - ports:
@@ -54,7 +46,7 @@ spec:
           podSelector:
             matchLabels:
               k8s-app: kube-dns
-    # Kubernetes API server: EgressGrant watch + TokenReview.
+    # Kubernetes API server: EgressGrant writes (grant writer).
     # TODO(cluster-ops): REQUIRED — set this to the actual API server CIDR
     # before applying. The shipped value is an unroutable documentation
     # placeholder (192.0.2.1/32, RFC 5737) so an unedited apply fails closed

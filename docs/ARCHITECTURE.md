@@ -34,12 +34,14 @@ system, not a binary.
 > Migration note: the rename landed — the ext_proc server now lives in
 > `cmd/decision-point` (flags and behavior unchanged, plus a `--health-addr`
 > `/healthz` listener), and `cmd/proctor` is now the minimal **central**
-> skeleton described above (health listener only for now). Still open:
-> the `deploy/` manifests must be updated to match; they currently describe
-> the *central* proctor but launch the ext_proc binary with flags it does not
-> implement (`--audience`) and disagree with the Envoy bootstrap on the
-> ext_proc port (8443 vs 50051). Fixing that drift is a follow-up task and
-> should settle one contract.
+> skeleton described above. The `deploy/` manifests have since been settled
+> (issue #12): the proctor Deployment/Service describe the central skeleton
+> (no ext_proc port, no sidecar-audience flag), `deploy/decision-point.yaml`
+> is the reference sidecar shape, RBAC splits the decision-point (read-only)
+> from the grant writer (proctor), and the Envoy bootstrap targets the local
+> decision-point sidecar on 8443 — one contract: ext_proc/escalation port
+> **8443**, no `--audience` flag, `/healthz` on `:8080` served by both
+> binaries.
 
 ## Config delivery
 

@@ -1,28 +1,31 @@
 # Envoy bootstrap ConfigMap template for agentrunner egress enforcement.
 #
-# Enforcement layer: the ext_proc filter below calls cmd/decision-point,
-# which evaluates the static allowlist and returns a structured 403 on deny.
+# Enforcement layer: the ext_proc filter below calls cmd/decision-point
+# (the per-runner sidecar), which evaluates the static allowlist and returns
+# a structured 403 on deny. The central proctor (cmd/proctor) owns grant
+# writes and escalation intake — it is NOT on this request path.
 #
 # Fail-closed mapping: Envoy's `failure_mode_allow: false` is the spelling of
 # "failure_mode_deny: true" — on processor timeout or stream error Envoy
-# returns 504 rather than passing traffic through. This matches the proctor's
-# SDK-side `AbortOnProcessorFailure: true` (see internal/proctor).
+# returns 504 rather than passing traffic through. This matches the
+# decision-point's SDK-side `AbortOnProcessorFailure: true` (see
+# internal/proctor).
 #
 # SNI passthrough chain: TLS traffic also passes through the static
 # SNI-matcher filter chain below (pure passthrough; this template carries no
 # certificate, so TLS is not terminated and ext_proc cannot inspect TLS
 # bytes). This is NOT a security boundary against a hostile or compromised
 # agent: SNI is client-asserted, so a determined workload can claim any
-# allowlisted name. It filters accidental misrouting at most; the proctor is
-# the only enforcement layer, but even it is advisory against a hostile
-# client — the allowlist check uses the client-asserted :authority/Host and
-# the connection destination is never bound to the checked name (see the
-# cleartext-chain note below). The SNI list must
-# mirror the proctor's --allow list, apex entries included: policy wildcards
-# (*.example.com) also match the apex, but Envoy's server_names wildcard
-# does not, so each wildcard needs an explicit apex entry. TLS termination
-# (terminate here, then run ext_proc on the cleartext) lands with a later
-# milestone and needs a certificate source.
+# allowlisted name. It filters accidental misrouting at most; the
+# decision-point is the only enforcement layer, but even it is advisory
+# against a hostile client — the allowlist check uses the client-asserted
+# :authority/Host and the connection destination is never bound to the
+# checked name (see the cleartext-chain note below). The SNI list must
+# mirror the decision-point's --allow list, apex entries included: policy
+# wildcards (*.example.com) also match the apex, but Envoy's server_names
+# wildcard does not, so each wildcard needs an explicit apex entry. TLS
+# termination (terminate here, then run ext_proc on the cleartext) lands
+# with a later milestone and needs a certificate source.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -32,18 +35,26 @@ data:
     # Static xDS-less bootstrap template rendered by agentrunner.
     static_resources:
       clusters:
-        - name: proctor
-          type: STRICT_DNS
+        # The decision-point runs as a local sidecar in the same runner pod,
+        # so ext_proc targets the loopback address on the settled port 8443
+        # (same contract as deploy/decision-point.yaml and
+        # deploy/proctor-service.yaml). STATIC, not STRICT_DNS: the endpoint
+        # is the fixed loopback literal 127.0.0.1 in load_assignment below,
+        # so there is no DNS name to resolve and no re-resolution to fail —
+        # a DNS-backed cluster could drop all hosts on a resolver hiccup and
+        # 504 every ext_proc call (fail-closed, but on a healthy sidecar).
+        - name: decision-point
+          type: STATIC
           connect_timeout: 1s
           load_assignment:
-            cluster_name: proctor
+            cluster_name: decision-point
             endpoints:
               - lb_endpoints:
                   - endpoint:
                       address:
                         socket_address:
-                          address: proctor.agents.svc.cluster.local
-                          port_value: 50051
+                          address: 127.0.0.1
+                          port_value: 8443
         - name: passthrough
           type: ORIGINAL_DST
           connect_timeout: 5s
@@ -58,7 +69,7 @@ data:
           listener_filters:
             - name: envoy.filters.listener.tls_inspector
           filter_chains:
-            # Static SNI-matcher chain (kept in sync with the proctor
+            # Static SNI-matcher chain (kept in sync with the decision-point
             # --allow list; see header notes: mirrors policy semantics
             # including the apex-inclusive wildcard expansion, and is only
             # an honest-client filter, not a hostile-agent boundary). A
@@ -73,8 +84,7 @@ data:
             - filter_chain_match:
                 server_names:
                   - pypi.org
-                  - internal.example.com
-                  - "*.internal.example.com"
+                  - registry.npmjs.org
               filters:
                 - name: envoy.filters.network.tcp_proxy
                   typed_config:
@@ -105,7 +115,7 @@ data:
                           "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProc
                           grpc_service:
                             envoy_grpc:
-                              cluster_name: proctor
+                              cluster_name: decision-point
                             timeout: 5s
                           # request-headers enforcement only (this milestone);
                           # body/trailer modes are NONE.
@@ -118,11 +128,11 @@ data:
                             request_trailer_mode: NONE
                             response_trailer_mode: NONE
                           # failure_mode_allow: false == failure_mode_deny:
-                          # true: a proctor outage fails the request closed
-                          # (504), never silently allows it.
+                          # true: a decision-point outage fails the request
+                          # closed (504), never silently allows it.
                           failure_mode_allow: false
                           # Accept the `egress` dynamic-metadata namespace the
-                          # proctor emits (caller identity) so it is not
+                          # decision-point emits (caller identity) so it is not
                           # dropped before reaching access logs.
                           metadata_options:
                             receiving_namespaces:

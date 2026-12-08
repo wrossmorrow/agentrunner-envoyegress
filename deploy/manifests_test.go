@@ -1,5 +1,5 @@
 // Smoke tests for the deployment manifests in this directory, the CRD under
-// ../config/crd, and the image Dockerfile under ../images/proctor.
+// ../config/crd, and the image Dockerfiles under ../images.
 //
 // These are dependency-free structural checks (stdlib only) guarding the
 // invariants that CI cannot see otherwise:
@@ -7,24 +7,31 @@
 //   - the CRD requires TTL + provenance at schema level and splits hosts into
 //     agent-justifiable vs admin-only lists (the Go core re-validates TTL on
 //     read regardless; enforcement is fail-closed),
-//   - the RBAC keeps the two trust domains disjoint: the enforcement SA gets
-//     read-only grant access + TokenReview create and no CR write verbs; the
-//     admin ClusterRole gets create/update/patch only (no watch/list, no pod
-//     access) and is cluster-scoped, because a grant only authorizes the
-//     namespace its object lives in and runner namespaces are unknown at
-//     manifest time — a namespaced admin Role could never serve them,
-//   - the NetworkPolicy restricts proctor ingress to labeled Envoy sidecars
-//     and egress to DNS + the Kubernetes API server, with the API server
-//     CIDR shipping as a fail-closed unroutable placeholder that must be
-//     edited before applying,
+//   - the settled contract (docs/ARCHITECTURE.md, issue #12): ext_proc /
+//     escalation port is 8443 everywhere it appears, no sidecar-audience
+//     flag anywhere, /healthz on :8080 served by both binaries — and none
+//     of the drifted spellings (the old cross-pod ext_proc port, the
+//     sidecar-audience flag) may reappear, see TestSettledContractNoDrift
+//     (which walks deploy/ and images/, including this file, so its
+//     needle strings are assembled at runtime to stay clean of them),
+//   - the RBAC keeps the three trust domains disjoint per ARCHITECTURE: the
+//     decision-point SA gets namespaced read-only get/list/watch on
+//     egressgrants; the central proctor SA is the grant writer (CRUD +
+//     status writes, cluster-scoped); the admin ClusterRole gets
+//     create/update/patch only (no watch/list, no pod access) and is
+//     cluster-scoped, because a grant only authorizes the namespace its
+//     object lives in and runner namespaces are unknown at manifest time —
+//     a namespaced admin Role could never serve them; nothing requests
+//     TokenReview create (caller identity comes from the pod's own
+//     ServiceAccount),
+//   - the NetworkPolicy admits no ingress to the central proctor (it serves
+//     no pod-facing port) and restricts egress to DNS + the Kubernetes API
+//     server, with the API server CIDR shipping as a fail-closed unroutable
+//     placeholder that must be edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
-//     capabilities, projected SA token, resource bounds), launches the
-//     decision-point binary with flags it actually implements, and settles
-//     the ext_proc port at 50051 across Deployment, Service, NetworkPolicy,
-//     and the Envoy bootstrap (readiness is a native gRPC probe on numeric
-//     port 50051 — grpc probes do not accept named ports),
-//   - the Dockerfile is multi-stage with a non-root final user and builds
-//     ./cmd/decision-point.
+//     capabilities, projected SA token, resource bounds, probes),
+//   - the Dockerfiles are multi-stage with a non-root final user and build
+//     their respective commands.
 //
 // Admin write-path rules (see README.md): the admin path validates invariants
 // and writes the CR only — the Kubernetes API is the single source of truth
@@ -50,6 +57,36 @@ func mustRead(t *testing.T, path string) string {
 	}
 	return string(b)
 }
+
+// requireInClusterProjection asserts the manifest projects the full set of
+// files client-go's InClusterConfig() reads from the service-account mount
+// directory: token, ca.crt (from the auto-provisioned kube-root-ca.crt
+// ConfigMap) and namespace (downwardAPI). A projected serviceAccountToken
+// source alone yields only the token file, and InClusterConfig() errors
+// before any request when ca.crt or namespace is missing — the pod can never
+// reach the Kubernetes API at all (grant watch fails closed to deny-all).
+func requireInClusterProjection(t *testing.T, manifest, label string) {
+	t.Helper()
+	for _, want := range []string{
+		"serviceAccountToken:",
+		"path: token",
+		"name: kube-root-ca.crt",
+		"path: ca.crt",
+		"downwardAPI:",
+		"fieldPath: metadata.namespace",
+	} {
+		if !strings.Contains(manifest, want) {
+			t.Errorf("%s projected volume missing %q: InClusterConfig() requires token, ca.crt and namespace in the mount directory", label, want)
+		}
+	}
+}
+
+// Drifted-contract needles, assembled at runtime because TestSettledContractNoDrift
+// scans every file under deploy/ (this one included) for them.
+const (
+	oldExtProcPort = "50" + "051"
+	audienceFlag   = "--" + "audience"
+)
 
 func TestCRD(t *testing.T) {
 	crd := mustRead(t, "config/crd/egress.agentrunner.dev_egressgrants.yaml")
@@ -116,7 +153,7 @@ func TestRBACTrustDomains(t *testing.T) {
 	rbac := mustRead(t, "deploy/rbac.yaml")
 	docs := strings.Split(rbac, "\n---\n")
 
-	var proctorClusterRole, adminClusterRole, adminBinding string
+	var proctorClusterRole, adminClusterRole, adminBinding, decisionPointRole, decisionPointBinding string
 	for _, d := range docs {
 		switch {
 		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-proctor"):
@@ -125,16 +162,70 @@ func TestRBACTrustDomains(t *testing.T) {
 			adminClusterRole = d
 		case strings.Contains(d, "kind: ClusterRoleBinding\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
 			adminBinding = d
+		case strings.Contains(d, "kind: Role\nmetadata:"):
+			decisionPointRole = d
+		case strings.Contains(d, "kind: RoleBinding\nmetadata:"):
+			decisionPointBinding = d
 		}
 	}
 	if proctorClusterRole == "" || adminClusterRole == "" || adminBinding == "" {
 		t.Fatal("rbac.yaml must define the proctor ClusterRole and the cluster-scoped admin ClusterRole + ClusterRoleBinding")
 	}
-	// Grants only authorize the namespace their object lives in (runner
-	// namespaces unknown at manifest time), so the admin write path must be
-	// cluster-scoped; a namespaced Role could never serve runner namespaces.
+	if decisionPointRole == "" || decisionPointBinding == "" {
+		t.Fatal("rbac.yaml must define the namespaced decision-point Role + RoleBinding (enforcement plane is read-only, per ARCHITECTURE)")
+	}
+
+	// Central proctor: the grant writer — CRUD + status writes,
+	// cluster-scoped (grants are written in runner namespaces, unknown at
+	// manifest time).
+	proctorVerbs := verbsForGrants(t, proctorClusterRole)
+	proctorVerbSet := map[string]bool{}
+	for _, v := range proctorVerbs {
+		proctorVerbSet[v] = true
+	}
+	for _, want := range []string{"create", "delete", "get", "list", "patch", "update", "watch"} {
+		if !proctorVerbSet[want] {
+			t.Errorf("proctor (grant writer) ClusterRole missing verb %q on egressgrants", want)
+		}
+	}
+	if !strings.Contains(proctorClusterRole, `resources: ["egressgrants/status"]`) {
+		t.Error("proctor ClusterRole must carry status writes on egressgrants")
+	}
+
+	// Decision-point: namespaced, read-only get/list/watch on egressgrants,
+	// nothing else — no write verbs (a stale cache must only fail closed).
+	dpVerbs := verbsForGrants(t, decisionPointRole)
+	allowed := map[string]bool{"get": true, "list": true, "watch": true}
+	if len(dpVerbs) == 0 {
+		t.Error("decision-point Role must grant get/list/watch on egressgrants")
+	}
+	for _, v := range dpVerbs {
+		if !allowed[v] {
+			t.Errorf("decision-point must not have verb %q on egressgrants", v)
+		}
+	}
+	if strings.Count(decisionPointRole, "apiGroups:") != 1 {
+		t.Error("decision-point Role must touch egressgrants only")
+	}
+	if !strings.Contains(decisionPointBinding, "name: decision-point") || !strings.Contains(decisionPointBinding, "namespace: agentrunner-egress") {
+		t.Error("decision-point RoleBinding must bind the decision-point ServiceAccount in agentrunner-egress")
+	}
+
+	// The admin write path stays cluster-scoped: grants only match the
+	// namespace of their own object, so a namespaced admin Role could never
+	// authorize a runner namespace. Any namespaced Role in this file must
+	// therefore be read-only (the decision-point example).
 	if strings.Contains(rbac, "kind: Role\n") {
-		t.Error("admin write path must not be a namespaced Role: grants only match the namespace of their own object, so a Role bound in agentrunner-egress could never authorize a runner namespace")
+		for _, d := range docs {
+			if !strings.Contains(d, "kind: Role\nmetadata:") {
+				continue
+			}
+			for _, v := range verbsForGrants(t, d) {
+				if !allowed[v] {
+					t.Errorf("namespaced Role must be read-only on egressgrants (the admin write path must stay cluster-scoped), found verb %q", v)
+				}
+			}
+		}
 	}
 	if !strings.Contains(adminBinding, "kind: ClusterRole") || !strings.Contains(adminBinding, "name: agentrunner-envoyegress-admin") {
 		t.Error("admin ClusterRoleBinding must reference the admin ClusterRole")
@@ -143,16 +234,11 @@ func TestRBACTrustDomains(t *testing.T) {
 		t.Error("admin ClusterRoleBinding must bind the egress-admin ServiceAccount in agentrunner-egress")
 	}
 
-	// Enforcement plane: read-only grants + TokenReview create, nothing else.
-	allowed := map[string]bool{"get": true, "list": true, "watch": true}
-	for _, v := range verbsForGrants(t, proctorClusterRole) {
-		if !allowed[v] {
-			t.Errorf("proctor must not have verb %q on egressgrants", v)
-		}
-	}
-	if !strings.Contains(proctorClusterRole, `resources: ["tokenreviews"]`) ||
-		!strings.Contains(proctorClusterRole, `verbs: ["create"]`) {
-		t.Error("proctor must be able to create tokenreviews")
+	// No TokenReview rule anywhere: caller identity comes from the pod's own
+	// ServiceAccount; tokenreviews create returns only with the escalation
+	// identity threat model.
+	if strings.Contains(rbac, `resources: ["tokenreviews"]`) {
+		t.Error("rbac.yaml must not grant tokenreviews: nothing in code does TokenReview today")
 	}
 
 	// Admin path: create/update/patch only; no watch/list, no other resources.
@@ -181,19 +267,23 @@ func TestNetworkPolicy(t *testing.T) {
 		"policyTypes:",
 		"- Ingress",
 		"- Egress",
-		"agentrunner.dev/egress: enabled",
-		"agentrunner.dev/role: envoy-sidecar",
-		"port: 50051",
 		"port: 53",
 		"port: 443",
+		// Where decision-point ingress belongs (documented, not shipped here).
+		"decision-point",
 	} {
 		if !strings.Contains(np, want) {
 			t.Errorf("NetworkPolicy missing %q", want)
 		}
 	}
+	// The central proctor serves no pod-facing port anymore: no 8443 ingress
+	// rule may remain (ext_proc lives in the runner-pod decision-point).
+	if strings.Contains(np, "8443") {
+		t.Error("NetworkPolicy must not admit 8443 ingress: the central proctor no longer serves ext_proc")
+	}
 	// Egress must be limited: only DNS + API server ports, nothing broader.
 	egress := np[strings.Index(np, "  egress:"):]
-	if !strings.Contains(egress, "ipBlock:") || strings.Contains(egress, "port: 50051") {
+	if !strings.Contains(egress, "ipBlock:") || strings.Contains(egress, "port: 8443") {
 		t.Error("NetworkPolicy egress should allow only DNS + API server (ipBlock)")
 	}
 	// The API server CIDR placeholder must fail closed: an unroutable
@@ -212,15 +302,16 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	for _, want := range []string{
 		"serviceAccountName: proctor",
 		"automountServiceAccountToken: false",
-		"serviceAccountToken:",
 		"runAsNonRoot: true",
 		"readOnlyRootFilesystem: true",
 		`drop: ["ALL"]`,
 		"allowPrivilegeEscalation: false",
+		"readinessProbe:",
+		"livenessProbe:",
 		"requests:",
 		"limits:",
-		"containerPort: 50051",
-		"--allow=",
+		// /healthz on :8080 is served by the central skeleton binary.
+		"containerPort: 8080",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
@@ -229,88 +320,219 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	if !strings.Contains(dep, "namespace: agentrunner-egress") {
 		t.Error("Deployment must run in the agentrunner-egress namespace")
 	}
-
-	// The manifest contract: the Deployment launches only flags
-	// cmd/decision-point implements (--allow, --server-options, --namespace,
-	// --service-account), exposes only the ext_proc port 50051 the Envoy
-	// bootstrap dials, and gates readiness with a native gRPC probe on that
-	// listener: envoy-extproc-sdk-go registers grpc.health.v1.Health on the
-	// ext_proc listener itself (the binary's HTTP /healthz on :8080 and SDK
-	// metrics listener on :9090 are deliberately unexposed and unadmitted).
-	args := regexp.MustCompile(`(?m)^\s+- --?(\S+)`).FindAllStringSubmatch(dep, -1)
-	if len(args) == 0 {
-		t.Error("Deployment must launch the decision-point binary with explicit flags")
-	}
-	implemented := map[string]bool{"--allow": true, "--server-options": true, "--namespace": true, "--service-account": true}
-	for _, m := range args {
-		flagName := "--" + strings.SplitN(m[1], "=", 2)[0]
-		if !implemented[flagName] {
-			t.Errorf("Deployment launches unimplemented flag %q: cmd/decision-point implements only --allow, --server-options, --namespace, --service-account", flagName)
-		}
-	}
-	ports := regexp.MustCompile(`(?m)containerPort:\s*(\d+)`).FindAllStringSubmatch(dep, -1)
-	if len(ports) != 1 || ports[0][1] != "50051" {
-		t.Errorf("Deployment must expose exactly one container port, 50051 (matching the Envoy bootstrap); found %v", ports)
-	}
-	if !strings.Contains(dep, "name: grpc-extproc") {
-		t.Error("the 50051 container port must be named grpc-extproc so probes and the Service can target it")
-	}
-	// Probe policy: pods would otherwise go Ready at container start, before
-	// the ext_proc listener is up, and Envoy (failure_mode_allow: false)
-	// would 504 requests routed to them, so readiness must be a native kubelet
-	// grpc probe on the ext_proc listener (the SDK registers
-	// grpc.health.v1.Health there). core/v1 GRPCAction.port is int32: the API
-	// server rejects named ports here (named ports are only valid for
-	// httpGet/tcpSocket/Service targetPort), so assert the numeric port
-	// literally — a bare "grpc:" check passes with a named port that kubectl
-	// apply would reject.
-	if !regexp.MustCompile(`(?ms)readinessProbe:\s*\n\s*grpc:\s*\n\s*port: 50051\b`).MatchString(dep) {
-		t.Error("Deployment must configure a native grpc readinessProbe on numeric port 50051 (GRPCAction.port is int32; named ports fail to decode): without it, pods go Ready before the listener is serving and Envoy (failure_mode_allow: false) 504s requests routed to them")
-	}
-	// Only grpc-type probes are admissible: httpGet/tcpSocket/exec probes
-	// would either target an HTTP endpoint the NetworkPolicy never admits
-	// (8080 /healthz, 9090 /metrics) or gate on a bare TCP accept, which is
-	// what the readiness-on-listener contract is meant to avoid.
-	for _, unwanted := range []string{"httpGet:", "tcpSocket:", "exec:"} {
-		if strings.Contains(dep, unwanted) {
-			t.Errorf("Deployment must not contain %q: readiness must be a native grpc probe on 50051", unwanted)
-		}
+	// The grant-write path needs a complete InClusterConfig trio, not just a
+	// token (see requireInClusterProjection).
+	requireInClusterProjection(t, dep, "proctor Deployment")
+	// Settled contract: the central proctor has no ext_proc port and no
+	// sidecar-audience flag (see TestSettledContractNoDrift for the
+	// assembled needle).
+	if strings.Contains(dep, "8443") || strings.Contains(dep, audienceFlag) {
+		t.Error("central proctor Deployment must not expose 8443 or pass the sidecar-audience flag: ext_proc is the decision-point role")
 	}
 
 	svc := mustRead(t, "deploy/proctor-service.yaml")
-	if !strings.Contains(svc, "port: 50051") {
-		t.Error("Service must expose the ext_proc port 50051 (matching deploy/envoy/proctor-bootstrap.yaml)")
+	if !strings.Contains(svc, "port: 8443") {
+		t.Error("Service must expose 8443 (the settled escalation/ext_proc port contract)")
 	}
-	if !strings.Contains(svc, "targetPort: grpc-extproc") {
-		t.Error("Service must target the grpc-extproc port by name")
-	}
-
-	// The Envoy bootstrap dials the decision-point on 50051; keep the
-	// manifests and the bootstrap in agreement.
-	bootstrap := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
-	if !strings.Contains(bootstrap, "port_value: 50051") {
-		t.Error("Envoy bootstrap must dial the decision-point ext_proc port 50051")
+	if !strings.Contains(svc, "escalation") {
+		t.Error("Service must be documented as the future escalation-gRPC surface")
 	}
 }
 
-func TestDockerfile(t *testing.T) {
-	dockerfile := mustRead(t, "images/proctor/Dockerfile")
+func TestDecisionPointManifest(t *testing.T) {
+	dp := mustRead(t, "deploy/decision-point.yaml")
 
-	if n := strings.Count(dockerfile, "\nFROM "); n < 2 {
-		t.Errorf("Dockerfile should be multi-stage, found %d FROM lines", n)
+	for _, want := range []string{
+		"serviceAccountName: decision-point",
+		"agentrunner-envoyegress-decision-point:",
+		"--allow=",
+		"--health-addr=:8080",
+		"containerPort: 8443",
+		"extproc_port: 8443",
+		"containerPort: 8080",
+		"readOnlyRootFilesystem: true",
+		`drop: ["ALL"]`,
+		"readinessProbe:",
+		"livenessProbe:",
+		// The pod's SA holds namespaced get/list/watch on egressgrants (its
+		// decision cache is fed by watching grants), so the sidecar must
+		// carry API credentials: projected token, automount off, same
+		// hardening pattern as proctor-deployment.yaml.
+		"automountServiceAccountToken: false",
+		"/var/run/secrets/kubernetes.io/serviceaccount",
+	} {
+		if !strings.Contains(dp, want) {
+			t.Errorf("decision-point reference manifest missing %q", want)
+		}
 	}
-	if !strings.Contains(dockerfile, "gcr.io/distroless/") {
-		t.Error("final stage should be distroless")
+	// Settled contract: no sidecar-audience flag; --namespace/--service-account
+	// remain documented stubs, unpopulated until downward-API identity lands.
+	// Same InClusterConfig requirement as the proctor: the grant watch needs
+	// token + ca.crt + namespace, not just a token.
+	requireInClusterProjection(t, dp, "decision-point manifest")
+	if strings.Contains(dp, audienceFlag) {
+		t.Error("decision-point must not pass the sidecar-audience flag: identity comes from the pod's own ServiceAccount")
 	}
-	if !regexp.MustCompile(`(?m)^USER nonroot`).MatchString(dockerfile) {
-		t.Error("final stage must run as non-root")
+	if regexp.MustCompile(`(?m)^\s*-\s*--(namespace|service-account)=`).MatchString(dp) {
+		t.Error("decision-point --namespace/--service-account stubs must stay unpopulated until session B wires downward-API identity")
 	}
-	if strings.Contains(dockerfile, "apt-get") || strings.Contains(dockerfile, "apk ") {
-		t.Error("no package manager may remain in the final stage")
+}
+
+// parseAllowFlags extracts the --allow entry values from a manifest.
+func parseAllowFlags(t *testing.T, manifest string) map[string]bool {
+	t.Helper()
+	matches := regexp.MustCompile(`--allow=(\S+)`).FindAllStringSubmatch(manifest, -1)
+	if len(matches) == 0 {
+		t.Fatal("manifest has no --allow entries")
 	}
-	// The image builds the decision-point binary (the ext_proc server per
-	// docs/ARCHITECTURE.md).
-	if !strings.Contains(dockerfile, "./cmd/decision-point") {
-		t.Error("Dockerfile must build ./cmd/decision-point")
+	out := map[string]bool{}
+	for _, m := range matches {
+		out[m[1]] = true
+	}
+	return out
+}
+
+// parseSNIserverNames extracts the server_names list from the bootstrap's
+// SNI filter-chain match.
+func parseSNIserverNames(t *testing.T, bootstrap string) map[string]bool {
+	t.Helper()
+	lines := strings.Split(bootstrap, "\n")
+	out := map[string]bool{}
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) != "server_names:" {
+			continue
+		}
+		for _, next := range lines[i+1:] {
+			trimmed := strings.TrimSpace(next)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if !strings.HasPrefix(trimmed, "- ") {
+				break
+			}
+			entry := strings.TrimPrefix(trimmed, "- ")
+			out[strings.Trim(strings.TrimSpace(entry), `"`)] = true
+		}
+		return out
+	}
+	t.Fatal("bootstrap has no server_names list")
+	return nil
+}
+
+// TestAllowListMirrorsBootstrapSNI enforces the bootstrap header's
+// requirement that the SNI passthrough chain mirrors the decision-point's
+// --allow list: an allowlisted name missing from server_names dies in the
+// default HCM (a TLS ClientHello is not parseable as HTTP), and an SNI entry
+// not in the --allow list passes the SNI matcher without being an intended
+// egress destination. Policy wildcards also match the apex, but Envoy's
+// server_names wildcard does not, so each "*.name" entry additionally needs
+// an explicit apex.
+func TestAllowListMirrorsBootstrapSNI(t *testing.T) {
+	dp := mustRead(t, "deploy/decision-point.yaml")
+	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+
+	allow := parseAllowFlags(t, dp)
+	sni := parseSNIserverNames(t, bs)
+
+	expected := map[string]bool{}
+	for entry := range allow {
+		expected[entry] = true
+		if strings.HasPrefix(entry, "*.") {
+			expected[strings.TrimPrefix(entry, "*")] = true
+		}
+	}
+
+	for entry := range expected {
+		if !sni[entry] {
+			t.Errorf("bootstrap SNI server_names missing %q: the SNI list must mirror the decision-point --allow list", entry)
+		}
+	}
+	for entry := range sni {
+		if !expected[entry] {
+			t.Errorf("bootstrap SNI server_names carries %q, which is not in the decision-point --allow list: the SNI list must mirror it", entry)
+		}
+	}
+}
+
+func TestEnvoyBootstrapContract(t *testing.T) {
+	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+
+	if !strings.Contains(bs, "port_value: 8443") {
+		t.Error("bootstrap ext_proc cluster must target the settled port 8443")
+	}
+	if strings.Contains(bs, oldExtProcPort) {
+		t.Error("bootstrap must not carry the drifted cross-pod ext_proc port")
+	}
+	if strings.Contains(bs, "proctor.agents.svc") {
+		t.Error("bootstrap must not target a cross-pod proctor DNS name: ext_proc is the local decision-point sidecar")
+	}
+	if !strings.Contains(bs, "cluster_name: decision-point") {
+		t.Error("ext_proc filter must reference the decision-point cluster")
+	}
+	// The ext_proc cluster targets the fixed loopback literal, so it must be
+	// STATIC: a DNS-backed cluster (STRICT_DNS/LOGICAL_DNS) re-resolves the
+	// "name" and can drop all hosts on a resolver hiccup, 504ing every
+	// ext_proc call even with a healthy sidecar.
+	if !strings.Contains(bs, "type: STATIC") {
+		t.Error("bootstrap ext_proc cluster must be STATIC (fixed loopback endpoint, no DNS re-resolution)")
+	}
+	if strings.Contains(bs, "type: STRICT_DNS") || strings.Contains(bs, "type: LOGICAL_DNS") {
+		t.Error("bootstrap must not use a DNS-backed cluster type for the loopback literal 127.0.0.1: use STATIC")
+	}
+	// Enforcement credit belongs to cmd/decision-point, not cmd/proctor.
+	if !strings.Contains(bs, "cmd/decision-point") {
+		t.Error("bootstrap header must credit cmd/decision-point with enforcement")
+	}
+}
+
+// TestSettledContractNoDrift is the greppable contract from issue #12: no
+// deploy/ or images/ artifact may carry the drifted spellings — the old
+// cross-pod ext_proc port and the sidecar-audience flag. This test file
+// lives under deploy/ and is scanned too, so the needles are assembled at
+// runtime rather than written out literally.
+func TestSettledContractNoDrift(t *testing.T) {
+	for _, root := range []string{"deploy", "images"} {
+		err := filepath.Walk(filepath.Join("..", root), func(path string, info os.FileInfo, err error) error {
+			if err != nil || info.IsDir() {
+				return err
+			}
+			content := mustRead(t, strings.TrimPrefix(path, "../"))
+			for _, bad := range []string{oldExtProcPort, audienceFlag} {
+				if strings.Contains(content, bad) {
+					t.Errorf("%s contains drifted contract spelling %q", path, bad)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk %s: %v", root, err)
+		}
+	}
+}
+
+func TestDockerfiles(t *testing.T) {
+	for _, tc := range []struct{ path, binary string }{
+		{"images/proctor/Dockerfile", "./cmd/proctor"},
+		{"images/decision-point/Dockerfile", "./cmd/decision-point"},
+	} {
+		t.Run(tc.binary, func(t *testing.T) {
+			dockerfile := mustRead(t, tc.path)
+
+			if n := strings.Count(dockerfile, "\nFROM "); n < 2 {
+				t.Errorf("Dockerfile should be multi-stage, found %d FROM lines", n)
+			}
+			if !strings.Contains(dockerfile, "gcr.io/distroless/") {
+				t.Error("final stage should be distroless")
+			}
+			if !regexp.MustCompile(`(?m)^USER nonroot`).MatchString(dockerfile) {
+				t.Error("final stage must run as non-root")
+			}
+			if strings.Contains(dockerfile, "apt-get") || strings.Contains(dockerfile, "apk ") {
+				t.Error("no package manager may remain in the final stage")
+			}
+			if !strings.Contains(dockerfile, tc.binary) {
+				t.Errorf("Dockerfile must build %s", tc.binary)
+			}
+		})
 	}
 }

@@ -95,23 +95,24 @@ Repo split:
   (mandatory TTL, scope selectors, provenance), `GrantSource` seam, `Decider`
   with two-tier evaluation and stable reason codes (expired > scope mismatch
   > malformed > required). Purity enforced by dependency test. (PR #5.)
-- `internal/proctorsrv` + `cmd/proctor`: ext_proc server skeleton on
+- `internal/proctorsrv` + `cmd/decision-point`: ext_proc server skeleton on
   envoy-extproc-sdk-go (request-headers phase, static-policy-only decisions,
   structured 403s, caller identity stubbed), Envoy bootstrap ConfigMap with
-  baked SNI fallback, conformance notes. (PR #8.) **Note: this is the
-  decision-point role and `cmd/proctor` must be renamed per
-  docs/ARCHITECTURE.md.**
-- `config/crd/` + `deploy/` + `images/proctor/`: EgressGrant CRD
+  baked SNI fallback, conformance notes. (PR #8; renamed to the
+  decision-point role in PR #18 — `cmd/proctor` is now the central skeleton.)
+- `config/crd/` + `deploy/` + `images/`: EgressGrant CRD
   (`egress.agentrunner.dev/v1alpha1`: required TTL/`requestedBy`/`reason`/
   hosts, CEL positive-TTL cap 168h, agentJustifiable/adminOnly split), RBAC,
-  NetworkPolicy, Deployment/Service, distroless Dockerfile, runbook. (PR #9.)
-  **Known drift:** manifests describe the central proctor but launch the
-  ext_proc binary with unimplemented flags (`--audience`), a health endpoint
-  it doesn't serve, and a port that disagrees with the bootstrap (8443 vs
-  50051) — settle in the rename follow-up.
-- Still missing: role split (rename + central proctor command), CR
-  watcher/cache wiring into decision-point, escalation RPC, admin write
-  path, image builds wired to CI, license.
+  NetworkPolicy, Deployment/Service, distroless Dockerfiles, runbook.
+  (PR #9.) **Settled (issue #12):** the manifests now match the role split —
+  proctor Deployment/Service describe the central skeleton (no ext_proc
+  port, no sidecar-audience flag, `/healthz:8080` probes), a decision-point
+  reference manifest + `images/decision-point/Dockerfile` cover the
+  sidecar role, RBAC splits enforcement (decision-point read-only) from the
+  grant writer (proctor CRUD + status) with tokenreviews dropped, and the
+  bootstrap targets the local decision-point sidecar on 8443.
+- Still missing: CR watcher/cache wiring into decision-point, escalation RPC,
+  admin write path, image builds wired to CI, license.
 
 ## Candidate work items (for planning sessions)
 

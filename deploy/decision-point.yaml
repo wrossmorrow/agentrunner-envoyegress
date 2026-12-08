@@ -1,0 +1,138 @@
+# Decision-point reference manifest — the sidecar shape agentrunner's
+# envoyEgress render emits per runner pod (session C contract, see
+# docs/ARCHITECTURE.md). This file is NOT part of the agentrunner-egress
+# install order; it exists so the settled contract is reviewable and
+# greppable: decision-point image, --allow entries, --health-addr, ext_proc
+# on 8443 (the same port the Envoy bootstrap cluster targets), and no
+# sidecar-audience flag. The decision point is the pod's own sidecar: caller
+# identity ({namespace, ServiceAccount} grant-scope key) comes from the
+# pod's ServiceAccount, not from a sidecar-audience TokenReview.
+#
+# Settled contract details:
+#   - ext_proc listens on 8443, configured via the server-options file
+#     below (the SDK default port differs from the settled contract, so the
+#     options file pins extproc_port: 8443).
+#   - --namespace / --service-account are stub flags, documented but
+#     deliberately unpopulated until session B wires downward-API identity;
+#     empty values keep caller resolution deny-safe.
+#   - /healthz on :8080 is served by the binary (internal/healthz).
+#   - ServiceAccount token: projected (not automounted) and kept at the
+#     cluster's default API audience, mirroring proctor-deployment.yaml —
+#     the pod's SA holds namespaced get/list/watch on egressgrants (rbac.yaml)
+#     and its local decision cache is fed by watching grants, so the sidecar
+#     needs real API credentials. A stale cache can only produce denials
+#     (fail closed). The projection carries the full client-go InClusterConfig
+#     trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt
+#     ConfigMap) and namespace (downwardAPI): a projected serviceAccountToken
+#     source alone yields only the token file, and InClusterConfig() fails
+#     before any request when ca.crt or namespace is missing.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: decision-point-server-options
+  namespace: runner-example
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+data:
+  options.yaml: |
+    # ext_proc port pinned to the settled 8443 contract; remaining values
+    # mirror the SDK defaults (ServerOptions replaces defaults wholesale,
+    # so every field must be spelled out).
+    extproc_port: 8443
+    metrics_http_port: 9090
+    max_concurrent_streams: 1000
+    unready_propagation_delay_seconds: 5
+    termination_grace_period_seconds: 10
+---
+# Reference runner pod: envoy + decision-point sidecar. The namespace
+# (runner-example) is a placeholder — the render substitutes each runner
+# namespace, and RBAC for SA "decision-point" (namespaced get/list/watch on
+# egressgrants, see rbac.yaml) is replicated per runner namespace by the
+# render.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: agentrunner-runner-example
+  namespace: runner-example
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+    agentrunner.dev/role: envoy-sidecar
+  annotations:
+    agentrunner.dev/egress-backend: envoy
+spec:
+  serviceAccountName: decision-point
+  automountServiceAccountToken: false
+  containers:
+    - name: decision-point
+      image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:v0.0.0
+      imagePullPolicy: IfNotPresent
+      args:
+        - --allow=pypi.org
+        - --allow=registry.npmjs.org
+        - --health-addr=:8080
+        - --server-options=/etc/envoyegress/options.yaml
+        # --namespace / --service-account: stub flags, intentionally unset
+        # until downward-API identity wiring lands (session B).
+      ports:
+        - name: grpc-extproc
+          containerPort: 8443
+          protocol: TCP
+        - name: health
+          containerPort: 8080
+          protocol: TCP
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 64Mi
+        limits:
+          cpu: 500m
+          memory: 128Mi
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 2
+        periodSeconds: 10
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 10
+        periodSeconds: 20
+      volumeMounts:
+        - name: server-options
+          mountPath: /etc/envoyegress
+          readOnly: true
+        - name: kube-api-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+  volumes:
+    - name: server-options
+      configMap:
+        name: decision-point-server-options
+    - name: kube-api-token
+      projected:
+        sources:
+          # All three files client-go's InClusterConfig() reads out of the
+          # mount directory — not just the token (see header comment).
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef:
+                    fieldPath: metadata.namespace
