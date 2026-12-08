@@ -1,0 +1,13 @@
+version: v2
+plugins:
+  # Local plugins: protoc-gen-go and protoc-gen-go-grpc must be on PATH
+  # (see justfile proto-gen). Remote plugins would need buf.build network
+  # access at gen time.
+  - local: protoc-gen-go
+    out: gen
+    opt:
+      - paths=source_relative
+  - local: protoc-gen-go-grpc
+    out: gen
+    opt:
+      - paths=source_relative
