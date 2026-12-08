@@ -8,10 +8,13 @@
 # returns 504 rather than passing traffic through. This matches the proctor's
 # SDK-side `AbortOnProcessorFailure: true` (see internal/proctor).
 #
-# Defense in depth: the static SNI-matcher allowlist in the filter chain match
-# below is the no-proctor fallback layer ONLY (it still applies when Envoy
-# runs without a reachable proctor). Proctor is the enforcement layer; keep
-# the SNI list in sync with the proctor's --allow list.
+# Defense in depth: TLS traffic additionally passes through the static
+# SNI-matcher allowlist filter chain below, which is pure passthrough (no TLS
+# termination in this template, so ext_proc cannot inspect TLS bytes). It is
+# the no-proctor fallback layer ONLY; proctor remains the enforcement layer
+# for HTTP traffic. Keep the SNI list in sync with the proctor's --allow list.
+# TLS termination (terminate here, then run ext_proc on the cleartext) lands
+# with a later milestone and needs a certificate source.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -40,15 +43,33 @@ data:
         - name: egress
           address:
             socket_address: { address: 0.0.0.0, port_value: 10000 }
+          # tls_inspector populates the requested SNI server name so the
+          # server_names filter-chain match below can evaluate it. Without
+          # this listener filter no filter chain would ever match (fail
+          # closed, but it would block all egress).
+          listener_filters:
+            - name: envoy.filters.listener.tls_inspector
           filter_chains:
             # Static SNI-matcher allowlist (defense in depth; keep in sync
-            # with the proctor --allow list). Hosts not matched here never
-            # reach the HTTP connection manager or the ext_proc filter.
+            # with the proctor --allow list). TLS connections presenting a
+            # non-allowlisted SNI match no chain and are refused. This chain
+            # is a pure SNI passthrough (tcp_proxy): this template carries no
+            # certificate, so TLS is not terminated here and ext_proc cannot
+            # inspect it; HTTP enforcement happens in the default chain
+            # below.
             - filter_chain_match:
                 server_names:
                   - pypi.org
                   - "*.internal.example.com"
               filters:
+                - name: envoy.filters.network.tcp_proxy
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                    stat_prefix: sni_passthrough
+                    cluster: passthrough
+            # Default chain: cleartext HTTP forward-proxy traffic, enforced
+            # by the ext_proc filter against the static allowlist.
+            - filters:
                 - name: envoy.filters.network.http_connection_manager
                   typed_config:
                     "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
@@ -75,6 +96,13 @@ data:
                           # true: a proctor outage fails the request closed
                           # (504), never silently allows it.
                           failure_mode_allow: false
+                          # Accept the `egress` dynamic-metadata namespace the
+                          # proctor emits (caller identity) so it is not
+                          # dropped before reaching access logs.
+                          metadata_options:
+                            receiving_namespaces:
+                              untyped:
+                                - egress
                     route_config:
                       name: egress
                       virtual_hosts:

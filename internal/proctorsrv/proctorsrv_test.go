@@ -182,6 +182,8 @@ func TestHostExtraction(t *testing.T) {
 		{"authority-beats-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org"), hdr("host", "other.example")}, true},
 		{"authority-not-fallback-to-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org.evil"), hdr("host", "pypi.org")}, false},
 		{"host-fallback", []*corev3.HeaderValue{hdr("host", "pypi.org")}, true},
+		{"host-fallback-with-port", []*corev3.HeaderValue{hdr("host", "pypi.org:443")}, true},
+		{"host-fallback-with-port-denied", []*corev3.HeaderValue{hdr("host", "evil.example.org:443")}, false},
 		{"no-host-denied-invalid", nil, false},
 	}
 	for _, tc := range cases {

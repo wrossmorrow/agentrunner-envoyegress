@@ -107,7 +107,9 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 	if v, ok := headers.Get(":authority"); ok {
 		host = stripPort(v)
 	} else if v, ok := headers.Get("host"); ok {
-		host = v
+		// Host = uri-host [":" port] (HTTP/1.1); strip the port so
+		// `Host: pypi.org:443` matches the :authority contract.
+		host = stripPort(v)
 	}
 
 	decision := e.policy.Evaluate(host)
