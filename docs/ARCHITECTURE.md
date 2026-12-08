@@ -47,8 +47,13 @@ system, not a binary.
 
 - **Decision points watch EgressGrant CRs directly** (k8s API is already the
   source of truth; no proctor push path needed for grant distribution).
-  - RBAC to document (not yet wired): decision-point ServiceAccount gets
-    `get/list/watch` on `egressgrants.egress.agentrunner.dev`, namespaced.
+  - RBAC (documented in `deploy/rbac.yaml`): the decision point watches
+    `egressgrants.egress.agentrunner.dev` in its own namespace only (the
+    grant scope key comes from the pod's own downward-API identity), so a
+    namespaced Role/RoleBinding with `get/list/watch` per runner namespace
+    suffices; do not bind the decision point to the proctor ClusterRole —
+    it carries full grant CRUD plus status writes, far beyond the read
+    access the enforcement sidecar needs.
   - Identity: the decision point *is* the pod's sidecar, so the
     {namespace, ServiceAccount} grant-scope key comes from the pod's own
     ServiceAccount (downward API or config) — no TokenReview on the hot

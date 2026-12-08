@@ -20,8 +20,9 @@
 #     cluster's default API audience, mirroring proctor-deployment.yaml —
 #     the pod's SA holds namespaced get/list/watch on egressgrants (rbac.yaml)
 #     and its local decision cache is fed by watching grants, so the sidecar
-#     needs real API credentials. A stale cache can only produce denials
-#     (fail closed). The projection carries the full client-go InClusterConfig
+#     needs real API credentials. An unsynced cache denies (fail closed),
+#     expiry is re-checked at decision time, and revocation lags only until
+#     the watch observes it. The projection carries the full client-go InClusterConfig
 #     trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt
 #     ConfigMap) and namespace (downwardAPI): a projected serviceAccountToken
 #     source alone yields only the token file, and InClusterConfig() fails

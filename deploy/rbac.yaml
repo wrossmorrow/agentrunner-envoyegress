@@ -8,8 +8,10 @@
 #     writable in runner namespaces, which are unknown at manifest time.
 #   - Decision-point (SA "decision-point"): the enforcement plane, running
 #     as a sidecar in runner pods. Namespaced read-only get/list/watch on
-#     EgressGrants — its local decision cache is fed by watching grants; a
-#     stale cache can only produce denials (fail closed). No write verbs, no
+#     EgressGrants — its local decision cache is fed by watching grants;
+#     an unsynced cache denies (fail closed) and expiry is re-checked at
+#     decision time, but revocation lags until the watch observes it. No
+#     write verbs, no
 #     TokenReview (nothing in code does TokenReview today; caller identity
 #     comes from the pod's own ServiceAccount, and tokenreviews create is
 #     re-added only with the escalation identity threat model).
@@ -107,8 +109,10 @@ metadata:
     app.kubernetes.io/name: agentrunner-envoyegress
     app.kubernetes.io/component: decision-point
 rules:
-  # Grant watch for the local decision cache. Read-only: a stale cache can
-  # only cause denials (fail closed); the decision-point never writes grants.
+  # Grant watch for the local decision cache. Read-only: an unsynced cache
+  # denies (fail closed) and expiry is re-checked at decision time,
+  # revocation lags only until the watch observes it; the decision-point
+  # never writes grants.
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants"]
     verbs: ["get", "list", "watch"]
@@ -174,3 +178,52 @@ subjects:
   - kind: ServiceAccount
     name: egress-admin
     namespace: agentrunner-egress
+---
+# Decision-point grant watch (namespaced, per runner namespace) — documented
+# here per docs/ARCHITECTURE.md § Config delivery ("RBAC to document").
+#
+# The decision point runs as a sidecar next to Envoy in each runner
+# namespace and watches EgressGrant CRs in its own namespace only: an
+# EgressGrant authorizes only the namespace its object lives in, and the
+# grant scope key {namespace, ServiceAccount} comes from the pod's own
+# downward-API identity (--namespace/--service-account). It needs
+# get/list/watch on egressgrants.egress.agentrunner.dev and nothing else.
+#
+# Do not rely on the proctor ClusterRole for this: it carries full grant
+# CRUD plus status writes on egressgrants, far beyond the read access the
+# decision point needs, so binding the sidecar to it would give a
+# compromised decision point grant-write authority. Apply this template in
+# every runner namespace instead — fill in the namespace and the decision-point
+# ServiceAccount name before applying. Failure mode is fail closed:
+# without the Role, no grants are ever read and non-static hosts deny with
+# EGRESS_GRANT_SOURCE_ERROR.
+#
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: Role
+# metadata:
+#   name: agentrunner-envoyegress-decision-point
+#   namespace: <runner-namespace>
+#   labels:
+#     app.kubernetes.io/name: agentrunner-envoyegress
+#     app.kubernetes.io/component: decision-point
+# rules:
+#   - apiGroups: ["egress.agentrunner.dev"]
+#     resources: ["egressgrants"]
+#     verbs: ["get", "list", "watch"]
+# ---
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: RoleBinding
+# metadata:
+#   name: agentrunner-envoyegress-decision-point
+#   namespace: <runner-namespace>
+#   labels:
+#     app.kubernetes.io/name: agentrunner-envoyegress
+#     app.kubernetes.io/component: decision-point
+# roleRef:
+#   apiGroup: rbac.authorization.k8s.io
+#   kind: Role
+#   name: agentrunner-envoyegress-decision-point
+# subjects:
+#   - kind: ServiceAccount
+#     name: <decision-point-service-account>
+#     namespace: <runner-namespace>

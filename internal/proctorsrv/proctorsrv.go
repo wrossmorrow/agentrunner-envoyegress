@@ -1,17 +1,20 @@
-// Package proctorsrv wires the static egress policy core into the Envoy
-// ext_proc server contract via envoy-extproc-sdk-go.
+// Package proctorsrv wires the egress decision core into the Envoy ext_proc
+// server contract via envoy-extproc-sdk-go.
 //
 // This milestone implements the request-headers phase only: every request is
-// evaluated against the static allowlist and either continued or denied with
-// a structured 403 (policy.Decision.DenyBody()). Enforcement is fail-closed:
-// GetOptions reports AbortOnProcessorFailure so a processor error aborts the
-// stream instead of failing open, matching the bootstrap's
-// failure_mode_allow: false.
+// evaluated by a *proctor.Decider (static allowlist, then time-bounded
+// dynamic EgressGrants) and either continued or denied with a structured 403
+// (proctor.Decision.DenyBody()). Enforcement is fail-closed: GetOptions
+// reports AbortOnProcessorFailure so a processor error aborts the stream
+// instead of failing open, matching the bootstrap's failure_mode_allow:
+// false.
 //
-// Caller identity is resolved through a CallerResolver interface but is NOT
-// yet an enforcement input: a resolver error is logged and the request
-// proceeds with an "unknown" identity recorded as dynamic metadata. Gating on
-// identity lands with the TokenReview cache milestone.
+// Caller identity is an enforcement input: the {namespace, ServiceAccount}
+// pair is the grant scope key and is taken from the resolved caller
+// identity (the --namespace/--service-account flags: the downward-API-set
+// pod identity). An unresolved or empty identity denies with
+// EGRESS_REQUEST_INVALID. Richer identity proof (TokenReview with caching)
+// lands in a later milestone.
 package proctorsrv
 
 import (
@@ -21,7 +24,7 @@ import (
 
 	"github.com/wrossmorrow/envoy-extproc-sdk-go"
 
-	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 )
 
 // Constants that are part of the wire-visible contract.
@@ -32,8 +35,6 @@ const (
 	ReasonHeader = "x-envoy-egress-reason"
 	// MetadataNamespace is the dynamic-metadata namespace for identity.
 	MetadataNamespace = "egress"
-	// UnknownCaller is recorded when identity could not be resolved.
-	UnknownCaller = "unknown"
 )
 
 // Caller identifies the workload behind a request.
@@ -73,19 +74,29 @@ func (DenyingCallerResolver) ResolveCaller(context.Context, extproc.AllHeaders) 
 	return Caller{}, context.DeadlineExceeded
 }
 
-// EgressProcessor implements extproc.RequestProcessor over a static policy.
+// EgressProcessor implements extproc.RequestProcessor over a proctor.Decider
+// (static allowlist + dynamic EgressGrant tiers).
 type EgressProcessor struct {
-	policy  *policy.Policy
+	decider *proctor.Decider
 	callers CallerResolver
 	logger  *slog.Logger
 }
 
-// NewEgressProcessor builds the processor. policy and callers may not be nil.
-func NewEgressProcessor(p *policy.Policy, callers CallerResolver, logger *slog.Logger) *EgressProcessor {
+// NewEgressProcessor builds the processor. A nil decider falls back to a
+// fail-closed Decider (deny everything not explicitly allowed). callers and
+// logger may be nil handling: nil callers use a resolver that always fails
+// (fail closed).
+func NewEgressProcessor(d *proctor.Decider, callers CallerResolver, logger *slog.Logger) *EgressProcessor {
+	if d == nil {
+		d = proctor.NewDecider(nil, nil, nil)
+	}
+	if callers == nil {
+		callers = DenyingCallerResolver{}
+	}
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &EgressProcessor{policy: p, callers: callers, logger: logger}
+	return &EgressProcessor{decider: d, callers: callers, logger: logger}
 }
 
 // GetName implements extproc.RequestProcessor.
@@ -98,10 +109,10 @@ func (e *EgressProcessor) GetOptions() *extproc.ProcessingOptions {
 	return &extproc.ProcessingOptions{AbortOnProcessorFailure: true}
 }
 
-// ProcessRequestHeaders evaluates the target host against the policy.
+// ProcessRequestHeaders evaluates the target host against the decision core.
 func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, headers extproc.AllHeaders) error {
 	// :authority first (for CONNECT this is host:port); fall back to Host.
-	// Missing authority evaluates "" so the policy denies as
+	// Missing authority evaluates "" so the core denies as
 	// ReasonHostInvalid (fail closed).
 	host := ""
 	if v, ok := headers.Get(":authority"); ok {
@@ -112,19 +123,24 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 		host = stripPort(v)
 	}
 
-	decision := e.policy.Evaluate(host)
-
 	caller, err := e.callers.ResolveCaller(context.Background(), headers)
 	if err != nil {
-		// Identity is not yet an enforcement input: log and proceed with an
-		// unknown identity. Gating on identity lands with the TokenReview
-		// cache milestone.
-		e.logger.Warn("caller identity unresolved; proceeding with unknown identity",
+		// Identity is an enforcement input (the grant scope key
+		// {namespace, serviceAccount}); without it the dynamic grant tier
+		// cannot be evaluated, so fail closed with an empty identity and
+		// let the Decider deny with EGRESS_REQUEST_INVALID.
+		e.logger.Warn("caller identity unresolved; denying request (fail closed)",
 			slog.String("phase", ctx.GetPhaseName()), slog.String("error", err.Error()))
-		caller = Caller{Namespace: UnknownCaller, ServiceAccount: UnknownCaller}
+		caller = Caller{}
 	}
 	_ = ctx.SetDynamicMetadata(MetadataNamespace, "caller_namespace", caller.Namespace)
 	_ = ctx.SetDynamicMetadata(MetadataNamespace, "caller_service_account", caller.ServiceAccount)
+
+	decision := e.decider.Evaluate(proctor.Request{
+		Namespace:      caller.Namespace,
+		ServiceAccount: caller.ServiceAccount,
+		Host:           host,
+	})
 
 	if !decision.Allowed {
 		// Fail-open audit log: a blocked egress attempt (host, reason, caller
