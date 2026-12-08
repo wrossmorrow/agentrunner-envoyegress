@@ -1,21 +1,30 @@
 // Command decision-point runs the agentrunner egress decision-point: the
 // Envoy ext_proc server deployed as a sidecar next to Envoy. Envoy sends
-// request headers, the static policy decides, and denials are structured 403s.
-// The central component (EgressGrant writes, escalation intake) is the
-// proctor — see docs/ARCHITECTURE.md.
+// request headers, the Decider evaluates the static allowlist and the
+// EgressGrant CRs watched from the pod's own namespace, and denials are
+// structured 403s. The central component (EgressGrant writes, escalation
+// intake) is the proctor — see docs/ARCHITECTURE.md.
 //
-// Fail closed: an empty allowlist denies every host.
+// Fail closed: an empty allowlist denies every host, an unset caller
+// identity denies with EGRESS_REQUEST_INVALID, and a grant source that
+// cannot be reached (or has not synced) denies with
+// EGRESS_GRANT_SOURCE_ERROR.
 package main
 
 import (
+	"context"
 	"flag"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/wrossmorrow/envoy-extproc-sdk-go"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/grants"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctorsrv"
 )
 
@@ -32,8 +41,9 @@ func (a *allowList) Set(v string) error {
 func main() {
 	var allow allowList
 	serverOptionsPath := flag.String("server-options", "", "path to extproc server options YAML (see SDK NewServerOptionsFromYaml); defaults apply when unset")
-	namespace := flag.String("namespace", "", "static caller namespace stub (TokenReview cache lands in a later milestone)")
-	serviceAccount := flag.String("service-account", "", "static caller service-account stub (TokenReview cache lands in a later milestone)")
+	namespace := flag.String("namespace", "", "the pod's own namespace, set via the downward API; part of the EgressGrant scope key {namespace, serviceAccount}. Empty denies every non-static host (EGRESS_REQUEST_INVALID) and disables the grant watch.")
+	serviceAccount := flag.String("service-account", "", "the pod's own ServiceAccount name, set via the downward API; part of the EgressGrant scope key {namespace, serviceAccount}. Empty denies every non-static host (EGRESS_REQUEST_INVALID).")
+	kubeconfig := flag.String("kubeconfig", "", "kubeconfig used to watch EgressGrant CRs in --namespace; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
 	flag.Var(&allow, "allow", "allowlist entry (repeatable; exact hostname or *.wildcard). Empty => deny-all (fail closed).")
 	flag.Parse()
@@ -56,9 +66,31 @@ func main() {
 		}
 	}
 
-	p := policy.NewPolicy(allow)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	logger := slog.Default()
-	proc := proctorsrv.NewEgressProcessor(p, proctorsrv.NewStaticCallerResolver(*namespace, *serviceAccount), logger)
+	p := policy.NewPolicy(allow)
+
+	// Watch EgressGrant CRs in the pod's own namespace into the Decider's
+	// grant tier. Without an identity there is no grant scope to match, so
+	// the watch is skipped; a failed watch fails closed (the Decider then
+	// denies non-static hosts with EGRESS_GRANT_SOURCE_ERROR).
+	var source proctor.GrantSource
+	if *namespace != "" {
+		src, err := grants.StartSource(ctx, *kubeconfig, *namespace, logger)
+		if err != nil {
+			logger.Error("failed to start EgressGrant informer; dynamic grants denied (fail closed)", "error", err)
+		} else {
+			logger.Info("watching EgressGrant CRs", "namespace", *namespace)
+			source = src
+		}
+	} else {
+		logger.Warn("--namespace unset; caller identity empty and EgressGrant watch disabled: non-static hosts will be denied (fail closed)")
+	}
+
+	decider := proctor.NewDecider(p, source, nil)
+	proc := proctorsrv.NewEgressProcessor(decider, proctorsrv.NewStaticCallerResolver(*namespace, *serviceAccount), logger)
 	if err := extproc.Serve(opts, proc, logger); err != nil {
 		logger.Error("ext_proc server exited", "error", err)
 		os.Exit(1)

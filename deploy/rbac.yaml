@@ -174,3 +174,51 @@ subjects:
   - kind: ServiceAccount
     name: egress-admin
     namespace: agentrunner-egress
+---
+# Decision-point grant watch (namespaced, per runner namespace) — documented
+# here per docs/ARCHITECTURE.md § Config delivery ("RBAC to document").
+#
+# The decision point runs as a sidecar next to Envoy in each runner
+# namespace and watches EgressGrant CRs in its own namespace only: an
+# EgressGrant authorizes only the namespace its object lives in, and the
+# grant scope key {namespace, ServiceAccount} comes from the pod's own
+# downward-API identity (--namespace/--service-account). It needs
+# get/list/watch on egressgrants.egress.agentrunner.dev and nothing else.
+#
+# The proctor ClusterRole above already carries these verbs cluster-wide,
+# so a cluster may rely on it. For tighter scoping (recommended where
+# runner namespaces are known), apply this template in every runner
+# namespace instead — fill in the namespace and the decision-point
+# ServiceAccount name before applying. Failure mode is fail closed:
+# without the Role, no grants are ever read and non-static hosts deny with
+# EGRESS_GRANT_SOURCE_ERROR.
+#
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: Role
+# metadata:
+#   name: agentrunner-envoyegress-decision-point
+#   namespace: <runner-namespace>
+#   labels:
+#     app.kubernetes.io/name: agentrunner-envoyegress
+#     app.kubernetes.io/component: decision-point
+# rules:
+#   - apiGroups: ["egress.agentrunner.dev"]
+#     resources: ["egressgrants"]
+#     verbs: ["get", "list", "watch"]
+# ---
+# apiVersion: rbac.authorization.k8s.io/v1
+# kind: RoleBinding
+# metadata:
+#   name: agentrunner-envoyegress-decision-point
+#   namespace: <runner-namespace>
+#   labels:
+#     app.kubernetes.io/name: agentrunner-envoyegress
+#     app.kubernetes.io/component: decision-point
+# roleRef:
+#   apiGroup: rbac.authorization.k8s.io
+#   kind: Role
+#   name: agentrunner-envoyegress-decision-point
+# subjects:
+#   - kind: ServiceAccount
+#     name: <decision-point-service-account>
+#     namespace: <runner-namespace>

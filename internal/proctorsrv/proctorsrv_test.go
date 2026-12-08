@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
@@ -16,7 +17,14 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 )
+
+// noGrants is a GrantSource with no dynamic grants: a host outside the
+// static allowlist then denies with EGRESS_GRANT_REQUIRED.
+func noGrants() proctor.GrantSource {
+	return proctor.GrantFunc(func() ([]proctor.EgressGrant, error) { return nil, nil })
+}
 
 // streamFake is a minimal local extprocv3.ExternalProcessor_ProcessServer fed
 // queued ProcessingRequests (the SDK's own processStreamFake in server_test.go
@@ -84,8 +92,6 @@ func runRequestHeaders(t *testing.T, proc *EgressProcessor, headers ...*corev3.H
 }
 
 func TestEgressProcessor(t *testing.T) {
-	p := policy.NewPolicy([]string{"pypi.org", "*.internal.example.com"})
-
 	cases := []struct {
 		name        string
 		headers     []*corev3.HeaderValue
@@ -95,18 +101,20 @@ func TestEgressProcessor(t *testing.T) {
 		{"allow-exact", []*corev3.HeaderValue{hdr(":authority", "pypi.org")}, true, policy.ReasonAllowedStatic},
 		{"allow-wildcard-sub", []*corev3.HeaderValue{hdr(":authority", "a.b.internal.example.com")}, true, policy.ReasonAllowedStatic},
 		{"allow-wildcard-apex", []*corev3.HeaderValue{hdr(":authority", "internal.example.com")}, true, policy.ReasonAllowedStatic},
-		{"deny-exact", []*corev3.HeaderValue{hdr(":authority", "evil.example.org")}, false, policy.ReasonHostNotAllowed},
-		{"deny-wildcard-nonmatch", []*corev3.HeaderValue{hdr("host", "public.example.com")}, false, policy.ReasonHostNotAllowed},
+		{"deny-exact", []*corev3.HeaderValue{hdr(":authority", "evil.example.org")}, false, proctor.ReasonGrantRequired},
+		{"deny-wildcard-nonmatch", []*corev3.HeaderValue{hdr("host", "public.example.com")}, false, proctor.ReasonGrantRequired},
 		{"missing-host", nil, false, policy.ReasonHostInvalid},
 		{"invalid-host", []*corev3.HeaderValue{hdr(":authority", "not a host!")}, false, policy.ReasonHostInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			proc := NewEgressProcessor(p, NewStaticCallerResolver("agents", "agent"), slog.Default())
+			p := policy.NewPolicy([]string{"pypi.org", "*.internal.example.com"})
+			dec := proctor.NewDecider(p, noGrants(), nil)
+			proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent"), slog.Default())
 			resp := runRequestHeaders(t, proc, tc.headers...)
-			want := p.Evaluate(targetHostFor(tc.headers))
+			want := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent", Host: targetHostFor(tc.headers)})
 			if want.Reason != tc.wantReason {
-				t.Fatalf("policy reason = %q, want %q", want.Reason, tc.wantReason)
+				t.Fatalf("decision reason = %q, want %q", want.Reason, tc.wantReason)
 			}
 			if tc.wantAllowed {
 				if imm := resp.GetImmediateResponse(); imm != nil {
@@ -156,7 +164,8 @@ func targetHostFor(headers []*corev3.HeaderValue) string {
 
 func TestHostExtraction(t *testing.T) {
 	p := policy.NewPolicy([]string{"pypi.org"})
-	proc := NewEgressProcessor(p, NewStaticCallerResolver("", ""), slog.Default())
+	dec := proctor.NewDecider(p, noGrants(), nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent"), slog.Default())
 
 	t.Run("stripPort", func(t *testing.T) {
 		cases := map[string]string{
@@ -205,7 +214,8 @@ func TestDenialIsLogged(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	p := policy.NewPolicy([]string{"pypi.org"})
-	proc := NewEgressProcessor(p, NewStaticCallerResolver("agents", "agent-sa"), logger)
+	dec := proctor.NewDecider(p, noGrants(), nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), logger)
 
 	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org:443"))
 	if imm := resp.GetImmediateResponse(); imm == nil {
@@ -224,7 +234,7 @@ func TestDenialIsLogged(t *testing.T) {
 	}
 	for key, want := range map[string]string{
 		"host":                   "evil.example.org",
-		"reason":                 policy.ReasonHostNotAllowed,
+		"reason":                 proctor.ReasonGrantRequired,
 		"caller_namespace":       "agents",
 		"caller_service_account": "agent-sa",
 	} {
@@ -244,27 +254,78 @@ func TestCallerResolver(t *testing.T) {
 		t.Fatal("denying resolver should error")
 	}
 
-	// A resolver error must not change the policy decision: an allowed host
-	// still continues, with unknown identity recorded in dynamic metadata.
-	p := policy.NewPolicy([]string{"pypi.org"})
-	proc := NewEgressProcessor(p, DenyingCallerResolver{}, slog.Default())
+	// Identity is an enforcement input: a resolver error means the grant
+	// scope key is unknown, so even a statically allowed host is denied
+	// fail closed with EGRESS_REQUEST_INVALID.
+	dec := proctor.NewDecider(policy.NewPolicy([]string{"pypi.org"}), noGrants(), nil)
+	proc := NewEgressProcessor(dec, DenyingCallerResolver{}, slog.Default())
 	resp := runRequestHeaders(t, proc, hdr(":authority", "pypi.org"))
-	if resp.GetImmediateResponse() != nil {
-		t.Fatalf("allowed host with resolver error should continue, got %T", resp.Response)
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatalf("host with resolver error should be denied, got %T", resp.Response)
 	}
-	md := resp.GetDynamicMetadata().GetFields()[MetadataNamespace].GetStructValue()
-	if md == nil {
-		t.Fatalf("missing %q namespace in dynamic metadata", MetadataNamespace)
+	if code := imm.GetStatus().GetCode(); code != typev3.StatusCode_Forbidden {
+		t.Errorf("status = %v, want 403", code)
 	}
-	for key, want := range map[string]string{"caller_namespace": UnknownCaller, "caller_service_account": UnknownCaller} {
-		if got := md.GetFields()[key].GetStringValue(); got != want {
-			t.Errorf("metadata %s = %q, want %q", key, got, want)
+	var reason string
+	for _, h := range imm.GetHeaders().GetSetHeaders() {
+		if h.GetHeader().GetKey() == ReasonHeader {
+			reason = string(h.GetHeader().GetRawValue())
 		}
+	}
+	if reason != proctor.ReasonRequestInvalid {
+		t.Errorf("%s = %q, want %q", ReasonHeader, reason, proctor.ReasonRequestInvalid)
+	}
+}
+
+// TestEmptyIdentityDenies verifies the fail-closed identity path: an empty
+// {namespace, serviceAccount} denies even a statically allowed host with
+// EGRESS_REQUEST_INVALID, because the grant scope key is unknown.
+func TestEmptyIdentityDenies(t *testing.T) {
+	dec := proctor.NewDecider(policy.NewPolicy([]string{"pypi.org"}), noGrants(), nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("", ""), slog.Default())
+	resp := runRequestHeaders(t, proc, hdr(":authority", "pypi.org"))
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatalf("empty identity should deny even static hosts, got %T", resp.Response)
+	}
+	if !strings.Contains(string(imm.GetBody()), proctor.ReasonRequestInvalid) {
+		t.Errorf("body = %q, want it to carry %q", imm.GetBody(), proctor.ReasonRequestInvalid)
+	}
+}
+
+// TestGrantAllowViaProcessor verifies the two-tier flow end to end: a host
+// outside the static allowlist is allowed when a matching dynamic grant
+// covers it for this caller identity.
+func TestGrantAllowViaProcessor(t *testing.T) {
+	g, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          []string{"grants.example.org"},
+		Namespace:      "agents",
+		ServiceAccount: "agent-sa",
+		ExpiresAt:      time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("NewGrant: %v", err)
+	}
+	source := proctor.GrantFunc(func() ([]proctor.EgressGrant, error) { return []proctor.EgressGrant{g}, nil })
+	dec := proctor.NewDecider(policy.NewPolicy([]string{"pypi.org"}), source, nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), slog.Default())
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "grants.example.org"))
+	if imm := resp.GetImmediateResponse(); imm != nil {
+		t.Fatalf("grant-covered host should continue, got 403: %s", imm.GetBody())
+	}
+
+	// A different service account is out of scope: denied.
+	other := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "other-sa"), slog.Default())
+	resp = runRequestHeaders(t, other, hdr(":authority", "grants.example.org"))
+	if imm := resp.GetImmediateResponse(); imm == nil || !strings.Contains(string(imm.GetBody()), proctor.ReasonGrantScopeMismatch) {
+		t.Fatalf("out-of-scope grant should deny with %q, got %T", proctor.ReasonGrantScopeMismatch, resp.Response)
 	}
 }
 
 func TestProcessorContract(t *testing.T) {
-	var proc extproc.RequestProcessor = NewEgressProcessor(policy.NewPolicy(nil), NewStaticCallerResolver("", ""), slog.Default())
+	var proc extproc.RequestProcessor = NewEgressProcessor(nil, NewStaticCallerResolver("", ""), slog.Default())
 	if proc.GetName() != ProcessorName {
 		t.Errorf("GetName = %q", proc.GetName())
 	}

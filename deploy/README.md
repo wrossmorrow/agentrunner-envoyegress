@@ -31,12 +31,14 @@ pod's own ServiceAccount), `/healthz` on `:8080` served by both binaries.
 
 - **Decision-point enforcement plane** (SA `decision-point`, sidecar in
   runner pods): namespaced `get/list/watch` on `egressgrants` — nothing else,
-  no CR write verbs. Its local decision cache is fed by watching grants; a
-  stale cache can only produce denials (fail closed). RBAC in `rbac.yaml`
-  ships the reference Role/RoleBinding in `agentrunner-egress`; the
-  agentrunner render must replicate the SA + Role + RoleBinding into each
-  runner namespace. No `tokenreviews`: caller identity is the pod's own
-  ServiceAccount, not a TokenReview of a sidecar-audience token.
+  no CR write verbs. It watches EgressGrant CRs in its own namespace only
+  (the grant scope key is the pod's own downward-API identity); its local
+  decision cache is fed by watching grants; a stale cache can only produce
+  denials (fail closed). RBAC in `rbac.yaml` ships the reference
+  Role/RoleBinding in `agentrunner-egress`; the agentrunner render must
+  replicate the SA + Role + RoleBinding into each runner namespace.
+  No `tokenreviews`: caller identity is the pod's own ServiceAccount, not a
+  TokenReview of a sidecar-audience token.
 - **Central proctor / grant writer** (SA `agentrunner-egress/proctor`):
   full CRUD + `status` writes on `egressgrants`, cluster-scoped (grants are
   written in runner namespaces). The admin write path below validates
