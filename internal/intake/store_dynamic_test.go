@@ -50,6 +50,30 @@ func TestHelpers(t *testing.T) {
 		}
 	})
 
+	// Issue #47: approvedAt anchors the expiry for approved CRs.
+	t.Run("Expiry anchors on approvedAt", func(t *testing.T) {
+		a := approvedCR("agents", "e1", "pypi.org", "90m", created, "admin-1")
+		approvedAt := created.Add(2 * time.Hour)
+		a.Object["spec"].(map[string]any)["approvedAt"] = approvedAt.UTC().Format(time.RFC3339)
+		exp, ok := Expiry(a)
+		if !ok {
+			t.Fatal("Expiry must succeed for an approvedAt-anchored CR")
+		}
+		if want := approvedAt.Add(90 * time.Minute); !exp.Equal(want) {
+			t.Errorf("Expiry = %v, want %v (approvedAt + TTL)", exp, want)
+		}
+	})
+
+	t.Run("Expiry rejects bad approvedAt", func(t *testing.T) {
+		// An unparseable approvedAt is not decidable: fail closed, and never
+		// silently fall back to creationTimestamp.
+		a := approvedCR("agents", "e1", "pypi.org", "90m", created, "admin-1")
+		a.Object["spec"].(map[string]any)["approvedAt"] = "yesterday-ish"
+		if _, ok := Expiry(a); ok {
+			t.Error("Expiry must reject a malformed approvedAt")
+		}
+	})
+
 	t.Run("Expiry rejects bad ttl", func(t *testing.T) {
 		for _, ttl := range []string{"", "soon", "0s", "-5m", "169h"} {
 			p := pendingCR("agents", "e1", "pypi.org", ttl, created)

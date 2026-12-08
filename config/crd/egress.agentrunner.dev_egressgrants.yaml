@@ -10,7 +10,10 @@
 #   - spec.state is the approval state machine (issue #46): pending | approved
 #     | denied, defaulting to pending. Transitions are only allowed from
 #     pending (approved and denied are terminal; the only way out is delete),
-#     and spec.approvedBy is required exactly when state=approved. The
+#     and spec.approvedBy is required exactly when state=approved. spec.approvedAt
+#     (issue #47) is an immutable RFC3339 timestamp required exactly when
+#     state=approved: it anchors the grant TTL (approvedAt + spec.ttl), so a
+#     late approval gets the full TTL from the approval moment. The
 #     enforcement plane (internal/grants.ConvertGrant) additionally refuses
 #     any CR whose state is not explicitly "approved", so a bypassed
 #     admission can never yield an enforceable grant.
@@ -97,6 +100,30 @@ spec:
                   message: >-
                     spec.approvedBy is required when spec.state is
                     "approved": an approved grant must name its approver
+                # approvedAt (issue #47): the approval timestamp anchors the
+                # TTL (expiry = approvedAt + spec.ttl). Required exactly when
+                # state=approved (enforcement falls back to
+                # creationTimestamp + spec.ttl for approved CRs predating the
+                # field — a documented version-compat window), forbidden
+                # otherwise, and immutable once set (an approved grant's
+                # expiry must not be extendable by rewriting approvedAt).
+                - rule: >-
+                    !has(self.approvedAt) || self.state == 'approved'
+                  message: >-
+                    spec.approvedAt may only be set when spec.state is
+                    "approved" (pending and denied CRs must not carry an
+                    approval timestamp)
+                - rule: >-
+                    self.state != 'approved' || has(self.approvedAt)
+                  message: >-
+                    spec.approvedAt is required when spec.state is
+                    "approved": the approval timestamp anchors the grant TTL
+                - rule: >-
+                    !has(oldSelf.approvedAt) || self.approvedAt == oldSelf.approvedAt
+                  message: >-
+                    spec.approvedAt is immutable once set: an approved
+                    grant's expiry (approvedAt + spec.ttl) must not be
+                    rewritable
               properties:
                 ttl:
                   type: string
@@ -153,6 +180,19 @@ spec:
                     enforced) and absent otherwise; enforcement refuses a
                     CR without it even if state says approved (defense in
                     depth, internal/grants.ConvertGrant).
+                  maxLength: 253
+                approvedAt:
+                  type: string
+                  format: date-time
+                  description: >-
+                    RFC3339 approval timestamp (issue #47). Required exactly
+                    when spec.state is "approved" (CEL enforced) and absent
+                    otherwise; immutable once set. Enforcement computes the
+                    expiry as approvedAt + spec.ttl, so a grant approved long
+                    after its escalation still gets its full TTL from the
+                    approval moment. Approved CRs predating the field
+                    (no approvedAt) fall back to creationTimestamp + spec.ttl
+                    in enforcement — a documented version-compat window.
                   maxLength: 253
                 scope:
                   type: object

@@ -126,9 +126,15 @@ func IsPending(u *unstructured.Unstructured) bool {
 	return err == nil && strings.TrimSpace(v) == ""
 }
 
-// Expiry computes the CR's expiry (creationTimestamp + spec.ttl). ok is
-// false when the TTL or the creation timestamp is missing or unparseable —
-// callers treat that as "not decidable" and fail closed (skip, never allow).
+// Expiry computes the CR's expiry: spec.approvedAt + spec.ttl when the CR
+// carries spec.approvedAt (an RFC3339 approval timestamp, issue #47 —
+// approvals are stamped, so a grant gets its full TTL from the approval
+// moment); otherwise creationTimestamp + spec.ttl. The fallback keeps
+// enforcement of CRs predating the approvedAt field (a documented
+// version-compat window) and covers pending CRs, which must never carry an
+// approval timestamp. ok is false when the TTL or the anchor (approvedAt,
+// failing that creationTimestamp) is missing or unparseable — callers treat
+// that as "not decidable" and fail closed (skip, never allow).
 func Expiry(u *unstructured.Unstructured) (exp time.Time, ok bool) {
 	if u == nil {
 		return time.Time{}, false
@@ -141,11 +147,19 @@ func Expiry(u *unstructured.Unstructured) (exp time.Time, ok bool) {
 	if err != nil || ttl <= 0 || ttl > maxTTL {
 		return time.Time{}, false
 	}
-	created := u.GetCreationTimestamp()
-	if created.IsZero() {
+	anchor := u.GetCreationTimestamp()
+	if approvedAtRaw, found, err := unstructured.NestedString(u.Object, "spec", "approvedAt"); err == nil && found && strings.TrimSpace(approvedAtRaw) != "" {
+		parsed, err := time.Parse(time.RFC3339, approvedAtRaw)
+		if err != nil {
+			// Malformed approvedAt: not decidable — fail closed.
+			return time.Time{}, false
+		}
+		anchor = metav1.NewTime(parsed)
+	}
+	if anchor.IsZero() {
 		return time.Time{}, false
 	}
-	return created.Add(ttl), true
+	return anchor.Add(ttl), true
 }
 
 // Ref returns the canonical CR reference "namespace/name" used in

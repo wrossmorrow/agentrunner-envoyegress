@@ -192,6 +192,24 @@ func TestCRD(t *testing.T) {
 			t.Errorf("CRD missing spec.state element %q (issue #46 state machine)", want)
 		}
 	}
+
+	// approvedAt (issue #47): the immutable RFC3339 approval timestamp
+	// anchors the grant TTL (approvedAt + spec.ttl). Required exactly when
+	// state=approved, forbidden otherwise, immutable once set (CEL rule
+	// against oldSelf); enforcement falls back to creationTimestamp + TTL
+	// for approved CRs predating the field. A drifted rule here would let a
+	// caller move a grant's expiry by rewriting approvedAt.
+	for _, want := range []string{
+		"approvedAt:",
+		"format: date-time",
+		"!has(self.approvedAt) || self.state == 'approved'",
+		"self.state != 'approved' || has(self.approvedAt)",
+		"!has(oldSelf.approvedAt) || self.approvedAt == oldSelf.approvedAt",
+	} {
+		if !strings.Contains(crd, want) {
+			t.Errorf("CRD missing spec.approvedAt element %q (issue #47 approvedAt-anchored TTL)", want)
+		}
+	}
 }
 
 // verbsForGrants extracts the verbs on the egressgrants rule from a manifest.
