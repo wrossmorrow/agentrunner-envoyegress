@@ -477,8 +477,11 @@ func TestPendingTTLOption(t *testing.T) {
 	}
 }
 
-// gatingStore blocks the first Get until release is closed (or its ctx is
-// done), which is how the in-flight commit bound (issue #35) is exercised.
+// gatingStore blocks the first Get until release is closed, ignoring ctx
+// cancellation. That is how the in-flight commit bound (issue #35) is
+// exercised: a call that reaches the store without holding a resolveSem slot
+// cannot be rescued by ctx cancellation, so it would hang past the test
+// deadline if the semaphore were missing or misplaced.
 type gatingStore struct {
 	Store
 	entered chan struct{}
@@ -491,7 +494,9 @@ func (g *gatingStore) Get(ctx context.Context, namespace, name string) (*unstruc
 	select {
 	case <-g.release:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		// Ignore cancellation on purpose: only the resolveSem ctx path may
+		// abandon a queued call before it reaches the store (see comment).
+		<-g.release
 	}
 	return g.Store.Get(ctx, namespace, name)
 }
@@ -520,10 +525,11 @@ func TestResolveBoundedInFlightCommits(t *testing.T) {
 		t.Fatal("first commit never started")
 	}
 
-	// Second Resolve over the cap: it must queue, not commit. Releasing the
-	// gate before cancel would prove it: the queued call would then run, so
-	// a prompt answer after cancel (with the gate still shut) shows it never
-	// reached the store.
+	// Second Resolve over the cap: it must queue, not commit. The gate
+	// ignores ctx cancellation, so only the semaphore's ctx path can abandon
+	// this call before the store: assert (a) it has not answered while ctx2
+	// is live, and (b) it answers promptly once ctx2 is cancelled. Without
+	// the resolveSem select, (b) would hang (the gate would never release).
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	done2 := make(chan result, 1)
 	go func() {
@@ -531,7 +537,12 @@ func TestResolveBoundedInFlightCommits(t *testing.T) {
 		done2 <- result{resp, err}
 	}()
 	time.Sleep(50 * time.Millisecond) // let it reach the semaphore
-	cancel2()                         // caller disconnects while queued
+	select {
+	case r := <-done2:
+		t.Fatalf("over-cap Resolve answered before its caller cancelled (gate is shut): %+v", r)
+	default: // queued on the semaphore, not in the store
+	}
+	cancel2() // caller disconnects while queued
 	select {
 	case r := <-done2:
 		if r.err != nil {
