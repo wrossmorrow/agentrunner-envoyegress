@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+package egress.v1;
+
+option go_package = "github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1;egressv1";
+
+// EgressService is the escalation RPC surface between decision points
+// (distributed ext_proc servers in runner pods) and the central proctor.
+//
+// Per docs/ARCHITECTURE.md: a decision point calls Resolve when it cannot
+// decide locally (no static match, no covering grant). The proctor's initial
+// answer policy is deny + a recorded escalation reference; richer answers
+// may come later. The RPC itself carries no enforcement authority: the
+// decision point owns the local decision and the ~30s hold.
+service EgressService {
+  // Resolve asks the proctor what to do about a host a decision point could
+  // not decide on. Always returns a response (never an error-only failure):
+  // transport errors at the call site mean "deny", fail closed.
+  rpc Resolve(ResolveRequest) returns (ResolveResponse);
+}
+
+message ResolveRequest {
+  // Host the workload tried to reach (normalized lowercase hostname, no
+  // port, no scheme — the decision-point contract).
+  string host = 1;
+  // Namespace of the requesting workload.
+  string namespace = 2;
+  // ServiceAccount of the requesting workload.
+  string service_account = 3;
+  // Reason the decision point could not decide, one of the stable reason
+  // codes from the enforcement core (e.g. EGRESS_GRANT_REQUIRED).
+  string reason = 4;
+  // Opaque identifier of the decision point instance (pod name or similar),
+  // for escalation provenance.
+  string decision_point_id = 5;
+}
+
+message ResolveResponse {
+  // Decision: true allows, false denies. Initial proctor policy is always
+  // false; the field exists so later policies do not require a wire change.
+  bool allowed = 1;
+  // Stable reason code for the answer (e.g. EGRESS_GRANT_REQUIRED).
+  string reason = 2;
+  // Agent-readable guidance rendered into the 403 body; the decision point
+  // passes this through rather than inventing its own text.
+  string guidance = 3;
+  // Reference to the recorded escalation (e.g. the pending EgressGrant CR
+  // name committed by the proctor), empty when nothing was recorded.
+  string escalation_ref = 4;
+}

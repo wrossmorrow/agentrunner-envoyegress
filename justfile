@@ -33,10 +33,27 @@ test-v:
 lint-workflows:
     actionlint
 
+# lint proto files (requires buf)
+proto-lint:
+    buf lint
+
+# check proto formatting (diff only, fails on drift)
+proto-fmt-check:
+    buf format -d --exit-code
+
+# regenerate gRPC/protobuf Go code into gen/ (requires buf, protoc-gen-go,
+# protoc-gen-go-grpc on PATH)
+proto-gen:
+    buf generate
+
+# check proto API compatibility against the base branch
+proto-breaking BASE="main":
+    buf breaking --against '.git#branch={{BASE}}'
+
 alias validate := check
 
 # run all formatting, static, build, and test validations
-check: fmt-check vet build test
+check: fmt-check proto-lint proto-fmt-check vet build test
 
 # lint Dockerfiles with hadolint
 lint-docker:
