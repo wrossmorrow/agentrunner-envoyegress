@@ -378,6 +378,82 @@ func TestDecisionPointManifest(t *testing.T) {
 	}
 }
 
+// parseAllowFlags extracts the --allow entry values from a manifest.
+func parseAllowFlags(t *testing.T, manifest string) map[string]bool {
+	t.Helper()
+	matches := regexp.MustCompile(`--allow=(\S+)`).FindAllStringSubmatch(manifest, -1)
+	if len(matches) == 0 {
+		t.Fatal("manifest has no --allow entries")
+	}
+	out := map[string]bool{}
+	for _, m := range matches {
+		out[m[1]] = true
+	}
+	return out
+}
+
+// parseSNIserverNames extracts the server_names list from the bootstrap's
+// SNI filter-chain match.
+func parseSNIserverNames(t *testing.T, bootstrap string) map[string]bool {
+	t.Helper()
+	lines := strings.Split(bootstrap, "\n")
+	out := map[string]bool{}
+	for i, ln := range lines {
+		if strings.TrimSpace(ln) != "server_names:" {
+			continue
+		}
+		for _, next := range lines[i+1:] {
+			trimmed := strings.TrimSpace(next)
+			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+				continue
+			}
+			if !strings.HasPrefix(trimmed, "- ") {
+				break
+			}
+			entry := strings.TrimPrefix(trimmed, "- ")
+			out[strings.Trim(strings.TrimSpace(entry), `"`)] = true
+		}
+		return out
+	}
+	t.Fatal("bootstrap has no server_names list")
+	return nil
+}
+
+// TestAllowListMirrorsBootstrapSNI enforces the bootstrap header's
+// requirement that the SNI passthrough chain mirrors the decision-point's
+// --allow list: an allowlisted name missing from server_names dies in the
+// default HCM (a TLS ClientHello is not parseable as HTTP), and an SNI entry
+// not in the --allow list passes the SNI matcher without being an intended
+// egress destination. Policy wildcards also match the apex, but Envoy's
+// server_names wildcard does not, so each "*.name" entry additionally needs
+// an explicit apex.
+func TestAllowListMirrorsBootstrapSNI(t *testing.T) {
+	dp := mustRead(t, "deploy/decision-point.yaml")
+	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+
+	allow := parseAllowFlags(t, dp)
+	sni := parseSNIserverNames(t, bs)
+
+	expected := map[string]bool{}
+	for entry := range allow {
+		expected[entry] = true
+		if strings.HasPrefix(entry, "*.") {
+			expected[strings.TrimPrefix(entry, "*")] = true
+		}
+	}
+
+	for entry := range expected {
+		if !sni[entry] {
+			t.Errorf("bootstrap SNI server_names missing %q: the SNI list must mirror the decision-point --allow list", entry)
+		}
+	}
+	for entry := range sni {
+		if !expected[entry] {
+			t.Errorf("bootstrap SNI server_names carries %q, which is not in the decision-point --allow list: the SNI list must mirror it", entry)
+		}
+	}
+}
+
 func TestEnvoyBootstrapContract(t *testing.T) {
 	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
 

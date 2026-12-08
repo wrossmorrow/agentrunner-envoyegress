@@ -84,8 +84,7 @@ data:
             - filter_chain_match:
                 server_names:
                   - pypi.org
-                  - internal.example.com
-                  - "*.internal.example.com"
+                  - registry.npmjs.org
               filters:
                 - name: envoy.filters.network.tcp_proxy
                   typed_config:
