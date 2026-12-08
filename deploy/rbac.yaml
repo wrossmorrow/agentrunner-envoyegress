@@ -15,8 +15,11 @@
 #     TokenReview (nothing in code does TokenReview today; caller identity
 #     comes from the pod's own ServiceAccount, and tokenreviews create is
 #     re-added only with the escalation identity threat model).
-#   - Admin write path (SA "egress-admin"): create/update/patch on
-#     EgressGrants only. No watch/list on runtime config, no pod access.
+#   - Admin write path (SA "egress-admin"): get + create/update/patch on
+#     EgressGrants only. No list/watch on runtime config, no pod access.
+#     `get` is the approval flow's mandatory pre-read (`proctor approve`
+#     validates the pending CR before writing it) — without it the shipped
+#     admin credential 403s before any validation or write happens.
 #     This ClusterRoleBinding is explicitly NOT granted to the proctor or
 #     decision-point SAs.
 #
@@ -26,12 +29,15 @@
 # wildcard). A namespaced admin Role in agentrunner-egress therefore only
 # ever produces grants for callers in agentrunner-egress, which contains no
 # agent workloads. Runner namespaces are unknown at manifest time, so the
-# shipped binding shape must be cluster-scoped (create/update/patch on
+# shipped binding shape must be cluster-scoped (get + create/update/patch on
 # egressgrants only). If you prefer tighter scoping, replace the
 # ClusterRole/ClusterRoleBinding below with per-runner-namespace
 # Role/RoleBindings — that is a required install step in that case, or
 # grants will silently never match (the failure mode is fail-closed: no
 # grant, no allow).
+# NOTE: this file is automerge-blocked (.github/automerge-policy.json
+# blockedPaths) — the egress-admin `get` verb added for the `proctor approve`
+# pre-read requires human review before merge.
 #
 # Apply order: this file before the NetworkPolicy and Deployment.
 apiVersion: v1
@@ -148,7 +154,8 @@ metadata:
 ---
 # Cluster-scoped on purpose: grants must be creatable in the namespaces of
 # the callers they authorize (runner namespaces), which are not known at
-# manifest time. Verbs stay create/update/patch on egressgrants only.
+# manifest time. Verbs stay get + create/update/patch on egressgrants only
+# (no list/watch).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -157,11 +164,14 @@ metadata:
     app.kubernetes.io/name: agentrunner-envoyegress
     app.kubernetes.io/component: admin
 rules:
-  # Write the CR only — the Kubernetes API is the single source of truth for
-  # grants. No watch/list on runtime config, no pod access, no secrets.
+  # The CR only — the Kubernetes API is the single source of truth for
+  # grants. `get` is the approval flow's mandatory pre-read (the admin
+  # path validates the pending CR before committing the update); writes
+  # stay create/update/patch. No list/watch on runtime config, no pod
+  # access, no secrets.
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants"]
-    verbs: ["create", "update", "patch"]
+    verbs: ["get", "create", "update", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

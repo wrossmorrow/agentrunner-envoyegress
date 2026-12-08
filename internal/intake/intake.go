@@ -341,10 +341,17 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 		default:
 			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
 				// Lapsed pending escalation: reap it and commit a fresh one
-				// (a new creationTimestamp restarts the TTL window).
+				// (a new creationTimestamp restarts the TTL window). The
+				// delete carries a resourceVersion precondition: if the CR
+				// changed concurrently (e.g. an approval committed between
+				// this read and the delete), the lapsed decision is stale —
+				// never destroy the changed state; reuse the CR instead.
 				s.logger.Info("reaping lapsed pending escalation",
 					slog.String("ref", Ref(existing)))
-				if derr := s.store.Delete(ctx, existing.GetNamespace(), existing.GetName()); derr != nil && !notFound(derr) {
+				if derr := s.store.DeleteIfUnchanged(ctx, existing.GetNamespace(), existing.GetName(), existing.GetResourceVersion()); derr != nil && !notFound(derr) {
+					if conflict(derr) {
+						return Ref(existing), OutcomeReused, nil
+					}
 					return "", "", fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
 				}
 			} else {
@@ -457,8 +464,18 @@ func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger 
 		if ok && now.Before(exp) {
 			continue // still open
 		}
-		if err := store.Delete(ctx, obj.GetNamespace(), obj.GetName()); err != nil {
+		// Delete with a precondition on the resourceVersion observed at list
+		// time: a concurrent mutation (e.g. an approval committing between
+		// this read and the delete) makes the lapsed decision stale — skip
+		// the CR, never destroy the changed state (fail closed for the
+		// operator-approved grant and its audit record).
+		if err := store.DeleteIfUnchanged(ctx, obj.GetNamespace(), obj.GetName(), obj.GetResourceVersion()); err != nil {
 			if notFound(err) {
+				continue
+			}
+			if conflict(err) {
+				logger.Info("skipped reap: escalation changed concurrently (e.g. just approved)",
+					slog.String("ref", Ref(obj)))
 				continue
 			}
 			logger.Warn("failed to reap lapsed escalation",

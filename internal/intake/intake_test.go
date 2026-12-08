@@ -302,6 +302,88 @@ func TestResolveClampsCallerControlledFields(t *testing.T) {
 	}
 }
 
+// A concurrent approval that lands between the reaper's list read and its
+// delete must not be destroyed: the delete carries a resourceVersion
+// precondition, so the reaper skips the changed CR (fail closed for the
+// operator-approved grant and its audit record).
+func TestReapSkipsConcurrentlyApprovedCR(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(base)))
+
+	// Simulate the race: an approval commits after the reaper's read but
+	// before its Delete executes.
+	store.beforeDeleteIfUnchanged = func(namespace, name string) {
+		obj, err := store.Get(context.Background(), namespace, name)
+		if err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "admin-1", "spec", "approvedBy"); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+	}
+
+	n, err := ReapExpiredPending(context.Background(), store, base.Add(48*time.Hour), nil)
+	if err != nil {
+		t.Fatalf("ReapExpiredPending: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("a concurrently approved CR must not be reaped, got n=%d", n)
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently approved CR must survive the reaper, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || IsPending(objs[0]) {
+		t.Fatalf("the approval must stand (no longer pending), got %+v", objs)
+	}
+}
+
+// Same precondition guarantee on the intake path: a lapsed pending CR that
+// gets approved concurrently (between commitEscalation's read and its reap
+// delete) must not be destroyed — Resolve reuses the approved CR and still
+// denies.
+func TestResolveLapsedReapDoesNotDestroyConcurrentApproval(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	name := escalationCRName("pypi.org", "agents", "builder")
+	store.seed(pendingCR("agents", name, "pypi.org", "1h", metav1.NewTime(base)))
+
+	store.beforeDeleteIfUnchanged = func(namespace, crName string) {
+		obj, err := store.Get(context.Background(), namespace, crName)
+		if err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if err := unstructured.SetNestedField(obj.Object, "admin-1", "spec", "approvedBy"); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+		if _, err := store.Update(context.Background(), obj); err != nil {
+			t.Fatalf("concurrent approval: %v", err)
+		}
+	}
+
+	clock := base.Add(48 * time.Hour)
+	notifier := &fakeNotifier{}
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("initial answer policy must always deny")
+	}
+	if store.count() != 1 {
+		t.Fatalf("the concurrently approved CR must survive the reap, got %d CRs", store.count())
+	}
+	objs, _ := store.List(context.Background(), "", EscalationLabel)
+	if len(objs) != 1 || IsPending(objs[0]) {
+		t.Fatalf("the approval must stand (no longer pending), got %+v", objs)
+	}
+}
+
 // WithPendingTTL stamps the configured TTL and rejects out-of-range values.
 func TestPendingTTLOption(t *testing.T) {
 	store := newFakeStore()

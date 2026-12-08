@@ -20,7 +20,8 @@
 //     decision-point SA gets namespaced read-only get/list/watch on
 //     egressgrants; the central proctor SA is the grant writer (CRUD +
 //     status writes, cluster-scoped); the admin ClusterRole gets
-//     create/update/patch only (no watch/list, no pod access) and is
+//     get + create/update/patch only (get is the approval flow's mandatory
+//     pre-read; still no list/watch, no pod access) and is
 //     cluster-scoped, because a grant only authorizes the namespace its
 //     object lives in and runner namespaces are unknown at manifest time —
 //     a namespaced admin Role could never serve them; nothing requests
@@ -246,19 +247,28 @@ func TestRBACTrustDomains(t *testing.T) {
 		t.Error("rbac.yaml must not grant tokenreviews: nothing in code does TokenReview today")
 	}
 
-	// Admin path: create/update/patch only; no watch/list, no other resources.
-	// (Comment text mentions "watch/list", so scan the verbs lines, not raw
+	// Admin path: get + create/update/patch only; no list/watch, no other
+	// resources. `get` is the approval flow's mandatory pre-read (`proctor
+	// approve` reads the pending CR before validating and writing it), so it
+	// is required, not optional.
+	// (Comment text mentions "list/watch", so scan the verbs lines, not raw
 	// substrings.)
 	verbLines := regexp.MustCompile(`verbs: \[([^\]]*)\]`).FindAllStringSubmatch(adminClusterRole, -1)
 	if len(verbLines) != 1 {
 		t.Fatalf("admin role should have exactly one rule, found %d", len(verbLines))
 	}
+	adminVerbSet := map[string]bool{}
 	for _, v := range strings.Split(verbLines[0][1], ",") {
-		switch strings.Trim(strings.TrimSpace(v), `"`) {
-		case "create", "update", "patch":
+		verb := strings.Trim(strings.TrimSpace(v), `"`)
+		adminVerbSet[verb] = true
+		switch verb {
+		case "get", "create", "update", "patch":
 		default:
-			t.Errorf("admin role must not have verb %q", strings.Trim(strings.TrimSpace(v), `"`))
+			t.Errorf("admin role must not have verb %q", verb)
 		}
+	}
+	if !adminVerbSet["get"] {
+		t.Error("admin ClusterRole must grant `get` on egressgrants: the `proctor approve` flow's mandatory pre-read 403s without it")
 	}
 	if strings.Count(adminClusterRole, "apiGroups:") != 1 {
 		t.Error("admin role must touch egressgrants only")

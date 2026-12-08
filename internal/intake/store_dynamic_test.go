@@ -127,11 +127,12 @@ func TestDynamicStore(t *testing.T) {
 		t.Error("after setting approvedBy the CR must no longer be pending")
 	}
 
-	// Delete removes it.
-	if err := store.Delete(ctx, "agents", "e2"); err != nil {
-		t.Fatalf("Delete: %v", err)
+	// DeleteIfUnchanged with the observed resourceVersion removes it.
+	rv := after.GetResourceVersion()
+	if err := store.DeleteIfUnchanged(ctx, "agents", "e2", rv); err != nil {
+		t.Fatalf("DeleteIfUnchanged: %v", err)
 	}
 	if _, err := store.Get(ctx, "agents", "e2"); err == nil {
-		t.Error("Get after Delete must fail")
+		t.Error("Get after DeleteIfUnchanged must fail")
 	}
 }

@@ -47,8 +47,13 @@ type Store interface {
 	Create(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error)
 	// Update commits changes to an existing CR.
 	Update(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error)
-	// Delete removes the CR.
-	Delete(ctx context.Context, namespace, name string) error
+	// DeleteIfUnchanged removes the CR only if its resourceVersion still
+	// matches the one observed at read time; a concurrent mutation (e.g. an
+	// approval committing between the read and the delete) yields
+	// apierrors.Conflict instead of silently deleting the changed object.
+	// An empty resourceVersion issues an unconditional delete (objects read
+	// from the API server always carry one).
+	DeleteIfUnchanged(ctx context.Context, namespace, name, resourceVersion string) error
 }
 
 // dynamicStore implements Store over a client-go dynamic client.
@@ -86,8 +91,13 @@ func (s dynamicStore) Update(ctx context.Context, obj *unstructured.Unstructured
 	return s.dyn.Resource(egressGrantGVR).Namespace(obj.GetNamespace()).Update(ctx, obj, metav1.UpdateOptions{})
 }
 
-func (s dynamicStore) Delete(ctx context.Context, namespace, name string) error {
-	return s.dyn.Resource(egressGrantGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
+func (s dynamicStore) DeleteIfUnchanged(ctx context.Context, namespace, name, resourceVersion string) error {
+	opts := metav1.DeleteOptions{}
+	if resourceVersion != "" {
+		rv := resourceVersion
+		opts.Preconditions = &metav1.Preconditions{ResourceVersion: &rv}
+	}
+	return s.dyn.Resource(egressGrantGVR).Namespace(namespace).Delete(ctx, name, opts)
 }
 
 // IsEscalation reports whether the CR carries the escalation-intake label.
@@ -159,6 +169,11 @@ func escalationCRName(host, namespace, serviceAccount string) string {
 // notFound is a small helper so callers can branch on missing objects
 // without importing apierrors at every call site.
 func notFound(err error) bool { return apierrors.IsNotFound(err) }
+
+// conflict reports whether err is a precondition failure from a
+// resourceVersion-guarded delete: the object changed between the read and
+// the delete, so the guarded action must not proceed against the new state.
+func conflict(err error) bool { return apierrors.IsConflict(err) }
 
 // alreadyExists is the counterpart of notFound for create races.
 func alreadyExists(err error) bool { return apierrors.IsAlreadyExists(err) }

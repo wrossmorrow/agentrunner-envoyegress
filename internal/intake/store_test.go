@@ -2,6 +2,7 @@ package intake
 
 import (
 	"context"
+	"fmt"
 	"sort"
 	"sync"
 
@@ -13,7 +14,10 @@ import (
 
 // fakeStore is an in-memory Store for unit tests. It records calls and can
 // be made to fail any operation, which is how the commit-then-notify and
-// fail-closed paths are exercised without a real API server.
+// fail-closed paths are exercised without a real API server. Like the API
+// server, it maintains metadata.resourceVersion: Create/Update stamp a new
+// version, and DeleteIfUnchanged refuses (apierrors.Conflict) when the
+// caller's observed version no longer matches.
 type fakeStore struct {
 	mu   sync.Mutex
 	objs map[string]*unstructured.Unstructured // key: namespace/name
@@ -25,9 +29,17 @@ type fakeStore struct {
 	failUpdate error
 	failDelete error
 
+	// beforeDeleteIfUnchanged, when set, runs before DeleteIfUnchanged
+	// applies its precondition check — tests use it to simulate a concurrent
+	// mutation (e.g. an approval) landing between the read and the delete.
+	// It must not call other fakeStore methods' locks re-entrantly in a way
+	// that deadlocks (it runs before the mutex is taken).
+	beforeDeleteIfUnchanged func(namespace, name string)
+
 	creates int
 	updates int
 	deletes int
+	rvSeq   int
 }
 
 func newFakeStore() *fakeStore {
@@ -39,7 +51,11 @@ func key(namespace, name string) string { return namespace + "/" + name }
 func (f *fakeStore) seed(obj *unstructured.Unstructured) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.objs[key(obj.GetNamespace(), obj.GetName())] = obj.DeepCopy()
+	stored := obj.DeepCopy()
+	// The API server always stamps a resourceVersion; mirror that so
+	// precondition semantics are exercised.
+	stored.SetResourceVersion(f.nextRV())
+	f.objs[key(obj.GetNamespace(), obj.GetName())] = stored
 }
 
 func (f *fakeStore) count() int {
@@ -94,9 +110,17 @@ func (f *fakeStore) Create(_ context.Context, obj *unstructured.Unstructured) (*
 		return nil, apierrors.NewAlreadyExists(schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, obj.GetName())
 	}
 	stored := obj.DeepCopy()
+	stored.SetResourceVersion(f.nextRV())
 	f.objs[k] = stored
 	f.creates++
 	return stored.DeepCopy(), nil
+}
+
+// nextRV stamps the next simulated resourceVersion (API-server-like);
+// callers hold f.mu.
+func (f *fakeStore) nextRV() string {
+	f.rvSeq++
+	return fmt.Sprintf("rv-%d", f.rvSeq)
 }
 
 func (f *fakeStore) Update(_ context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
@@ -110,20 +134,29 @@ func (f *fakeStore) Update(_ context.Context, obj *unstructured.Unstructured) (*
 		return nil, apierrors.NewNotFound(schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, obj.GetName())
 	}
 	stored := obj.DeepCopy()
+	stored.SetResourceVersion(f.nextRV())
 	f.objs[k] = stored
 	f.updates++
 	return stored.DeepCopy(), nil
 }
 
-func (f *fakeStore) Delete(_ context.Context, namespace, name string) error {
+func (f *fakeStore) DeleteIfUnchanged(_ context.Context, namespace, name, resourceVersion string) error {
+	if f.beforeDeleteIfUnchanged != nil {
+		f.beforeDeleteIfUnchanged(namespace, name)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failDelete != nil {
 		return f.failDelete
 	}
 	k := key(namespace, name)
-	if _, exists := f.objs[k]; !exists {
+	obj, exists := f.objs[k]
+	if !exists {
 		return apierrors.NewNotFound(schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, name)
+	}
+	if resourceVersion != "" && obj.GetResourceVersion() != resourceVersion {
+		return apierrors.NewConflict(schema.GroupResource{Group: "egress.agentrunner.dev", Resource: "egressgrants"}, name,
+			fmt.Errorf("the stored object has been modified: resourceVersion %q != observed %q", obj.GetResourceVersion(), resourceVersion))
 	}
 	delete(f.objs, k)
 	f.deletes++

@@ -46,10 +46,12 @@ escalation gRPC surface).
   full CRUD + `status` writes on `egressgrants`, cluster-scoped (grants are
   written in runner namespaces). The admin write path below validates
   invariants before these writes; there is no private grant store.
-- **Admin write path** (SA `agentrunner-egress/egress-admin`): `create/update/patch`
-  on `egressgrants` only. No watch on runtime config, no pod access. Bind only
-  to human/automation identities holding admin credentials; never to `proctor`
-  or `decision-point`.
+- **Admin write path** (SA `agentrunner-egress/egress-admin`): `get` +
+  `create/update/patch` on `egressgrants` only. No list/watch on runtime
+  config, no pod access. `get` is the approval flow's mandatory pre-read
+  (`proctor approve` reads the pending CR before validating and writing it).
+  Bind only to human/automation identities holding admin credentials; never
+  to `proctor` or `decision-point`.
   The admin role is a **ClusterRole** on purpose: an `EgressGrant` authorizes
   the namespace its object lives in (the core compares the grant's namespace
   selector to the caller's namespace; empty = wildcard, and the CRD `spec`
@@ -59,7 +61,7 @@ escalation gRPC surface).
   shipped binding shape must be cluster-scoped. If your policy requires
   tighter scoping, replace the admin `ClusterRole`/`ClusterRoleBinding` in
   `rbac.yaml` with a per-runner-namespace `Role`/`RoleBinding` (same
-  create/update/patch verbs) — that per-namespace binding step is then
+  get + create/update/patch verbs) — that per-namespace binding step is then
   mandatory for each runner namespace, otherwise grants created in
   `agentrunner-egress` will silently never match a caller there. The failure
   mode is fail-closed (no matching grant = deny), never a bypass.
@@ -226,7 +228,9 @@ kubectl auth can-i create egressgrants.egress.agentrunner.dev \
 kubectl auth can-i delete egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:proctor          # expect: yes
 
-# 5. Admin SA: can write (cluster-scoped), cannot watch/list.
+# 5. Admin SA: can get + write (cluster-scoped), cannot watch/list.
+kubectl auth can-i get egressgrants.egress.agentrunner.dev \
+  --as system:serviceaccount:agentrunner-egress:egress-admin   # expect: yes
 kubectl auth can-i create egressgrants.egress.agentrunner.dev \
   --as system:serviceaccount:agentrunner-egress:egress-admin   # expect: yes
 kubectl auth can-i watch egressgrants.egress.agentrunner.dev \
