@@ -35,7 +35,15 @@
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
 //     capabilities, projected SA token, resource bounds, probes),
 //   - the Dockerfiles are multi-stage with a non-root final user and build
-//     their respective commands.
+//     their respective commands,
+//   - the Envoy bootstrap ConfigMap parses against the real Envoy bootstrap
+//     v3 schema (protojson with unknown fields rejected + Envoy's
+//     protovalidate constraints), because CI only ever lints it as YAML and
+//     an unvalidated bootstrap is a startup-failure class of its own
+//     (issue #34: the ext_proc cluster shipped without
+//     http2_protocol_options, which gRPC requires of its upstream). Where a
+//     real envoy binary is available (ENVOY_BIN or PATH), the same rendered
+//     config is additionally run through `envoy --mode validate`.
 //
 // Admin write-path rules (see README.md): the admin path validates invariants
 // and writes the CR only — the Kubernetes API is the single source of truth
@@ -46,11 +54,18 @@
 package deploy
 
 import (
+	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
+	"google.golang.org/protobuf/encoding/protojson"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sigs.k8s.io/yaml"
 	"strings"
 	"testing"
 )
@@ -504,6 +519,91 @@ func TestAllowListMirrorsBootstrapSNI(t *testing.T) {
 			t.Errorf("bootstrap SNI server_names carries %q, which is not in the decision-point --allow list: the SNI list must mirror it", entry)
 		}
 	}
+}
+
+// renderEnvoyBootstrap extracts the data.envoy.yaml payload from the
+// bootstrap ConfigMap and strips its four-space indent, yielding exactly the
+// document Envoy would load.
+func renderEnvoyBootstrap(t *testing.T) string {
+	t.Helper()
+	cm := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
+	const key = "  envoy.yaml: |\n"
+	i := strings.Index(cm, key)
+	if i < 0 {
+		t.Fatal("bootstrap ConfigMap has no data.envoy.yaml key")
+	}
+	var lines []string
+	for _, ln := range strings.Split(cm[i+len(key):], "\n") {
+		if ln == "" {
+			lines = append(lines, "")
+			continue
+		}
+		if !strings.HasPrefix(ln, "    ") {
+			break
+		}
+		lines = append(lines, strings.TrimPrefix(ln, "    "))
+	}
+	return strings.Join(lines, "\n")
+}
+
+// TestEnvoyBootstrapSchema validates the rendered bootstrap against the real
+// Envoy bootstrap v3 protobuf schema: protojson with unknown fields rejected
+// (catches typos, removed/renamed fields, and wrong-shaped typed_config) plus
+// Envoy's protovalidate constraints. CI lints the ConfigMap as YAML only, so
+// this is the first check that the document is a loadable Envoy config at all
+// (issue #34). It runs everywhere `go test` runs — no envoy binary needed.
+// The blank imports above register the concrete filter-extension types the
+// bootstrap's Any-typed typed_config fields reference, so protojson can
+// resolve and schema-check them.
+func TestEnvoyBootstrapSchema(t *testing.T) {
+	jsonDoc, err := yaml.YAMLToJSON([]byte(renderEnvoyBootstrap(t)))
+	if err != nil {
+		t.Fatalf("rendered bootstrap is not valid YAML: %v", err)
+	}
+	var bs bootstrapv3.Bootstrap
+	// protojson rejects unknown fields by default (DiscardUnknown=false),
+	// which is what makes this a schema check rather than a loose parse.
+	if err := protojson.Unmarshal(jsonDoc, &bs); err != nil {
+		t.Fatalf("rendered bootstrap does not parse against the Envoy bootstrap v3 schema: %v", err)
+	}
+	if err := bs.Validate(); err != nil {
+		t.Fatalf("rendered bootstrap violates Envoy bootstrap v3 validation constraints: %v", err)
+	}
+
+	// Issue #34 proper: the ext_proc filter's grpc_service targets the
+	// decision-point cluster, and gRPC requires an HTTP/2-capable upstream.
+	// Assert it structurally rather than by substring so the check cannot be
+	// satisfied by the wrong cluster (or by comment text).
+	for _, c := range bs.StaticResources.Clusters {
+		if c.Name == "decision-point" && c.Http2ProtocolOptions == nil {
+			t.Error("decision-point cluster must set http2_protocol_options: ext_proc grpc_service needs an HTTP/2-capable upstream (issue #34)")
+		}
+	}
+}
+
+// TestEnvoyBootstrapValidateWithRealEnvoy is the ground truth the issue asks
+// for: a real `envoy --mode validate -c envoy.yaml` on the rendered
+// bootstrap. It skips when no envoy binary is available (ENVOY_BIN or PATH);
+// environments without one fall back to the schema-level checks in
+// TestEnvoyBootstrapSchema, and maintainer CI with envoy installed gets the
+// full check automatically.
+func TestEnvoyBootstrapValidateWithRealEnvoy(t *testing.T) {
+	bin := os.Getenv("ENVOY_BIN")
+	if bin == "" {
+		bin, _ = exec.LookPath("envoy")
+	}
+	if bin == "" {
+		t.Skip("no envoy binary (set ENVOY_BIN or put envoy on PATH); schema-level validation runs in TestEnvoyBootstrapSchema")
+	}
+	path := filepath.Join(t.TempDir(), "envoy.yaml")
+	if err := os.WriteFile(path, []byte(renderEnvoyBootstrap(t)), 0o600); err != nil {
+		t.Fatalf("write rendered bootstrap: %v", err)
+	}
+	out, err := exec.Command(bin, "--mode", "validate", "-c", path).CombinedOutput()
+	if err != nil {
+		t.Fatalf("envoy --mode validate failed: %v\n%s", err, out)
+	}
+	t.Logf("envoy --mode validate: %s", out)
 }
 
 func TestEnvoyBootstrapContract(t *testing.T) {
