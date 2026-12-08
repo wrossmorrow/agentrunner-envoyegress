@@ -1,10 +1,12 @@
 package healthz
 
 import (
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestMuxHealthzOK(t *testing.T) {
@@ -77,5 +79,36 @@ func TestStartBindFailure(t *testing.T) {
 
 	if _, _, err := Start(ln.Addr().String()); err == nil {
 		t.Fatal("Start on occupied addr: want error, got nil")
+	}
+}
+
+// TestStartWithHandlerReadHeaderTimeout verifies slowloris hygiene: a
+// connection that opens but never completes its request headers is closed
+// once ReadHeaderTimeout elapses.
+func TestStartWithHandlerReadHeaderTimeout(t *testing.T) {
+	orig := readHeaderTimeout
+	readHeaderTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { readHeaderTimeout = orig })
+
+	addr, stop, err := Start("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer stop()
+
+	conn, err := net.Dial("tcp", addr.String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	// Write a partial request (headers never terminated) and expect the
+	// server to close the connection rather than hold it open.
+	if _, err := conn.Write([]byte("GET /healthz HTTP/1.1\r\nHost: x")); err != nil {
+		t.Fatalf("write partial request: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 1)
+	if _, err := conn.Read(buf); err != io.EOF {
+		t.Errorf("read after ReadHeaderTimeout = %v, want io.EOF", err)
 	}
 }
