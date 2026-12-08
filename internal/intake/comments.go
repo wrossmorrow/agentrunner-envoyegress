@@ -498,8 +498,13 @@ func (c *CommentIntake) record(ctx context.Context, repo string, cm IssueComment
 // findCovering returns a covering CR (pending, denied, or approved, not
 // lapsed) in the configured namespace whose host patterns cover host in the
 // configured scope, or nil when nothing covers it. A denied covering CR is
-// returned too: it stands until an operator deletes it (issue #48), and the
-// reply renders the deny-specific copy rather than "already pending". An
+// returned too, regardless of its TTL: a denial is not a lapse — it stands
+// until an operator deletes it (issue #48) — and the reply renders the
+// deny-specific copy rather than "already pending". This applies to any
+// covering name, not just this path's deterministic one: an escalation-path
+// or operator-written denial of the same {host, namespace, scope} must not
+// lapse out of coverage and re-open the denied tuple (mirroring
+// commitRequestCR's AlreadyExists → IsDenied branch). An
 // undecidable expiry counts as covering: dedup is conservative, because a
 // duplicate CR is the failure mode to avoid and a stale record is reaped by
 // the reaper.
@@ -517,8 +522,14 @@ func (c *CommentIntake) findCovering(ctx context.Context, host string) (*unstruc
 		if obj == nil || !coversRequest(obj, host, c.serviceAccount) {
 			continue
 		}
-		if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
-			continue // lapsed: a new request is legitimate
+		if !IsDenied(obj) {
+			// Denied records are exempt from the lapse skip: a denial is
+			// terminal, not a stale record, and stays covering however old it
+			// is (issue #48). Skipping one here would re-open the denied tuple
+			// via a fresh pending CR as soon as its TTL passed.
+			if exp, ok := Expiry(obj); ok && !c.now().Before(exp) {
+				continue // lapsed: a new request is legitimate
+			}
 		}
 		if first == nil {
 			first = obj
