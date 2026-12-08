@@ -125,10 +125,24 @@ Constraints and consequences:
   `failure_mode_allow: false`, or the hold degrades into a 504 instead of a
   clean 403.
 - Retries re-hold: each agent retry of a held request blocks another ~30s.
-  Fine at current scale (tens of concurrent decisions), but the 403 guidance
-  must tell the agent to back off, or a retry loop could pin decision-point
-  streams. The documented escalation-denial body is defined in
+  The 403 guidance must tell the agent to back off; enforcement of the bound
+  is a small **concurrency cap** on in-flight holds per decision point
+  (default 8): when every slot is in flight the hold is skipped and the
+  ordinary structured 403 answers immediately (the hold is best-effort, so
+  skipping it preserves fail-open shipping). Stated precisely: allows
+  short-circuit before the hold, so the cap never weakens the allow path —
+  under a hostile retry loop it bounds only denial-path throughput and
+  proctor load. The proctor side mirrors this with an in-flight cap on
+  Resolve commits (default 32) alongside the deterministic-name dedup. The
+  documented escalation-denial body is defined in
   [Egress denial convention](#egress-denial-convention-ratified) below.
+- **Known limitation (issue #35):** the hold should abort when the client
+  disconnects, but the ext_proc SDK (v0.4.0) cannot surface stream
+  cancellation to a `RequestProcessor` — so today a cancelled stream's hold
+  runs to its deadline before the slot frees. The concurrency cap is the
+  interim mitigation; the escalation machinery already honors ctx
+  cancellation end-to-end, so wiring a per-request context later needs no
+  further design.
 - **Transport auth is a hard gate on session B** (blocking, not optional
   polish): the decision-point→proctor Resolve channel is plaintext gRPC
   (`internal/proctorsrv.DialProctor`), so no caller is authenticated and

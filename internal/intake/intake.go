@@ -53,6 +53,17 @@ import (
 // by design: an unanswered escalation must not sit around forever.
 const DefaultPendingTTL = 24 * time.Hour
 
+// DefaultMaxConcurrentResolves bounds the in-flight Resolve handling that
+// commits escalation CRs (issue #35). The dedup path already bounds junk-CR
+// growth for same-tuple storms (deterministic CR name ⇒ reuse); this cap
+// bounds the proctor-side resource footprint (goroutines + API-server
+// round trips) for cross-host storms, which dedup alone does not bound.
+// Decision points shed excess load themselves (their own bounded holds), so
+// a small cap is safe: waiting Resolve calls queue behind free slots until
+// their own hold deadline (decision point) or stream cancellation arrives
+// (gRPC cancels the server ctx on client disconnect).
+const DefaultMaxConcurrentResolves = 32
+
 // CRD maxLength limits on the spec fields intake fills from caller-controlled
 // input (config/crd EgressGrant). Caller-controlled strings are clamped to
 // these before the CR is built: an over-limit Create is rejected by the API
@@ -205,12 +216,14 @@ func (n *LogNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error 
 // endpoint the decision points call over gRPC.
 type Server struct {
 	egressv1.UnimplementedEgressServiceServer
-	store     Store
-	notifier  Notifier
-	logger    *slog.Logger
-	metrics   *Metrics
-	pendingTT time.Duration
-	now       func() time.Time
+	store      Store
+	notifier   Notifier
+	logger     *slog.Logger
+	metrics    *Metrics
+	pendingTT  time.Duration
+	maxResolve int
+	resolveSem chan struct{} // bounded in-flight commitEscalation (issue #35)
+	now        func() time.Time
 }
 
 // ServerOption customizes a Server.
@@ -232,6 +245,20 @@ func WithClock(now func() time.Time) ServerOption {
 	return func(s *Server) { s.now = now }
 }
 
+// WithMaxConcurrentResolves bounds the number of Resolve calls in flight
+// through commitEscalation (issue #35). Values <= 0 fall back to
+// DefaultMaxConcurrentResolves. Calls over the cap wait for a free slot
+// until the request context is done (client disconnect ⇒ gRPC cancels the
+// server ctx), then deny without a recorded escalation (fail-open
+// recording; enforcement still denies).
+func WithMaxConcurrentResolves(n int) ServerOption {
+	return func(s *Server) {
+		if n > 0 {
+			s.maxResolve = n
+		}
+	}
+}
+
 // NewServer builds the escalation intake server. store and notifier are
 // required; a nil logger falls back to slog.Default.
 func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...ServerOption) *Server {
@@ -239,15 +266,17 @@ func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...Serv
 		logger = slog.Default()
 	}
 	s := &Server{
-		store:     store,
-		notifier:  notifier,
-		logger:    logger,
-		pendingTT: DefaultPendingTTL,
-		now:       time.Now,
+		store:      store,
+		notifier:   notifier,
+		logger:     logger,
+		pendingTT:  DefaultPendingTTL,
+		maxResolve: DefaultMaxConcurrentResolves,
+		now:        time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
+	s.resolveSem = make(chan struct{}, s.maxResolve)
 	return s
 }
 
@@ -290,6 +319,18 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 			slog.String("host", req.GetHost()),
 			slog.String("namespace", req.GetNamespace()),
 			slog.String("service_account", req.GetServiceAccount()))
+		return deny(GuidanceUnrecorded, ""), nil
+	}
+
+	// Bounded in-flight commit (issue #35): queue behind free slots; a
+	// cancelled/disconnected caller (ctx done) denies without recording.
+	// The hold stays best-effort end-to-end — enforcement still denies.
+	select {
+	case s.resolveSem <- struct{}{}:
+		defer func() { <-s.resolveSem }()
+	case <-ctx.Done():
+		s.logger.Warn("escalation intake abandoned while waiting for a commit slot",
+			slog.String("host", host), slog.String("error", ctx.Err().Error()))
 		return deny(GuidanceUnrecorded, ""), nil
 	}
 

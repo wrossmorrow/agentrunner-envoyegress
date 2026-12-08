@@ -96,6 +96,7 @@ func serve(args []string, logger *slog.Logger) error {
 	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for EgressGrant CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	pendingTTL := fs.Duration("pending-ttl", intake.DefaultPendingTTL, "expiry-bounded TTL stamped on pending escalation CRs so unanswered escalations lapse (must be positive and <= 168h)")
 	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
+	resolveConcurrency := fs.Int("resolve-concurrency", intake.DefaultMaxConcurrentResolves, "max in-flight escalation Resolve calls committing CRs; over-cap calls queue and are denied without a recorded escalation when their context is done (bounds proctor-side footprint under cross-host storms)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -112,7 +113,7 @@ func serve(args []string, logger *slog.Logger) error {
 	metrics := intake.NewMetrics(nil)
 	notifier := &intake.LogNotifier{Logger: logger, Metrics: metrics}
 	store := intake.NewStore(dyn)
-	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL))
+	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL), intake.WithMaxConcurrentResolves(*resolveConcurrency))
 	srv.SetMetrics(metrics)
 
 	grpcServer := grpc.NewServer()

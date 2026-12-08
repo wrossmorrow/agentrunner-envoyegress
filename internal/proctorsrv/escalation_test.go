@@ -5,13 +5,18 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/wrossmorrow/envoy-extproc-sdk-go"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
@@ -21,17 +26,22 @@ import (
 // fakeResolver is a stand-in for the proctor's EgressService client: it
 // records calls and answers with a canned response, error, or delay.
 type fakeResolver struct {
-	calls  atomic.Int32
-	last   *egressv1.ResolveRequest
-	resp   *egressv1.ResolveResponse
-	err    error
-	delay  time.Duration
-	cancel bool // honor ctx cancellation (mimics a real RPC)
+	calls       atomic.Int32
+	last        *egressv1.ResolveRequest
+	resp        *egressv1.ResolveResponse
+	err         error
+	delay       time.Duration
+	cancel      bool          // honor ctx cancellation (mimics a real RPC)
+	entered     chan struct{} // closed (once) when the first Resolve call starts
+	enteredOnce sync.Once
 }
 
 func (f *fakeResolver) Resolve(ctx context.Context, in *egressv1.ResolveRequest, _ ...grpc.CallOption) (*egressv1.ResolveResponse, error) {
 	f.calls.Add(1)
 	f.last = in
+	if f.entered != nil {
+		f.enteredOnce.Do(func() { close(f.entered) })
+	}
 	if f.delay > 0 || f.cancel {
 		if f.cancel {
 			select {
@@ -273,5 +283,145 @@ func TestEscalationDisabledWithoutWiring(t *testing.T) {
 	want := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "evil.example.org"})
 	if got := string(imm.GetBody()); got != want.DenyBody() {
 		t.Errorf("body = %q, want %q", got, want.DenyBody())
+	}
+}
+
+// startStream runs the processor over a dedicated ext_proc stream on the
+// given context (a cancellable one simulates client disconnects) and returns
+// the fake stream plus a channel carrying Process's result.
+func startStream(t *testing.T, proc *EgressProcessor, ctx context.Context, header *corev3.HeaderValue) (*streamFake, <-chan error) {
+	t.Helper()
+	srv, err := extproc.NewGenericExtProcServer(proc, extproc.NewEmptyMetrics(), discardLogger())
+	if err != nil {
+		t.Fatalf("NewGenericExtProcServer: %v", err)
+	}
+	fake := &streamFake{ctx: ctx, requests: []*extprocv3.ProcessingRequest{headersRequest(header)}}
+	done := make(chan error, 1)
+	go func() { done <- srv.Process(fake) }()
+	return fake, done
+}
+
+func TestEscalationHoldConcurrencyBounded(t *testing.T) {
+	// Issue #35: in-flight holds are bounded. With one slot in flight and a
+	// cap of 1, a concurrent denied request skips the hold and gets the
+	// ordinary structured 403 immediately (no queueing, no second Resolve),
+	// and the slot is released for the next request once the first hold ends.
+	fake := &fakeResolver{
+		resp:    &egressv1.ResolveResponse{Allowed: false}, // deny, no ref => fallback guidance
+		cancel:  true,
+		delay:   500 * time.Millisecond,
+		entered: make(chan struct{}),
+	}
+	dec := proctor.NewDecider(policy.NewPolicy(nil), noGrants(), nil)
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+		WithEscalation(fake, 500*time.Millisecond), WithMaxConcurrentHolds(1))
+	plain := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "evil2.example.org"})
+
+	stream1, done1 := startStream(t, proc, context.Background(), hdr(":authority", "evil1.example.org"))
+	select {
+	case <-fake.entered: // first hold is in flight
+	case <-time.After(2 * time.Second):
+		t.Fatal("first escalation hold never started")
+	}
+
+	// Exhausted: the second request must answer immediately with the
+	// ordinary 403 (no hold, no Resolve call).
+	stream2, done2 := startStream(t, proc, context.Background(), hdr(":authority", "evil2.example.org"))
+	select {
+	case err := <-done2:
+		if err != nil {
+			t.Fatalf("second stream: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("exhausted hold must deny immediately, but the request queued")
+	}
+	if got := string(stream2.sent[0].GetImmediateResponse().GetBody()); got != plain.DenyBody() {
+		t.Errorf("exhausted-hold body = %q, want the ordinary deny body %q", got, plain.DenyBody())
+	}
+	if n := fake.calls.Load(); n != 1 {
+		t.Fatalf("Resolve calls = %d, want 1 (exhausted hold must not call Resolve)", n)
+	}
+
+	// The first hold runs out its deadline and releases the slot.
+	select {
+	case err := <-done1:
+		if err != nil {
+			t.Fatalf("first stream: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first hold never completed")
+	}
+	if got := string(stream1.sent[0].GetImmediateResponse().GetBody()); !strings.Contains(got, EscalationDenyGuidanceFallback) {
+		t.Errorf("first-hold body = %q, want the escalation guidance", got)
+	}
+
+	// Slot released: a subsequent denial holds again.
+	_, done3 := startStream(t, proc, context.Background(), hdr(":authority", "evil3.example.org"))
+	select {
+	case err := <-done3:
+		if err != nil {
+			t.Fatalf("third stream: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("hold slot was never released")
+	}
+	if n := fake.calls.Load(); n != 2 {
+		t.Errorf("Resolve calls = %d, want 2 (slot must be reusable after release)", n)
+	}
+}
+
+func TestEscalationHoldAbortsOnParentCancellation(t *testing.T) {
+	// Issue #35 (documented SDK limitation, interim bound): the escalation
+	// machinery itself honors ctx cancellation — a cancelled parent aborts
+	// the held Resolve (fake observes ctx.Done) and escalates fail-open to
+	// the ordinary deny. Today ProcessRequestHeaders parents the hold on
+	// context.Background() because the ext_proc SDK cannot surface stream
+	// cancellation (escalation.go package note); passing the stream context
+	// as parent later needs no further changes here.
+	fake := &fakeResolver{
+		resp:    &egressv1.ResolveResponse{Allowed: false},
+		cancel:  true,
+		delay:   30 * time.Second,
+		entered: make(chan struct{}),
+	}
+	proc := escalationProcessor(t, fake, 30*time.Second)
+	dec := proctor.Decision{Decision: policy.Decision{
+		Host:     "evil.example.org",
+		Reason:   proctor.ReasonGrantRequired,
+		Guidance: "retry later",
+	}}
+
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-fake.entered
+		time.Sleep(20 * time.Millisecond)
+		cancel() // simulate stream cancellation once wired through
+	}()
+
+	start := time.Now()
+	got := proc.escalate(parent, dec, Caller{Namespace: "agents", ServiceAccount: "agent-sa"})
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("cancelled parent took %v to abort the hold; want an immediate abort", elapsed)
+	}
+	if got.Allowed {
+		t.Fatal("cancelled hold must never allow")
+	}
+	if got.Reason != dec.Reason || got.Guidance != dec.Guidance {
+		t.Errorf("cancelled hold = %+v, want the ordinary deny %+v", got, dec)
+	}
+	if fake.calls.Load() != 1 {
+		t.Errorf("Resolve calls = %d, want 1", fake.calls.Load())
+	}
+}
+
+func TestWithMaxConcurrentHoldsDefaultsAndClamp(t *testing.T) {
+	// Values <= 0 fall back to DefaultMaxConcurrentHolds.
+	fake := &fakeResolver{resp: &egressv1.ResolveResponse{Allowed: false}}
+	proc := NewEgressProcessor(proctor.NewDecider(policy.NewPolicy(nil), noGrants(), nil),
+		NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+		WithEscalation(fake, time.Second), WithMaxConcurrentHolds(0))
+	if cap(proc.holdSem) != DefaultMaxConcurrentHolds {
+		t.Errorf("holdSem cap = %d, want the default %d", cap(proc.holdSem), DefaultMaxConcurrentHolds)
 	}
 }

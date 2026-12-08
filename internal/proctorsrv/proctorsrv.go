@@ -84,6 +84,8 @@ type EgressProcessor struct {
 	escalation      EscalationResolver
 	hold            time.Duration
 	decisionPointID string
+	maxHolds        int
+	holdSem         chan struct{} // bounded in-flight escalation holds (issue #35)
 }
 
 // Option customizes the EgressProcessor.
@@ -112,6 +114,18 @@ func WithDecisionPointID(id string) Option {
 	}
 }
 
+// WithMaxConcurrentHolds bounds the number of escalation holds in flight per
+// processor (issue #35). Values <= 0 fall back to DefaultMaxConcurrentHolds.
+// When every slot is in flight the hold is skipped and the ordinary
+// structured 403 answers immediately (the hold is best-effort).
+func WithMaxConcurrentHolds(n int) Option {
+	return func(e *EgressProcessor) {
+		if n > 0 {
+			e.maxHolds = n
+		}
+	}
+}
+
 // NewEgressProcessor builds the processor. A nil decider falls back to a
 // fail-closed Decider (deny everything not explicitly allowed). callers and
 // logger may be nil handling: nil callers use a resolver that always fails
@@ -126,10 +140,11 @@ func NewEgressProcessor(d *proctor.Decider, callers CallerResolver, logger *slog
 	if logger == nil {
 		logger = slog.Default()
 	}
-	e := &EgressProcessor{decider: d, callers: callers, logger: logger}
+	e := &EgressProcessor{decider: d, callers: callers, logger: logger, maxHolds: DefaultMaxConcurrentHolds}
 	for _, opt := range opts {
 		opt(e)
 	}
+	e.holdSem = make(chan struct{}, e.maxHolds)
 	return e
 }
 
@@ -182,6 +197,12 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 	// (ARCHITECTURE: the latency cost is deliberate, don't optimize it
 	// away).
 	if !decision.Allowed && e.escalation != nil && e.hold > 0 && decision.Reason == proctor.ReasonGrantRequired {
+		// The hold context is parented on context.Background(): the ext_proc
+		// SDK (v0.4.0) cannot surface stream cancellation to the processor
+		// (RequestContext carries no Go context; see escalation.go's package
+		// note on the limitation), so concurrency is bounded by holdSem
+		// instead. When the SDK exposes a per-request context, pass it here
+		// and a cancelled stream will abort the Resolve.
 		decision = e.escalate(context.Background(), decision, caller)
 		if decision.Allowed {
 			e.logger.Info("egress allowed via escalation",

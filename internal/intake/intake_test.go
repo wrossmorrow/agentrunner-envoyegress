@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -473,5 +474,118 @@ func TestPendingTTLOption(t *testing.T) {
 	srv3 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(200*time.Hour))
 	if srv3.pendingTT != DefaultPendingTTL {
 		t.Errorf("pendingTT = %v, want default (over cap)", srv3.pendingTT)
+	}
+}
+
+// gatingStore blocks the first Get until release is closed, ignoring ctx
+// cancellation. That is how the in-flight commit bound (issue #35) is
+// exercised: a call that reaches the store without holding a resolveSem slot
+// cannot be rescued by ctx cancellation, so it would hang past the test
+// deadline if the semaphore were missing or misplaced.
+type gatingStore struct {
+	Store
+	entered chan struct{}
+	once    sync.Once
+	release chan struct{}
+}
+
+func (g *gatingStore) Get(ctx context.Context, namespace, name string) (*unstructured.Unstructured, error) {
+	g.once.Do(func() { close(g.entered) })
+	select {
+	case <-g.release:
+	case <-ctx.Done():
+		// Ignore cancellation on purpose: only the resolveSem ctx path may
+		// abandon a queued call before it reaches the store (see comment).
+		<-g.release
+	}
+	return g.Store.Get(ctx, namespace, name)
+}
+
+// Issue #35: Resolve handling is bounded by an in-flight cap around
+// commitEscalation. Over-cap calls queue on the semaphore; a cancelled
+// (disconnected) caller is denied without a recorded escalation, and the
+// slot is reused once a commit completes.
+func TestResolveBoundedInFlightCommits(t *testing.T) {
+	gs := &gatingStore{Store: newFakeStore(), entered: make(chan struct{}), release: make(chan struct{})}
+	srv := NewServer(gs, &fakeNotifier{}, nil, WithMaxConcurrentResolves(1))
+
+	// First Resolve holds the only slot (blocked inside the gated store).
+	type result struct {
+		resp *egressv1.ResolveResponse
+		err  error
+	}
+	done1 := make(chan result, 1)
+	go func() {
+		resp, err := srv.Resolve(context.Background(), resolveReq("evil1.example.org", "agents", "sa"))
+		done1 <- result{resp, err}
+	}()
+	select {
+	case <-gs.entered: // first commit is in flight
+	case <-time.After(2 * time.Second):
+		t.Fatal("first commit never started")
+	}
+
+	// Second Resolve over the cap: it must queue, not commit. The gate
+	// ignores ctx cancellation, so only the semaphore's ctx path can abandon
+	// this call before the store: assert (a) it has not answered while ctx2
+	// is live, and (b) it answers promptly once ctx2 is cancelled. Without
+	// the resolveSem select, (b) would hang (the gate would never release).
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan result, 1)
+	go func() {
+		resp, err := srv.Resolve(ctx2, resolveReq("evil2.example.org", "agents", "sa"))
+		done2 <- result{resp, err}
+	}()
+	time.Sleep(50 * time.Millisecond) // let it reach the semaphore
+	select {
+	case r := <-done2:
+		t.Fatalf("over-cap Resolve answered before its caller cancelled (gate is shut): %+v", r)
+	default: // queued on the semaphore, not in the store
+	}
+	cancel2() // caller disconnects while queued
+	select {
+	case r := <-done2:
+		if r.err != nil {
+			t.Fatalf("Resolve: %v", r.err)
+		}
+		if r.resp.GetAllowed() {
+			t.Fatal("over-cap/cancelled caller must still be denied (fail closed)")
+		}
+		if r.resp.GetEscalationRef() != "" || r.resp.GetGuidance() != GuidanceUnrecorded {
+			t.Errorf("queued+cancelled caller resp = %+v, want unrecorded deny without a reference", r.resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled queued Resolve must return promptly")
+	}
+
+	// Release the first commit: it completes, the slot frees.
+	close(gs.release)
+	select {
+	case r := <-done1:
+		if r.err != nil {
+			t.Fatalf("first Resolve: %v", r.err)
+		}
+		if r.resp.GetEscalationRef() == "" {
+			t.Fatalf("first Resolve resp = %+v, want a recorded escalation", r.resp)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first Resolve never completed after release")
+	}
+
+	// Slot reused: a fresh Resolve commits (gate is open now).
+	resp3, err := srv.Resolve(context.Background(), resolveReq("evil3.example.org", "agents", "sa"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp3.GetEscalationRef() == "" {
+		t.Errorf("third Resolve resp = %+v, want a recorded escalation (slot must be reusable)", resp3)
+	}
+}
+
+func TestWithMaxConcurrentResolvesDefaults(t *testing.T) {
+	// Values <= 0 fall back to DefaultMaxConcurrentResolves.
+	srv := NewServer(newFakeStore(), &fakeNotifier{}, nil, WithMaxConcurrentResolves(0))
+	if cap(srv.resolveSem) != DefaultMaxConcurrentResolves {
+		t.Errorf("resolveSem cap = %d, want the default %d", cap(srv.resolveSem), DefaultMaxConcurrentResolves)
 	}
 }
