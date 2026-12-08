@@ -335,6 +335,149 @@ func TestApproveCoveringScanFailureFailsClosed(t *testing.T) {
 	}
 }
 
+// Host overrides (--host / --admin-host) must not bypass the cross-door
+// covering-denial scan: an approval for safe.example.com overridden to add
+// a denied host or subdomain covered by a wildcard denial is refused.
+func TestApproveRefusesHostOverrideCoveredByDenial(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		hosts     []string
+		adminHost []string
+	}{
+		{name: "exact host override", hosts: []string{"safe.example.com", "api.example.com"}},
+		{name: "adminHost under wildcard denial", adminHost: []string{"sub.denied.example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			store.seed(pendingCR("agents", "target", "safe.example.com", "24h", metav1.NewTime(base)))
+			store.seed(deniedCR("agents", requestCRName("api.example.com", "agents", "builder"), "api.example.com", "24h", metav1.NewTime(base)))
+			store.seed(deniedCR("agents", "wc-denial", "*.denied.example.com", "24h", metav1.NewTime(base)))
+			approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+			_, err := approver.Approve(context.Background(), ApproveRequest{
+				Namespace:  "agents",
+				Name:       "target",
+				ApprovedBy: "admin-1",
+				TTL:        time.Hour,
+				Hosts:      tc.hosts,
+				AdminHosts: tc.adminHost,
+			})
+			if !errors.Is(err, ErrDeniedByCovering) {
+				t.Fatalf("err = %v, want ErrDeniedByCovering", err)
+			}
+			if !errors.Is(err, ErrDenied) {
+				t.Errorf("ErrDeniedByCovering must satisfy errors.Is(ErrDenied), got %v", err)
+			}
+			if store.updates != 0 {
+				t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+			}
+			target, _ := store.Get(context.Background(), "agents", "target")
+			if !IsPending(target) {
+				t.Fatal("the target CR must stay pending after a refused approval")
+			}
+		})
+	}
+}
+
+// Wildcard overlaps in both directions must be caught when overriding hosts:
+// (1) approval widens with *.example.com over an exact denial api.example.com,
+// (2) approval widens with *.example.com over a narrower wildcard denial *.sub.example.com,
+// (3) approval overrides with *.api.example.com under a broader wildcard denial *.example.com.
+func TestApproveRefusesWildcardOverrideOverlappingDenial(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name      string
+		denialPat string
+		hosts     []string
+		adminHost []string
+	}{
+		{name: "wildcard host override over exact denial", denialPat: "api.example.com", hosts: []string{"*.example.com"}},
+		{name: "wildcard adminHost override over narrower wildcard denial", denialPat: "*.sub.example.com", adminHost: []string{"*.example.com"}},
+		{name: "narrower wildcard host override under broader wildcard denial", denialPat: "*.example.com", hosts: []string{"*.api.example.com"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			store.seed(pendingCR("agents", "target", "safe.example.com", "24h", metav1.NewTime(base)))
+			store.seed(deniedCR("agents", "denial", tc.denialPat, "24h", metav1.NewTime(base)))
+			approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+			_, err := approver.Approve(context.Background(), ApproveRequest{
+				Namespace:  "agents",
+				Name:       "target",
+				ApprovedBy: "admin-1",
+				TTL:        time.Hour,
+				Hosts:      tc.hosts,
+				AdminHosts: tc.adminHost,
+			})
+			if !errors.Is(err, ErrDeniedByCovering) {
+				t.Fatalf("err = %v, want ErrDeniedByCovering", err)
+			}
+			if store.updates != 0 {
+				t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+			}
+		})
+	}
+}
+
+// Replacing a target's denied host via --host override with a non-denied host
+// succeeds and grants only the non-denied override host.
+func TestApproveHostOverrideReplacingDeniedHostSucceeds(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", "target", "api.example.com", "24h", metav1.NewTime(base)))
+	store.seed(deniedCR("agents", "denial", "api.example.com", "24h", metav1.NewTime(base)))
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	ref, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace:  "agents",
+		Name:       "target",
+		ApprovedBy: "admin-1",
+		TTL:        time.Hour,
+		Hosts:      []string{"other.example.com"},
+	})
+	if err != nil {
+		t.Fatalf("replacing the denied host with an unrelated host must succeed: %v", err)
+	}
+	if ref != "agents/target" {
+		t.Errorf("ref = %q, want agents/target", ref)
+	}
+	obj, _ := store.Get(context.Background(), "agents", "target")
+	aj, _, _ := unstructured.NestedStringSlice(obj.Object, "spec", "hosts", "agentJustifiable")
+	if len(aj) != 1 || aj[0] != "other.example.com" {
+		t.Errorf("agentJustifiable = %v, want [other.example.com]", aj)
+	}
+}
+
+// Namespace-wide denial (empty spec.scope.serviceAccount) blocks an approval
+// target scoped to a specific serviceAccount in the same namespace.
+func TestApproveNamespaceWideDenialBlocksScopedTarget(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(pendingCR("agents", "target", "api.example.com", "24h", metav1.NewTime(base)))
+	nsWide := deniedCR("agents", "ns-wide-denial", "api.example.com", "24h", metav1.NewTime(base))
+	_ = unstructured.SetNestedField(nsWide.Object, "", "spec", "scope", "serviceAccount")
+	store.seed(nsWide)
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	_, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace:  "agents",
+		Name:       "target",
+		ApprovedBy: "admin-1",
+		TTL:        time.Hour,
+	})
+	if !errors.Is(err, ErrDeniedByCovering) {
+		t.Fatalf("err = %v, want ErrDeniedByCovering", err)
+	}
+	if store.updates != 0 {
+		t.Fatalf("a refused approval must write nothing, got %d updates", store.updates)
+	}
+}
+
 func TestApproveLapsed(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store := newFakeStore()

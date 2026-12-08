@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -162,19 +164,6 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		// otherwise pass the IsPending gate below).
 		return "", fmt.Errorf("%w: %s", ErrDenied, Ref(obj))
 	}
-	// Cross-door denied scan (issue #48 review): a terminal denial recorded
-	// under a different name for the same tuple (e.g. an /egress-request
-	// egress-req-* denial while this pending escalation egress-esc-* still
-	// sits open) blocks approval too — approving the sibling would silently
-	// re-open a denied tuple. Fail closed: an undecidable scan (List error)
-	// refuses the approval, consistent with the repo's fail-closed posture.
-	cover, cerr := a.findCoveringDenied(ctx, obj)
-	if cerr != nil {
-		return "", cerr
-	}
-	if cover != nil {
-		return "", fmt.Errorf("%w: %s covers %s; an operator must delete the covering denial to re-open", ErrDeniedByCovering, Ref(cover), Ref(obj))
-	}
 	if !IsPending(obj) {
 		return "", fmt.Errorf("%w: %s", ErrAlreadyApproved, Ref(obj))
 	}
@@ -206,13 +195,27 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 
 	// Validate through the same constructor the decision core uses.
 	scopeSA, _, _ := unstructured.NestedString(obj.Object, "spec", "scope", "serviceAccount")
-	if _, err := proctor.NewGrant(proctor.EgressGrant{
+	validated, err := proctor.NewGrant(proctor.EgressGrant{
 		Hosts:          append(append([]string{}, agentJustifiable...), adminOnly...),
 		Namespace:      obj.GetNamespace(),
 		ServiceAccount: scopeSA,
 		ExpiresAt:      a.now().Add(req.TTL),
-	}); err != nil {
+	})
+	if err != nil {
 		return "", fmt.Errorf("intake: invalid approved spec: %w", err)
+	}
+
+	// Cross-door denied scan (issue #48 review): check the EFFECTIVE
+	// post-override hosts (including --host/--admin-host flags) after
+	// validation so a host override cannot widen past a covering terminal
+	// denial (exact or wildcard overlap in either direction). Fail closed:
+	// an undecidable scan (List error) refuses the approval.
+	cover, cerr := a.findCoveringDenied(ctx, obj, validated.Hosts, validated.ServiceAccount)
+	if cerr != nil {
+		return "", cerr
+	}
+	if cover != nil {
+		return "", fmt.Errorf("%w: %s covers %s; an operator must delete the covering denial to re-open", ErrDeniedByCovering, Ref(cover), Ref(obj))
 	}
 
 	// Commit: transition the same CR (no second CRD, no private store).
@@ -282,45 +285,81 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 	return Ref(updated), nil
 }
 
-// findCoveringDenied scans the target's namespace for a terminal denied CR
-// recorded under a different name whose host patterns cover any of the
-// approval target's hosts within the target's serviceAccount scope — the
-// cross-door form of the denial gate in Approve (issue #48 review). Matching
-// reuses coversRequest, so a "*.example.com" denial covers an
-// "api.example.com" approval target; only the target CR's own name is
-// excluded (its own denial is refused earlier, at the IsDenied gate). A List
-// error is returned as-is: the caller fails closed — an undecidable tuple
-// must not approve. The scan runs pre-commit and is best-effort across
-// doors: a covering denial committed after it (an operator denying the
-// sibling tuple's record concurrently) is not seen by the RV-guarded write.
-// See findDeniedCovering in intake.go for the remedies considered and the
-// accepted posture.
-func (a *Approver) findCoveringDenied(ctx context.Context, target *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+// findCoveringDenied scans the target's namespace (requiring `list` on
+// egressgrants in deploy/rbac.yaml's egress-admin ClusterRole) for a terminal
+// denied CR recorded under a different name whose host patterns and
+// serviceAccount scope overlap any of the effective post-override hosts and
+// scopeSA — the cross-door form of the denial gate in Approve (issue #48
+// review). Only the target CR's own name is excluded (its own denial is
+// refused earlier, at the IsDenied gate). Matching checks bidirectional
+// wildcard overlap via hostPatternsOverlap (a "*.example.com" denial covers an
+// "api.example.com" or "*.api.example.com" approval, and a "*.example.com"
+// approval override overlaps an "api.example.com" or "*.sub.example.com"
+// denial), and treats an empty serviceAccount on either CR as namespace-wide
+// wildcard scope. A List error is returned as-is: the caller fails closed —
+// an undecidable tuple must not approve. The scan runs pre-commit and is
+// best-effort across doors: a covering denial committed after it (an
+// operator denying the sibling tuple's record concurrently) is not seen by the
+// RV-guarded write. See findDeniedCovering in intake.go for the remedies
+// considered and the accepted posture.
+func (a *Approver) findCoveringDenied(ctx context.Context, target *unstructured.Unstructured, hosts []string, scopeSA string) (*unstructured.Unstructured, error) {
 	objs, err := a.store.List(ctx, target.GetNamespace(), "")
 	if err != nil {
 		return nil, fmt.Errorf("scan for covering denied CR for %s: %w", Ref(target), err)
 	}
-	agentJustifiable, ajErr := hostList(target, "agentJustifiable")
-	if ajErr != nil {
-		return nil, ajErr
-	}
-	adminOnly, aoErr := hostList(target, "adminOnly")
-	if aoErr != nil {
-		return nil, aoErr
-	}
-	hosts := append(append([]string{}, agentJustifiable...), adminOnly...)
-	sa, _, _ := unstructured.NestedString(target.Object, "spec", "scope", "serviceAccount")
+	scopeSA = strings.TrimSpace(scopeSA)
+	approvedPol := policy.NewPolicy(hosts)
 	for _, obj := range objs {
 		if obj == nil || obj.GetName() == target.GetName() || !IsDenied(obj) {
 			continue
 		}
-		for _, h := range hosts {
-			if coversRequest(obj, h, sa) {
-				return obj, nil
-			}
+		candSA, _, saErr := unstructured.NestedString(obj.Object, "spec", "scope", "serviceAccount")
+		if saErr != nil {
+			continue
+		}
+		candSA = strings.TrimSpace(candSA)
+		if candSA != "" && scopeSA != "" && candSA != scopeSA {
+			continue
+		}
+		candAJ, ajErr := hostList(obj, "agentJustifiable")
+		if ajErr != nil {
+			continue
+		}
+		candAO, aoErr := hostList(obj, "adminOnly")
+		if aoErr != nil {
+			continue
+		}
+		candHosts := append(append([]string{}, candAJ...), candAO...)
+		if len(candHosts) == 0 {
+			continue
+		}
+		if hostPatternsOverlap(hosts, approvedPol, candHosts) {
+			return obj, nil
 		}
 	}
 	return nil, nil
+}
+
+// hostPatternsOverlap reports whether any normalized host pattern in
+// approvedHosts overlaps any pattern in deniedHosts in either direction:
+// a denied wildcard covering an approved exact/sub-wildcard host, or an
+// approved wildcard override widening over a denied exact/sub-wildcard host.
+// Both directions follow policy.NewPolicy semantics (wildcards match subdomains
+// and the bare apex), achieved by evaluating each pattern's apex/hostname
+// (with any "*." prefix stripped) against the opposite compiled policy.
+func hostPatternsOverlap(approvedHosts []string, approvedPol *policy.Policy, deniedHosts []string) bool {
+	deniedPol := policy.NewPolicy(deniedHosts)
+	for _, h := range approvedHosts {
+		if deniedPol.Evaluate(strings.TrimPrefix(h, "*.")).Allowed {
+			return true
+		}
+	}
+	for _, d := range deniedHosts {
+		if approvedPol.Evaluate(strings.TrimPrefix(strings.TrimSpace(d), "*.")).Allowed {
+			return true
+		}
+	}
+	return false
 }
 
 // hostList reads one of the spec.hosts lists, failing closed on a mistyped
