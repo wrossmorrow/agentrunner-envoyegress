@@ -127,7 +127,8 @@ conventions), preceded by the role-split rename follow-up.
   ecosystem) — needs maintainer call.
 - **403 body convention:** ratified — see `docs/ARCHITECTURE.md`
   § "Egress denial convention". `DenyBody()` emits exactly that shape;
-  agentrunner docs reference the section.
+  the agentrunner-side docs reference (and its troubleshooting-table row)
+  is pending in the agentrunner repo.
 - **Migrate vs parallel-run** of squid/envoy backends in agentrunner: leaning
   parallel with a per-deployment flag (`spec.agent.egress.backend`).
 - **Pending-grant creation path:** who runs the controller that turns
