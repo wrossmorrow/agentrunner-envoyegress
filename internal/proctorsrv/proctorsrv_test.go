@@ -1,0 +1,277 @@
+package proctorsrv
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
+
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/wrossmorrow/envoy-extproc-sdk-go"
+	"google.golang.org/grpc/metadata"
+
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
+)
+
+// streamFake is a minimal local extprocv3.ExternalProcessor_ProcessServer fed
+// queued ProcessingRequests (the SDK's own processStreamFake in server_test.go
+// is unexported, so tests drive the SDK contract with this fake instead).
+type streamFake struct {
+	ctx      context.Context
+	requests []*extprocv3.ProcessingRequest
+	idx      int
+	sent     []*extprocv3.ProcessingResponse
+}
+
+func (f *streamFake) Context() context.Context { return f.ctx }
+
+func (f *streamFake) Send(m *extprocv3.ProcessingResponse) error {
+	f.sent = append(f.sent, m)
+	return nil
+}
+
+func (f *streamFake) Recv() (*extprocv3.ProcessingRequest, error) {
+	if f.idx >= len(f.requests) {
+		return nil, io.EOF
+	}
+	req := f.requests[f.idx]
+	f.idx++
+	return req, nil
+}
+
+func (f *streamFake) RecvMsg(m any) error { _, err := f.Recv(); return err }
+func (f *streamFake) SendMsg(m any) error {
+	return f.Send(m.(*extprocv3.ProcessingResponse))
+}
+func (f *streamFake) SetHeader(metadata.MD) error  { return nil }
+func (f *streamFake) SendHeader(metadata.MD) error { return nil }
+func (f *streamFake) SetTrailer(metadata.MD)       {}
+
+func headersRequest(headers ...*corev3.HeaderValue) *extprocv3.ProcessingRequest {
+	return &extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{
+			RequestHeaders: &extprocv3.HttpHeaders{
+				Headers:     &corev3.HeaderMap{Headers: headers},
+				EndOfStream: true,
+			},
+		},
+	}
+}
+
+func hdr(key, value string) *corev3.HeaderValue {
+	return &corev3.HeaderValue{Key: key, RawValue: []byte(value)}
+}
+
+func runRequestHeaders(t *testing.T, proc *EgressProcessor, headers ...*corev3.HeaderValue) *extprocv3.ProcessingResponse {
+	t.Helper()
+	srv, err := extproc.NewGenericExtProcServer(proc, extproc.NewEmptyMetrics(), slog.Default())
+	if err != nil {
+		t.Fatalf("NewGenericExtProcServer: %v", err)
+	}
+	fake := &streamFake{ctx: context.Background(), requests: []*extprocv3.ProcessingRequest{headersRequest(headers...)}}
+	if err := srv.Process(fake); err != nil {
+		t.Fatalf("Process: %v", err)
+	}
+	if len(fake.sent) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(fake.sent))
+	}
+	return fake.sent[0]
+}
+
+func TestEgressProcessor(t *testing.T) {
+	p := policy.NewPolicy([]string{"pypi.org", "*.internal.example.com"})
+
+	cases := []struct {
+		name        string
+		headers     []*corev3.HeaderValue
+		wantAllowed bool
+		wantReason  string
+	}{
+		{"allow-exact", []*corev3.HeaderValue{hdr(":authority", "pypi.org")}, true, policy.ReasonAllowedStatic},
+		{"allow-wildcard-sub", []*corev3.HeaderValue{hdr(":authority", "a.b.internal.example.com")}, true, policy.ReasonAllowedStatic},
+		{"allow-wildcard-apex", []*corev3.HeaderValue{hdr(":authority", "internal.example.com")}, true, policy.ReasonAllowedStatic},
+		{"deny-exact", []*corev3.HeaderValue{hdr(":authority", "evil.example.org")}, false, policy.ReasonHostNotAllowed},
+		{"deny-wildcard-nonmatch", []*corev3.HeaderValue{hdr("host", "public.example.com")}, false, policy.ReasonHostNotAllowed},
+		{"missing-host", nil, false, policy.ReasonHostInvalid},
+		{"invalid-host", []*corev3.HeaderValue{hdr(":authority", "not a host!")}, false, policy.ReasonHostInvalid},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			proc := NewEgressProcessor(p, NewStaticCallerResolver("agents", "agent"), slog.Default())
+			resp := runRequestHeaders(t, proc, tc.headers...)
+			want := p.Evaluate(targetHostFor(tc.headers))
+			if want.Reason != tc.wantReason {
+				t.Fatalf("policy reason = %q, want %q", want.Reason, tc.wantReason)
+			}
+			if tc.wantAllowed {
+				if imm := resp.GetImmediateResponse(); imm != nil {
+					t.Fatalf("expected continue, got immediate response: %v", imm)
+				}
+				if resp.GetRequestHeaders() == nil {
+					t.Fatalf("expected request_headers response, got %T", resp.Response)
+				}
+				return
+			}
+			imm := resp.GetImmediateResponse()
+			if imm == nil {
+				t.Fatalf("expected immediate_response, got %T", resp.Response)
+			}
+			if code := imm.GetStatus().GetCode(); code != typev3.StatusCode_Forbidden {
+				t.Errorf("status = %v, want 403", code)
+			}
+			if got := string(imm.GetBody()); got != want.DenyBody() {
+				t.Errorf("body = %q, want %q", got, want.DenyBody())
+			}
+			if tc.name == "missing-host" && !strings.Contains(string(imm.GetBody()), "(missing host)") {
+				t.Errorf("body %q should mention the missing host", imm.GetBody())
+			}
+			var reason string
+			for _, h := range imm.GetHeaders().GetSetHeaders() {
+				if h.GetHeader().GetKey() == ReasonHeader {
+					reason = string(h.GetHeader().GetRawValue())
+				}
+			}
+			if reason != want.Reason {
+				t.Errorf("%s = %q, want %q", ReasonHeader, reason, want.Reason)
+			}
+		})
+	}
+}
+
+// targetHostFor mirrors the processor's host extraction (":authority" then
+// "host") for test assertions only.
+func targetHostFor(headers []*corev3.HeaderValue) string {
+	for _, h := range headers {
+		if h.GetKey() == ":authority" || h.GetKey() == "host" {
+			return stripPort(string(h.GetRawValue()))
+		}
+	}
+	return ""
+}
+
+func TestHostExtraction(t *testing.T) {
+	p := policy.NewPolicy([]string{"pypi.org"})
+	proc := NewEgressProcessor(p, NewStaticCallerResolver("", ""), slog.Default())
+
+	t.Run("stripPort", func(t *testing.T) {
+		cases := map[string]string{
+			"pypi.org":          "pypi.org",
+			"pypi.org:443":      "pypi.org",
+			"host":              "host",
+			"[::1]:443":         "[::1]",
+			"pypi.org:443:8443": "pypi.org:443",
+		}
+		for in, want := range cases {
+			if got := stripPort(in); got != want {
+				t.Errorf("stripPort(%q) = %q, want %q", in, got, want)
+			}
+		}
+	})
+
+	// Drive host extraction end to end: an allowed target host continues;
+	// anything else is denied fail-closed.
+	cases := []struct {
+		name        string
+		headers     []*corev3.HeaderValue
+		wantAllowed bool
+	}{
+		{"authority-upper-case-and-port", []*corev3.HeaderValue{hdr(":authority", "PYPI.ORG:443")}, true},
+		{"authority-beats-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org"), hdr("host", "other.example")}, true},
+		{"authority-not-fallback-to-host", []*corev3.HeaderValue{hdr(":authority", "pypi.org.evil"), hdr("host", "pypi.org")}, false},
+		{"host-fallback", []*corev3.HeaderValue{hdr("host", "pypi.org")}, true},
+		{"host-fallback-with-port", []*corev3.HeaderValue{hdr("host", "pypi.org:443")}, true},
+		{"host-fallback-with-port-denied", []*corev3.HeaderValue{hdr("host", "evil.example.org:443")}, false},
+		{"no-host-denied-invalid", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := runRequestHeaders(t, proc, tc.headers...)
+			if gotAllowed := resp.GetImmediateResponse() == nil; gotAllowed != tc.wantAllowed {
+				t.Fatalf("allowed = %v, want %v (resp %T)", gotAllowed, tc.wantAllowed, resp.Response)
+			}
+		})
+	}
+}
+
+// TestDenialIsLogged verifies the enforcement audit signal: a denied request
+// must emit a Warn log with host, reason, and caller identity before the 403,
+// and the log must never change the deny decision.
+func TestDenialIsLogged(t *testing.T) {
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	p := policy.NewPolicy([]string{"pypi.org"})
+	proc := NewEgressProcessor(p, NewStaticCallerResolver("agents", "agent-sa"), logger)
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org:443"))
+	if imm := resp.GetImmediateResponse(); imm == nil {
+		t.Fatalf("expected 403 immediate response, got %T", resp.Response)
+	}
+
+	var rec map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+		t.Fatalf("denial did not emit a log record: %v (buffer %q)", err, buf.String())
+	}
+	if rec["level"] != "WARN" {
+		t.Errorf("log level = %v, want WARN", rec["level"])
+	}
+	if rec["msg"] != "egress denied" {
+		t.Errorf("log msg = %v, want %q", rec["msg"], "egress denied")
+	}
+	for key, want := range map[string]string{
+		"host":                   "evil.example.org",
+		"reason":                 policy.ReasonHostNotAllowed,
+		"caller_namespace":       "agents",
+		"caller_service_account": "agent-sa",
+	} {
+		if got, _ := rec[key].(string); got != want {
+			t.Errorf("log %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestCallerResolver(t *testing.T) {
+	static := NewStaticCallerResolver("agents", "agent-sa")
+	c, err := static.ResolveCaller(context.Background(), extproc.AllHeaders{})
+	if err != nil || c.Namespace != "agents" || c.ServiceAccount != "agent-sa" {
+		t.Fatalf("static resolver = %+v, %v", c, err)
+	}
+	if _, err := (DenyingCallerResolver{}).ResolveCaller(context.Background(), extproc.AllHeaders{}); err == nil {
+		t.Fatal("denying resolver should error")
+	}
+
+	// A resolver error must not change the policy decision: an allowed host
+	// still continues, with unknown identity recorded in dynamic metadata.
+	p := policy.NewPolicy([]string{"pypi.org"})
+	proc := NewEgressProcessor(p, DenyingCallerResolver{}, slog.Default())
+	resp := runRequestHeaders(t, proc, hdr(":authority", "pypi.org"))
+	if resp.GetImmediateResponse() != nil {
+		t.Fatalf("allowed host with resolver error should continue, got %T", resp.Response)
+	}
+	md := resp.GetDynamicMetadata().GetFields()[MetadataNamespace].GetStructValue()
+	if md == nil {
+		t.Fatalf("missing %q namespace in dynamic metadata", MetadataNamespace)
+	}
+	for key, want := range map[string]string{"caller_namespace": UnknownCaller, "caller_service_account": UnknownCaller} {
+		if got := md.GetFields()[key].GetStringValue(); got != want {
+			t.Errorf("metadata %s = %q, want %q", key, got, want)
+		}
+	}
+}
+
+func TestProcessorContract(t *testing.T) {
+	var proc extproc.RequestProcessor = NewEgressProcessor(policy.NewPolicy(nil), NewStaticCallerResolver("", ""), slog.Default())
+	if proc.GetName() != ProcessorName {
+		t.Errorf("GetName = %q", proc.GetName())
+	}
+	if opts := proc.GetOptions(); opts == nil || !opts.AbortOnProcessorFailure {
+		t.Errorf("GetOptions = %+v, want AbortOnProcessorFailure set", opts)
+	}
+	if err := proc.Close(0); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+}

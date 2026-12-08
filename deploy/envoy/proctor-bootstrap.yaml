@@ -1,0 +1,139 @@
+# Envoy bootstrap ConfigMap template for agentrunner egress enforcement.
+#
+# Enforcement layer: the ext_proc filter below calls cmd/proctor, which
+# evaluates the static allowlist and returns a structured 403 on deny.
+#
+# Fail-closed mapping: Envoy's `failure_mode_allow: false` is the spelling of
+# "failure_mode_deny: true" — on processor timeout or stream error Envoy
+# returns 504 rather than passing traffic through. This matches the proctor's
+# SDK-side `AbortOnProcessorFailure: true` (see internal/proctor).
+#
+# SNI passthrough chain: TLS traffic also passes through the static
+# SNI-matcher filter chain below (pure passthrough; this template carries no
+# certificate, so TLS is not terminated and ext_proc cannot inspect TLS
+# bytes). This is NOT a security boundary against a hostile or compromised
+# agent: SNI is client-asserted, so a determined workload can claim any
+# allowlisted name. It filters accidental misrouting at most; the proctor is
+# the only enforcement layer, but even it is advisory against a hostile
+# client — the allowlist check uses the client-asserted :authority/Host and
+# the connection destination is never bound to the checked name (see the
+# cleartext-chain note below). The SNI list must
+# mirror the proctor's --allow list, apex entries included: policy wildcards
+# (*.example.com) also match the apex, but Envoy's server_names wildcard
+# does not, so each wildcard needs an explicit apex entry. TLS termination
+# (terminate here, then run ext_proc on the cleartext) lands with a later
+# milestone and needs a certificate source.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrunner-envoy-bootstrap
+data:
+  envoy.yaml: |
+    # Static xDS-less bootstrap template rendered by agentrunner.
+    static_resources:
+      clusters:
+        - name: proctor
+          type: STRICT_DNS
+          connect_timeout: 1s
+          load_assignment:
+            cluster_name: proctor
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        socket_address:
+                          address: proctor.agents.svc.cluster.local
+                          port_value: 50051
+        - name: passthrough
+          type: ORIGINAL_DST
+          connect_timeout: 5s
+      listeners:
+        - name: egress
+          address:
+            socket_address: { address: 0.0.0.0, port_value: 10000 }
+          # tls_inspector populates the requested SNI server name so the
+          # server_names filter-chain match below can evaluate it. Without
+          # this listener filter no filter chain would ever match (fail
+          # closed, but it would block all egress).
+          listener_filters:
+            - name: envoy.filters.listener.tls_inspector
+          filter_chains:
+            # Static SNI-matcher chain (kept in sync with the proctor
+            # --allow list; see header notes: mirrors policy semantics
+            # including the apex-inclusive wildcard expansion, and is only
+            # an honest-client filter, not a hostile-agent boundary). A
+            # non-allowlisted SNI falls through to the default HCM chain
+            # below, which fails to parse the ClientHello as HTTP and
+            # resets/400s the connection — fail-closed, but via the HTTP
+            # fallback rather than "no chain matched". This chain is a pure
+            # SNI passthrough (tcp_proxy): this template carries no
+            # certificate, so TLS is not terminated here and ext_proc
+            # cannot inspect it; HTTP enforcement happens in the default
+            # chain below.
+            - filter_chain_match:
+                server_names:
+                  - pypi.org
+                  - internal.example.com
+                  - "*.internal.example.com"
+              filters:
+                - name: envoy.filters.network.tcp_proxy
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                    stat_prefix: sni_passthrough
+                    cluster: passthrough
+            # Default chain: cleartext HTTP forward-proxy traffic, checked
+            # by the ext_proc filter against the static allowlist.
+            # Honest-client limitation: the ext_proc check uses the
+            # client-asserted :authority/Host header only; the route sends
+            # to the ORIGINAL_DST passthrough cluster, so the TCP destination
+            # is whatever the workload dialed and is never bound to the
+            # allowlisted name. A hostile or compromised agent can send
+            # cleartext HTTP with `Host: pypi.org` to any attacker-controlled
+            # IP and be allowed — no TLS trickery required. Against a hostile
+            # client this cleartext path is advisory only; binding the
+            # destination to the checked name (e.g. a dynamic forward proxy /
+            # DNS-resolved cluster keyed off :authority instead of
+            # ORIGINAL_DST) lands with a later milestone.
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: egress
+                    http_filters:
+                      - name: envoy.filters.http.ext_proc
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExtProc
+                          grpc_service:
+                            envoy_grpc:
+                              cluster_name: proctor
+                            timeout: 5s
+                          # request-headers enforcement only (this milestone);
+                          # body/trailer modes are NONE.
+                          message_timeout: 2s
+                          processing_mode:
+                            request_header_mode: SEND
+                            response_header_mode: NONE
+                            request_body_mode: NONE
+                            response_body_mode: NONE
+                            request_trailer_mode: NONE
+                            response_trailer_mode: NONE
+                          # failure_mode_allow: false == failure_mode_deny:
+                          # true: a proctor outage fails the request closed
+                          # (504), never silently allows it.
+                          failure_mode_allow: false
+                          # Accept the `egress` dynamic-metadata namespace the
+                          # proctor emits (caller identity) so it is not
+                          # dropped before reaching access logs.
+                          metadata_options:
+                            receiving_namespaces:
+                              untyped:
+                                - egress
+                    route_config:
+                      name: egress
+                      virtual_hosts:
+                        - name: passthrough
+                          domains: ["*"]
+                          routes:
+                            - match: { prefix: "/" }
+                              route:
+                                cluster: passthrough
