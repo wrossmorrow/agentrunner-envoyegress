@@ -133,6 +133,23 @@ func IsPending(u *unstructured.Unstructured) bool {
 	return err == nil && strings.TrimSpace(v) == ""
 }
 
+// IsDenied reports whether the CR is in the terminal denied state
+// (spec.state == "denied", issue #46). Denied is terminal: the escalation
+// was explicitly rejected, and the CRD's CEL rules only allow transitions
+// from pending (the only way out of denied is delete). A denied CR still
+// has no approvedBy — enforcement never allows it (grants.ConvertGrant
+// converts only spec.state == "approved") — and, unlike a lapsed pending
+// escalation, it must never be reaped or re-committed: a denied {host,
+// namespace, serviceAccount} tuple stays denied until an operator deletes
+// the CR (issue #48).
+func IsDenied(u *unstructured.Unstructured) bool {
+	if u == nil {
+		return false
+	}
+	v, _, err := unstructured.NestedString(u.Object, "spec", "state")
+	return err == nil && v == "denied"
+}
+
 // Expiry computes the CR's expiry: spec.approvedAt + spec.ttl when the CR
 // carries spec.approvedAt (an RFC3339 approval timestamp, issue #47 —
 // approvals are stamped, so a grant gets its full TTL from the approval

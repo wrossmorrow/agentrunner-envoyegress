@@ -203,6 +203,28 @@ func TestApproveAlreadyApproved(t *testing.T) {
 	}
 }
 
+// A terminal denied CR (spec.state=denied) can never be approved: the
+// denial is deliberate and terminal; only a delete re-opens the tuple
+// (issue #48). Defense in depth — a denied CR carries no approvedBy, so
+// without this gate it would pass the IsPending check and the CRD's CEL
+// transition rule would be the only thing stopping the approval.
+func TestApproveRefusesDenied(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	store := newFakeStore()
+	store.seed(deniedCR("agents", "e1", "pypi.org", "24h", metav1.NewTime(base)))
+	approver := NewApprover(store, &fakeNotifier{}, nil, WithApproverClock(func() time.Time { return base.Add(time.Hour) }))
+
+	_, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace: "agents", Name: "e1", ApprovedBy: "admin-1", TTL: time.Hour,
+	})
+	if !errors.Is(err, ErrDenied) {
+		t.Fatalf("err = %v, want ErrDenied", err)
+	}
+	if store.updates != 0 {
+		t.Fatalf("a denied CR must never be written to, got %d updates", store.updates)
+	}
+}
+
 func TestApproveLapsed(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	store := newFakeStore()

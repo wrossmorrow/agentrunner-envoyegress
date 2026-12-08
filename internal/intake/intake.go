@@ -23,7 +23,10 @@
 //
 // Dedup: the CR name is derived from {host, namespace, serviceAccount}, so
 // duplicate or rapid-fire Resolve calls reuse the one open CR instead of
-// fanning out unbounded CRs.
+// fanning out unbounded CRs. A CR in the terminal denied state
+// (spec.state=denied, issue #46/#48) is never re-committed: Resolve denies
+// referencing the denied CR, and the reaper spares it — a denied tuple
+// stays denied until an operator deletes the record.
 //
 // The admin approval path (Approver) transitions the pending CR to an
 // approved grant through the same validated-write discipline: proctor.NewGrant
@@ -87,6 +90,11 @@ const (
 	// request or CR-write failure). Enforcement still denies (fail closed);
 	// only the recording failed open.
 	GuidanceUnrecorded = "escalation could not be recorded; retry shortly with exponential backoff"
+	// GuidanceDenied renders when the tuple's CR is in the terminal denied
+	// state (issue #48): the escalation was explicitly rejected, nothing is
+	// re-committed, and the response points at the denial record. No
+	// trailing period: the decision point's DenyBody appends one.
+	GuidanceDenied = "escalation %s was denied; this request is not recorded, contact your operator"
 )
 
 // Outcome labels for the escalation/approval counters.
@@ -95,6 +103,12 @@ const (
 	OutcomeReused       = "reused"
 	OutcomeApproved     = "approved"
 	OutcomeCommitFailed = "commit_failed"
+	// OutcomeDenied marks a Resolve that matched a terminal denied CR:
+	// the deny path answers referencing the denied CR and nothing is
+	// re-committed (issue #48). It is an internal intake outcome — no
+	// notification is emitted for it (commit-then-notify requires a
+	// successful commit, and a denied hit commits nothing).
+	OutcomeDenied = "denied"
 )
 
 // EscalationEvent is the recorded outcome of one escalation intake: emitted
@@ -346,6 +360,19 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		return deny(GuidanceUnrecorded, ""), nil
 	}
 
+	// Terminal denied state (issue #48): the tuple's escalation CR is
+	// denied — the request was explicitly rejected. Deny through the
+	// existing deny path referencing the denied CR; no delete, no
+	// re-commit, and no notification (a denied hit commits nothing).
+	if outcome == OutcomeDenied {
+		s.logger.Info("escalation intake matched a denied CR; denying without re-committing",
+			slog.String("ref", ref),
+			slog.String("host", host),
+			slog.String("namespace", req.GetNamespace()),
+			slog.String("service_account", req.GetServiceAccount()))
+		return deny(fmt.Sprintf(GuidanceDenied, ref), ref), nil
+	}
+
 	// Commit succeeded: record the notification as a separate outcome.
 	// Notification failure is fail-open and never changes the answer.
 	nerr := s.notifier.NotifyEscalation(ctx, EscalationEvent{
@@ -365,15 +392,25 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 }
 
 // commitEscalation commits the pending escalation CR for {host, ns, sa},
-// reusing the deterministic-name CR when one is already open (dedup) and
-// reaping a lapsed one first. It returns the CR reference and the outcome
-// (committed|reused).
+// reusing the deterministic-name CR when one is already open (dedup),
+// reaping a lapsed one first, and short-circuiting on a terminal denied
+// CR (never delete-and-recreate a denial, issue #48). It returns the CR
+// reference and the outcome (committed|reused|denied).
 func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, err error) {
 	name := escalationCRName(host, req.GetNamespace(), req.GetServiceAccount())
 	existing, gerr := s.store.Get(ctx, req.GetNamespace(), name)
 	switch {
 	case gerr == nil:
 		switch {
+		case IsDenied(existing):
+			// Terminal denied state (issues #46/#48): this tuple's
+			// escalation was explicitly rejected — it is NOT a lapse and
+			// must never be delete-and-recreated (that would re-open the
+			// escalation path forever). Reuse the denied CR as the
+			// reference; Resolve answers deny referencing it without a
+			// re-commit. The reaper spares denied CRs, so this record
+			// stands until an operator deletes it.
+			return Ref(existing), OutcomeDenied, nil
 		case !IsPending(existing):
 			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
 				// Approved but the grant has lapsed: enforcement denies and no
@@ -507,8 +544,10 @@ func clampString(s string, maxRunes int) string {
 
 // ReapExpiredPending deletes pending escalation CRs whose TTL has lapsed
 // (or whose expiry is not decidable — fail closed: garbage pending records
-// go too). Approved grants are never touched; expiry is re-checked against
-// now at reap time. Returns the number of CRs reaped.
+// go too). Approved grants are never touched; neither are denied CRs
+// (spec.state=denied is a terminal, deliberate record — reaping it would
+// let a denied tuple silently re-open, issue #48). Expiry is re-checked
+// against now at reap time. Returns the number of CRs reaped.
 func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger *slog.Logger) (int, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -519,6 +558,9 @@ func ReapExpiredPending(ctx context.Context, store Store, now time.Time, logger 
 	}
 	reaped := 0
 	for _, obj := range objs {
+		if IsDenied(obj) {
+			continue // terminal denial record: never reaped (issue #48)
+		}
 		if !IsPending(obj) {
 			continue
 		}

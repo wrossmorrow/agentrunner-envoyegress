@@ -74,6 +74,12 @@ var ErrAlreadyApproved = errors.New("intake: escalation is already approved")
 // is not pending.
 var ErrNotPending = errors.New("intake: CR is not a pending escalation")
 
+// ErrDenied is returned when the target CR is in the terminal denied state
+// (spec.state=denied, issue #46): a denial is a deliberate rejection and is
+// terminal — approving it retroactively is refused. The only way out of a
+// denial is deleting the CR (an operator action).
+var ErrDenied = errors.New("intake: escalation was denied; denials are terminal (delete the CR to re-open)")
+
 // ErrLapsed is returned when the pending escalation's TTL has lapsed: a
 // lapsed escalation must be re-escalated, not approved retroactively.
 var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
@@ -136,6 +142,14 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 	obj, err := a.store.Get(ctx, req.Namespace, req.Name)
 	if err != nil {
 		return "", fmt.Errorf("intake: fetch escalation %s/%s: %w", req.Namespace, req.Name, err)
+	}
+	if IsDenied(obj) {
+		// Defense in depth (issue #48): the CRD's CEL rules already forbid
+		// a denied -> approved transition, but every write path here
+		// re-validates so a bypassed admission cannot resurrect a denied
+		// escalation (denied CRs carry no approvedBy, so they would
+		// otherwise pass the IsPending gate below).
+		return "", fmt.Errorf("%w: %s", ErrDenied, Ref(obj))
 	}
 	if !IsPending(obj) {
 		return "", fmt.Errorf("%w: %s", ErrAlreadyApproved, Ref(obj))
