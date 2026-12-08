@@ -60,17 +60,28 @@ lint-docker:
     hadolint images/proctor/Dockerfile images/decision-point/Dockerfile
 
 # validate the rendered Envoy bootstrap with a real envoy binary (issue #34).
-# Uses $ENVOY_BIN or envoy on PATH; without a binary it prints a notice and
-# exits 0 — the schema-level check in `go test ./deploy` covers all
-# environments, and this recipe is for maintainer CI / local machines that
-# have envoy installed.
+# Uses $ENVOY_BIN or envoy on PATH; otherwise falls back to Docker
+# ($ENVOY_IMAGE, default envoyproxy/envoy:v1.40-latest per docs/CONFORMANCE.md).
+# Without either it prints a notice and exits 0 — the offline protojson check
+# in `go test ./deploy` covers sandboxed environments.
 validate-envoy:
-    @tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT; \
-    awk '{if ($0 ~ /^  envoy\.yaml: \|$/) {f=1; next} if (f) {if ($0 ~ /^    /) {sub(/^    /, ""); print} else if ($0 == "") {print ""} else {exit}}}' deploy/envoy/proctor-bootstrap.yaml > "$tmp/envoy.yaml"; \
-    envoy_bin="${ENVOY_BIN:-$(command -v envoy || true)}"; \
-    if [ -z "$envoy_bin" ]; then echo "note: no envoy binary found (set ENVOY_BIN or install envoy on PATH); schema-level validation runs via go test ./deploy"; exit 0; fi; \
-    echo "validating with: $envoy_bin --mode validate -c $tmp/envoy.yaml"; \
-    "$envoy_bin" --mode validate -c "$tmp/envoy.yaml"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    awk '{if ($0 ~ /^  envoy\.yaml: \|$/) {f=1; next} if (f) {if ($0 ~ /^    /) {sub(/^    /, ""); print} else if ($0 == "") {print ""} else {exit}}}' deploy/envoy/proctor-bootstrap.yaml > "$tmp/envoy.yaml"
+    [ -s "$tmp/envoy.yaml" ] || { echo "error: extracted envoy.yaml is empty (bootstrap ConfigMap changed?)" >&2; exit 1; }
+    envoy_bin="${ENVOY_BIN:-$(command -v envoy || true)}"
+    if [ -n "$envoy_bin" ]; then
+        echo "validating with: $envoy_bin --mode validate -c $tmp/envoy.yaml"
+        "$envoy_bin" --mode validate -c "$tmp/envoy.yaml"
+    elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        envoy_image="${ENVOY_IMAGE:-envoyproxy/envoy:v1.40-latest}"
+        echo "validating with: docker run --rm ... $envoy_image --mode validate"
+        docker run --rm -v "$tmp/envoy.yaml:/etc/envoy/envoy.yaml:ro" "$envoy_image" --mode validate -c /etc/envoy/envoy.yaml
+    else
+        echo "note: no envoy binary or docker daemon found (set ENVOY_BIN or install envoy/docker); schema-level validation runs via go test ./deploy"
+    fi
 
 # build the central proctor image
 containerize-proctor tag="latest" *args="":

@@ -80,6 +80,25 @@ jobs:
               print(f"ok: {p}")
           '
 
+      - name: Validate Envoy bootstrap
+        # Runtime validation image pinned per docs/CONFORMANCE.md
+        # (envoyproxy/envoy:v1.40-latest; compiled ext_proc protos stay pinned
+        # to go-control-plane v1.37.0 via envoy-extproc-sdk-go v0.4.0).
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "${tmp}"' EXIT
+          python3 - "${tmp}/envoy.yaml" <<'PY'
+          import sys, yaml
+          with open("deploy/envoy/proctor-bootstrap.yaml", "r", encoding="utf-8") as f:
+              cm = yaml.safe_load(f)
+          with open(sys.argv[1], "w", encoding="utf-8") as out:
+              out.write(cm["data"]["envoy.yaml"])
+          PY
+          [ -s "${tmp}/envoy.yaml" ] || { echo "error: extracted envoy.yaml is empty" >&2; exit 1; }
+          docker run --rm -v "${tmp}/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
+            envoyproxy/envoy:v1.40-latest --mode validate -c /etc/envoy/envoy.yaml
+
   containers:
     name: Build container (${{ matrix.name }})
     runs-on: ubuntu-latest
