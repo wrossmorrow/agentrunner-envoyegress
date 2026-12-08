@@ -148,6 +148,7 @@ token. Current set (defined in `internal/policy`, extended by
 | --- | --- |
 | `EGRESS_ALLOWED_STATIC` | Host matched the baked/config static allowlist (allow; not a 403 body). |
 | `EGRESS_ALLOWED_GRANT` | An in-scope, unexpired EgressGrant covered the host (allow; not a 403 body). |
+| `EGRESS_ALLOWED_ESCALATION` | The request was held and the proctor's escalation Resolve answered allow (allow; not a 403 body). |
 | `EGRESS_HOST_NOT_ALLOWED` | Host is valid but not allowlisted and not covered by a grant. |
 | `EGRESS_HOST_INVALID` | Host string could not be normalized (empty or unparseable). |
 | `EGRESS_REQUEST_INVALID` | Request itself was missing identity data (namespace or service account). |
@@ -216,6 +217,11 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 1. Envoy bootstrap ConfigMap: listener/filter-chain template with the baked
    minimal SNI fallback list (apex-inclusive) and the ext_proc filter
    pointing at the decision-point address.
+   **Timeout contract (required shape):** the ext_proc filter's
+   `grpc_service.timeout` and `message_timeout` must each be **greater than
+   the decision-point escalation hold duration + margin** (e.g. 45s for the
+   default 30s hold; see `deploy/envoy/proctor-bootstrap.yaml`), else the
+   ~30s escalation hold degrades into a 504 instead of a clean 403.
 2. The **decision-point sidecar container**: image, and args for proctor
    address, hold duration, and cache-sync parameters.
 

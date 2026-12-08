@@ -45,6 +45,8 @@ func main() {
 	serviceAccount := flag.String("service-account", "", "the pod's own ServiceAccount name, set via the downward API; part of the EgressGrant scope key {namespace, serviceAccount}. Empty denies every non-static host (EGRESS_REQUEST_INVALID).")
 	kubeconfig := flag.String("kubeconfig", "", "kubeconfig used to watch EgressGrant CRs in --namespace; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	healthAddr := flag.String("health-addr", ":8080", "address for the health listener serving GET /healthz")
+	proctorAddr := flag.String("proctor-address", "", "address (host:port) of the central proctor's escalation EgressService (see deploy/proctor-service.yaml, port 8443); empty disables the escalation hold path (plain structured 403 denials)")
+	escalationHold := flag.Duration("escalation-hold", proctorsrv.DefaultHoldDuration, "how long to hold an EGRESS_GRANT_REQUIRED denial while asking the proctor to Resolve it (denials only). Must stay below the Envoy ext_proc grpc_service.timeout / message_timeout in the bootstrap (45s), else the hold degrades to a 504.")
 	flag.Var(&allow, "allow", "allowlist entry (repeatable; exact hostname or *.wildcard). Empty => deny-all (fail closed).")
 	flag.Parse()
 
@@ -90,7 +92,27 @@ func main() {
 	}
 
 	decider := proctor.NewDecider(p, source, nil)
-	proc := proctorsrv.NewEgressProcessor(decider, proctorsrv.NewStaticCallerResolver(*namespace, *serviceAccount), logger)
+
+	// Escalation hold path: on EGRESS_GRANT_REQUIRED the processor holds
+	// the request up to --escalation-hold while the proctor Resolves the
+	// {host, namespace, serviceAccount} tuple. Disabled when no proctor
+	// address is configured. Fail-open shipping: any escalation-call
+	// failure falls through to the ordinary structured 403.
+	var escalationOpts []proctorsrv.Option
+	if *proctorAddr != "" {
+		resolver, closeProctor, err := proctorsrv.DialProctor(ctx, *proctorAddr)
+		if err != nil {
+			slog.Error("failed to dial proctor escalation service; escalation hold disabled", "address", *proctorAddr, "error", err)
+		} else {
+			defer closeProctor() //nolint:errcheck // best-effort shutdown
+			escalationOpts = append(escalationOpts, proctorsrv.WithEscalation(resolver, *escalationHold))
+			logger.Info("escalation hold enabled", "proctor_address", *proctorAddr, "hold", *escalationHold)
+		}
+	} else {
+		logger.Warn("--proctor-address unset; escalation hold disabled: EGRESS_GRANT_REQUIRED denials answer immediately")
+	}
+
+	proc := proctorsrv.NewEgressProcessor(decider, proctorsrv.NewStaticCallerResolver(*namespace, *serviceAccount), logger, escalationOpts...)
 	if err := extproc.Serve(opts, proc, logger); err != nil {
 		logger.Error("ext_proc server exited", "error", err)
 		os.Exit(1)

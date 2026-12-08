@@ -31,6 +31,11 @@ const (
 	ReasonAllowedStatic = policy.ReasonAllowedStatic
 	// ReasonAllowedGrant: an in-scope, unexpired grant covered the host.
 	ReasonAllowedGrant = "EGRESS_ALLOWED_GRANT"
+	// ReasonAllowedEscalation: the decision point held an
+	// EGRESS_GRANT_REQUIRED denial, asked the central proctor to Resolve
+	// it, and the proctor answered allow (escalation hold, see
+	// docs/ARCHITECTURE.md).
+	ReasonAllowedEscalation = "EGRESS_ALLOWED_ESCALATION"
 	// ReasonHostInvalid: the host string could not be normalized (empty or
 	// unparseable).
 	ReasonHostInvalid = policy.ReasonHostInvalid

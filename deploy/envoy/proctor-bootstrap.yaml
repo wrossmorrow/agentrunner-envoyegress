@@ -116,10 +116,20 @@ data:
                           grpc_service:
                             envoy_grpc:
                               cluster_name: decision-point
-                            timeout: 5s
+                            # INVARIANT: Envoy stream timeout > decision-point
+                            # escalation hold duration + margin (default hold
+                            # 30s, --escalation-hold), else the ~30s hold for
+                            # an escalation degrades into a 504 instead of a
+                            # clean 403 (see docs/ARCHITECTURE.md, "Escalation
+                            # protocol"). 45s = 30s hold + 15s margin.
+                            timeout: 45s
                           # request-headers enforcement only (this milestone);
-                          # body/trailer modes are NONE.
-                          message_timeout: 2s
+                          # body/trailer modes are NONE. Same timeout
+                          # invariant as grpc_service.timeout above: the
+                          # escalation hold blocks this message's processing,
+                          # so message_timeout must also exceed the hold
+                          # duration + margin.
+                          message_timeout: 45s
                           processing_mode:
                             request_header_mode: SEND
                             response_header_mode: NONE

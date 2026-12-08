@@ -21,6 +21,7 @@ import (
 	"context"
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/wrossmorrow/envoy-extproc-sdk-go"
 
@@ -77,16 +78,32 @@ func (DenyingCallerResolver) ResolveCaller(context.Context, extproc.AllHeaders) 
 // EgressProcessor implements extproc.RequestProcessor over a proctor.Decider
 // (static allowlist + dynamic EgressGrant tiers).
 type EgressProcessor struct {
-	decider *proctor.Decider
-	callers CallerResolver
-	logger  *slog.Logger
+	decider    *proctor.Decider
+	callers    CallerResolver
+	logger     *slog.Logger
+	escalation EscalationResolver
+	hold       time.Duration
+}
+
+// Option customizes the EgressProcessor.
+type Option func(*EgressProcessor)
+
+// WithEscalation wires the escalation hold path: on
+// proctor.ReasonGrantRequired the processor holds the request up to hold
+// waiting on resolver.Resolve (docs/ARCHITECTURE.md "Escalation protocol").
+// A nil resolver or hold <= 0 disables the path (plain denials).
+func WithEscalation(resolver EscalationResolver, hold time.Duration) Option {
+	return func(e *EgressProcessor) {
+		e.escalation = resolver
+		e.hold = hold
+	}
 }
 
 // NewEgressProcessor builds the processor. A nil decider falls back to a
 // fail-closed Decider (deny everything not explicitly allowed). callers and
 // logger may be nil handling: nil callers use a resolver that always fails
 // (fail closed).
-func NewEgressProcessor(d *proctor.Decider, callers CallerResolver, logger *slog.Logger) *EgressProcessor {
+func NewEgressProcessor(d *proctor.Decider, callers CallerResolver, logger *slog.Logger, opts ...Option) *EgressProcessor {
 	if d == nil {
 		d = proctor.NewDecider(nil, nil, nil)
 	}
@@ -96,7 +113,11 @@ func NewEgressProcessor(d *proctor.Decider, callers CallerResolver, logger *slog
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &EgressProcessor{decider: d, callers: callers, logger: logger}
+	e := &EgressProcessor{decider: d, callers: callers, logger: logger}
+	for _, opt := range opts {
+		opt(e)
+	}
+	return e
 }
 
 // GetName implements extproc.RequestProcessor.
@@ -141,6 +162,22 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 		ServiceAccount: caller.ServiceAccount,
 		Host:           host,
 	})
+
+	// Escalation hold (denials only): a "can't decide" result (no static
+	// match, no covering grant) blocks up to the hold duration on the
+	// proctor's Resolve before answering. Allows never touch the resolver
+	// (ARCHITECTURE: the latency cost is deliberate, don't optimize it
+	// away).
+	if !decision.Allowed && e.escalation != nil && e.hold > 0 && decision.Reason == proctor.ReasonGrantRequired {
+		decision = e.escalate(context.Background(), decision, caller)
+		if decision.Allowed {
+			e.logger.Info("egress allowed via escalation",
+				slog.String("host", decision.Host),
+				slog.String("reason", decision.Reason),
+				slog.String("caller_namespace", caller.Namespace),
+				slog.String("caller_service_account", caller.ServiceAccount))
+		}
+	}
 
 	if !decision.Allowed {
 		// Fail-open audit log: a blocked egress attempt (host, reason, caller

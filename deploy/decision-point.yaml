@@ -74,6 +74,14 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
+        # Escalation hold path: on EGRESS_GRANT_REQUIRED the decision point
+        # holds the request --escalation-hold while the central proctor
+        # Resolves {host, ns, sa} (proctor-service.yaml ClusterIP, port
+        # 8443). The hold must stay below the Envoy bootstrap's
+        # grpc_service.timeout / message_timeout (45s), else the hold
+        # degrades to a 504.
+        - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+        - --escalation-hold=30s
         # --namespace / --service-account: stub flags, intentionally unset
         # until downward-API identity wiring lands (session B).
       ports:
