@@ -8,13 +8,18 @@
 # returns 504 rather than passing traffic through. This matches the proctor's
 # SDK-side `AbortOnProcessorFailure: true` (see internal/proctor).
 #
-# Defense in depth: TLS traffic additionally passes through the static
-# SNI-matcher allowlist filter chain below, which is pure passthrough (no TLS
-# termination in this template, so ext_proc cannot inspect TLS bytes). It is
-# the no-proctor fallback layer ONLY; proctor remains the enforcement layer
-# for HTTP traffic. Keep the SNI list in sync with the proctor's --allow list.
-# TLS termination (terminate here, then run ext_proc on the cleartext) lands
-# with a later milestone and needs a certificate source.
+# SNI passthrough chain: TLS traffic also passes through the static
+# SNI-matcher filter chain below (pure passthrough; this template carries no
+# certificate, so TLS is not terminated and ext_proc cannot inspect TLS
+# bytes). This is NOT a security boundary against a hostile or compromised
+# agent: SNI is client-asserted, so a determined workload can claim any
+# allowlisted name. It filters accidental misrouting at most; the proctor
+# remains the only enforcement layer (for HTTP cleartext). The SNI list must
+# mirror the proctor's --allow list, apex entries included: policy wildcards
+# (*.example.com) also match the apex, but Envoy's server_names wildcard
+# does not, so each wildcard needs an explicit apex entry. TLS termination
+# (terminate here, then run ext_proc on the cleartext) lands with a later
+# milestone and needs a certificate source.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -50,16 +55,22 @@ data:
           listener_filters:
             - name: envoy.filters.listener.tls_inspector
           filter_chains:
-            # Static SNI-matcher allowlist (defense in depth; keep in sync
-            # with the proctor --allow list). TLS connections presenting a
-            # non-allowlisted SNI match no chain and are refused. This chain
-            # is a pure SNI passthrough (tcp_proxy): this template carries no
-            # certificate, so TLS is not terminated here and ext_proc cannot
-            # inspect it; HTTP enforcement happens in the default chain
-            # below.
+            # Static SNI-matcher chain (kept in sync with the proctor
+            # --allow list; see header notes: mirrors policy semantics
+            # including the apex-inclusive wildcard expansion, and is only
+            # an honest-client filter, not a hostile-agent boundary). A
+            # non-allowlisted SNI falls through to the default HCM chain
+            # below, which fails to parse the ClientHello as HTTP and
+            # resets/400s the connection — fail-closed, but via the HTTP
+            # fallback rather than "no chain matched". This chain is a pure
+            # SNI passthrough (tcp_proxy): this template carries no
+            # certificate, so TLS is not terminated here and ext_proc
+            # cannot inspect it; HTTP enforcement happens in the default
+            # chain below.
             - filter_chain_match:
                 server_names:
                   - pypi.org
+                  - internal.example.com
                   - "*.internal.example.com"
               filters:
                 - name: envoy.filters.network.tcp_proxy
