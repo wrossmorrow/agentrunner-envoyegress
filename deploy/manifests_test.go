@@ -852,6 +852,9 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	if sc := inits[1].SecurityContext; sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 101 || sc.RunAsGroup == nil || *sc.RunAsGroup != 101 {
 		t.Errorf("envoy sidecar must pin runAsUser/runAsGroup 101 (the GKE-Autopilot-validated posture from deploy/smoke-test/gke-smoke-test.yaml): Autopilot rejects root containers, so a render copying a default-user envoy verbatim would fail admission or run enforcement as root")
 	}
+	if sc := inits[0].SecurityContext; sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 65532 || sc.RunAsGroup == nil || *sc.RunAsGroup != 65532 {
+		t.Errorf("decision-point sidecar must pin runAsUser/runAsGroup 65532 under runAsNonRoot: true (the GKE-smoke-tested posture from deploy/smoke-test/gke-smoke-test.yaml): the kubelet rejects pods with runAsNonRoot and no runAsUser when the image user is non-numeric (\"container has runAsNonRoot and image has non-numeric user\")")
+	}
 
 	// The projected API credentials (kube-api-token) are mounted only in
 	// decision-point — envoy and the runner container get no token at all.
@@ -1345,8 +1348,8 @@ func TestDockerfiles(t *testing.T) {
 			if !strings.Contains(dockerfile, "gcr.io/distroless/") {
 				t.Error("final stage should be distroless")
 			}
-			if !regexp.MustCompile(`(?m)^USER nonroot`).MatchString(dockerfile) {
-				t.Error("final stage must run as non-root")
+			if !regexp.MustCompile(`(?m)^USER 65532:65532`).MatchString(dockerfile) {
+				t.Error("final stage must run as numeric USER 65532:65532: the kubelet rejects non-numeric image users under runAsNonRoot: true (\"container has runAsNonRoot and image has non-numeric user\")")
 			}
 			if strings.Contains(dockerfile, "apt-get") || strings.Contains(dockerfile, "apk ") {
 				t.Error("no package manager may remain in the final stage")

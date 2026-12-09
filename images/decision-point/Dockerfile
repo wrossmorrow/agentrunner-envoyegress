@@ -18,5 +18,8 @@ RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARC
 
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/decision-point /decision-point
-USER nonroot:nonroot
+# 65532 is the distroless "nonroot" uid/gid; spell it numerically so the
+# kubelet can verify non-root under runAsNonRoot: true (a named USER fails
+# validation with "image has non-numeric user").
+USER 65532:65532
 ENTRYPOINT ["/decision-point"]

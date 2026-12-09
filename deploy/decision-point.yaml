@@ -52,6 +52,13 @@
 #     169.254.20.10/32, Kubernetes API, proctor :8443 in agentrunner-egress,
 #     internet 80/443; blocking RFC1918 + 169.254.169.254/32) — see
 #     docs/ARCHITECTURE.md render contract item 6.
+#   - Numeric uid/gid pins: every sidecar sets runAsUser/runAsGroup
+#     numerically alongside runAsNonRoot: true. The kubelet rejects a pod
+#     with runAsNonRoot: true and no runAsUser when the image's USER is a
+#     non-numeric string ("container has runAsNonRoot and image has
+#     non-numeric user"), so the render must pin uid/gid (65532 for the
+#     distroless nonroot image, 101 for envoy) rather than rely on the
+#     image's user — mirroring deploy/smoke-test/gke-smoke-test.yaml.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -119,7 +126,13 @@ spec:
         - name: health
           containerPort: 8080
           protocol: TCP
+      # Numeric uid/gid pin (the distroless nonroot uid/gid), mirroring the
+      # GKE-smoke-tested posture in deploy/smoke-test/gke-smoke-test.yaml:
+      # runAsNonRoot: true without runAsUser is rejected by the kubelet when
+      # the image user is non-numeric ("image has non-numeric user").
       securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
         allowPrivilegeEscalation: false
         readOnlyRootFilesystem: true
         runAsNonRoot: true
