@@ -1019,3 +1019,150 @@ func TestResolveDeniedTupleDoesNotWait(t *testing.T) {
 		t.Errorf("denied tuple must not churn the record: creates=%d deletes=%d", store.creates, store.deletes)
 	}
 }
+
+// Test 6: a reaped CR (deleted mid-wait — the reaper deletes lapsed pending
+// CRs, and the wait can outlive the reap) stops the wait immediately instead
+// of pinning the caller for the whole window while polling a dead CR. The
+// answer is the deny + recorded reference (deny-as-today).
+func TestResolveApprovalWaitStopsOnReapedCR(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 10*time.Second, 2*time.Millisecond)
+
+	done := make(chan *egressv1.ResolveResponse, 1)
+	start := time.Now()
+	go func() {
+		resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+		if err != nil {
+			t.Errorf("Resolve: %v", err)
+		}
+		done <- resp
+	}()
+
+	name := waitForPendingCR(t, store, "pypi.org", "agents", "builder")
+	// The reaper (or an operator) deletes the lapsed pending CR mid-wait.
+	if err := store.DeleteIfUnchanged(context.Background(), "agents", name, ""); err != nil {
+		t.Fatalf("reap delete: %v", err)
+	}
+
+	select {
+	case resp := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("elapsed = %v; a reaped CR must stop the wait at once, not run out the 10s window", elapsed)
+		}
+		if resp.GetAllowed() {
+			t.Fatal("a reaped CR must deny (no transition to honor)")
+		}
+		if resp.GetEscalationRef() == "" || !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+			t.Errorf("resp = %+v, want deny + recorded reference", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a reaped CR must stop the wait, not keep polling")
+	}
+}
+
+// Test 7: an undecidable read (transient/persistent API error) also stops
+// the wait immediately — no point polling a failing API for the whole
+// window — answering the deny + recorded reference (deny-as-today).
+func TestResolveApprovalWaitStopsOnReadFailure(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 10*time.Second, 2*time.Millisecond)
+
+	done := make(chan *egressv1.ResolveResponse, 1)
+	start := time.Now()
+	go func() {
+		resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+		if err != nil {
+			t.Errorf("Resolve: %v", err)
+		}
+		done <- resp
+	}()
+
+	waitForPendingCR(t, store, "pypi.org", "agents", "builder")
+	store.mu.Lock()                                      // lock: the wait goroutine is polling Get concurrently
+	store.failGet = errors.New("api server unreachable") // non-NotFound failure
+	store.mu.Unlock()
+
+	select {
+	case resp := <-done:
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Errorf("elapsed = %v; a failing read must stop the wait at once, not run out the 10s window", elapsed)
+		}
+		if resp.GetAllowed() {
+			t.Fatal("an undecidable read must deny (fail closed)")
+		}
+		if resp.GetEscalationRef() == "" || !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+			t.Errorf("resp = %+v, want deny + recorded reference", resp)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a failing read must stop the wait, not keep polling")
+	}
+}
+
+// Test 8: the approval wait is bounded by its own generously-sized wait
+// semaphore (the wait runs outside resolveSem, and the intake channel is
+// unauthenticated until #33): over the cap the caller sheds to the
+// immediate deny + recorded reference — fail-closed, escalation still
+// recorded — instead of spawning another poller. With capacity free again,
+// the wait still delivers the allow hint.
+func TestResolveApprovalWaitCapacitySheds(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 10*time.Second, 2*time.Millisecond)
+
+	// Generously sized relative to the commit bound (issue #57 review).
+	if got, want := cap(srv.waitSem), DefaultMaxConcurrentResolves*approvalWaitSlotsPerResolve; got != want {
+		t.Fatalf("waitSem cap = %d, want %d", got, want)
+	}
+
+	// Exhaust the wait capacity: Resolve must shed, not join the wait.
+	for i := 0; i < cap(srv.waitSem); i++ {
+		srv.waitSem <- struct{}{}
+	}
+	start := time.Now()
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("elapsed = %v; an over-cap caller must shed immediately, not wait", elapsed)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("an over-cap caller must deny (shed preserves fail-closed)")
+	}
+	if resp.GetEscalationRef() == "" || !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+		t.Errorf("resp = %+v, want deny + recorded reference (the escalation stays recorded)", resp)
+	}
+
+	// Capacity freed up: the wait path works again and delivers the allow
+	// hint (semaphore never leaks a permanently-exhausted state). Use a
+	// fresh tuple: the phase-1 CR may already be settled by the time this
+	// call commits, and only a still-pending CR is worth waiting on.
+	for i := 0; i < cap(srv.waitSem); i++ {
+		<-srv.waitSem
+	}
+	done := make(chan *egressv1.ResolveResponse, 1)
+	go func() {
+		resp, err := srv.Resolve(context.Background(), resolveReq("pypi2.org", "agents", "builder"))
+		if err != nil {
+			t.Errorf("Resolve: %v", err)
+		}
+		done <- resp
+	}()
+	name := waitForPendingCR(t, store, "pypi2.org", "agents", "builder")
+	approver := NewApprover(store, &fakeNotifier{}, nil)
+	if _, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace:  "agents",
+		Name:       name,
+		ApprovedBy: "admin-1",
+		TTL:        time.Hour,
+	}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+	select {
+	case resp := <-done:
+		if !resp.GetAllowed() {
+			t.Fatalf("with capacity free, an approval during the hold must answer the allow hint, got %+v", resp)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resolve never answered after the approval landed")
+	}
+}

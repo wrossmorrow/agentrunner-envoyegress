@@ -95,6 +95,17 @@ const DefaultApprovalWait = 25 * time.Second
 // wait observes CR state with a short poll rather than a private watch.
 const defaultApprovalPoll = 250 * time.Millisecond
 
+// approvalWaitSlotsPerResolve sizes the approval-wait semaphore (issue #57
+// review): the wait runs outside resolveSem, and each waiter polls the
+// store every approvalPoll for up to approvalWait (default 25s) — far
+// longer than a commit slot is held. On the unauthenticated intake channel
+// (until #33) an unbounded wait phase would let any client reach the
+// ClusterIP hold thousands of pollers against the API server; this cap
+// bounds total concurrent pollers. A caller arriving over the cap sheds to
+// the immediate deny + recorded-reference answer — still fail-closed, and
+// the escalation stays recorded for out-of-band approval.
+const approvalWaitSlotsPerResolve = 4
+
 // DefaultMaxConcurrentResolves bounds the in-flight Resolve handling that
 // commits escalation CRs (issue #35). The dedup path already bounds junk-CR
 // growth for same-tuple storms (deterministic CR name ⇒ reuse); this cap
@@ -281,6 +292,7 @@ type Server struct {
 	pendingTT    time.Duration
 	maxResolve   int
 	resolveSem   chan struct{} // bounded in-flight commitEscalation (issue #35)
+	waitSem      chan struct{} // bounded in-flight approval waits (issue #57)
 	approvalWait time.Duration // approve-during-hold window (issue #57)
 	approvalPoll time.Duration // approval-wait polling cadence
 	now          func() time.Time
@@ -358,6 +370,7 @@ func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...Serv
 		opt(s)
 	}
 	s.resolveSem = make(chan struct{}, s.maxResolve)
+	s.waitSem = make(chan struct{}, s.maxResolve*approvalWaitSlotsPerResolve)
 	return s
 }
 
@@ -472,8 +485,20 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 	// keep the ordinary deny + reference answer below; denied tuples already
 	// returned above (issue #48: no wait, no churn).
 	if s.approvalWait > 0 && cur != nil && IsPending(cur) {
-		if resp := s.waitForApproval(ctx, ref, reason); resp != nil {
-			return resp, nil
+		// The wait runs outside resolveSem, so it carries its own bound
+		// (issue #57 review): a generously-sized wait semaphore caps how
+		// many concurrent pollers the unauthenticated intake channel can
+		// spawn. Over the cap, shed to the immediate deny + recorded-
+		// reference answer — fail-closed, and the escalation stays recorded.
+		select {
+		case s.waitSem <- struct{}{}:
+			defer func() { <-s.waitSem }()
+			if resp := s.waitForApproval(ctx, ref, reason); resp != nil {
+				return resp, nil
+			}
+		default:
+			s.logger.Warn("approval wait capacity exhausted; answering deny without waiting",
+				slog.String("ref", ref))
 		}
 	}
 	return deny(fmt.Sprintf(GuidanceRecorded, ref), ref), nil
@@ -495,25 +520,30 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 //   - window elapsed, CR deleted, undecidable read, or caller cancellation
 //     (gRPC cancels the server ctx on client disconnect / hold deadline) ⇒
 //     nil: the caller answers deny + the recorded reference exactly as
-//     before. A cancelled caller gets no answer delivered — its own side is
-//     already fail-closed to deny — and no commit slot is held (the wait
-//     runs outside resolveSem).
+//     before. A deleted CR (e.g. reaped) and any read failure stop the wait
+//     immediately rather than run out the window — there is no point
+//     polling a dead or erroring CR. A cancelled caller gets no answer
+//     delivered — its own side is already fail-closed to deny — and no
+//     commit slot is held (the wait runs outside resolveSem).
 func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egressv1.ResolveResponse {
 	// ref is "namespace/name" (the canonical CR reference).
 	ns, name, ok := strings.Cut(ref, "/")
 	if !ok || ns == "" || name == "" {
 		return nil
 	}
-	observe := func() *egressv1.ResolveResponse {
+	// observe reports (resp, keepWatching): keepWatching is true only while
+	// the CR is still pending; any terminal or undecidable outcome stops the
+	// wait immediately, and resp (nil for deny-as-today) is the answer.
+	observe := func() (*egressv1.ResolveResponse, bool) {
 		obj, err := s.store.Get(ctx, ns, name)
 		switch {
 		case err != nil:
 			if notFound(err) {
-				return nil // deleted (e.g. reaped): no transition to honor
+				return nil, false // deleted (e.g. reaped): stop waiting, deny as today
 			}
 			s.logger.Warn("approval wait: CR read failed; answering as recorded",
 				slog.String("ref", ref), slog.String("error", err.Error()))
-			return nil // undecidable: stop waiting, deny as today
+			return nil, false // undecidable: stop waiting, deny as today
 		case IsDenied(obj):
 			s.logger.Info("escalation denied during hold; answering deny referencing the denial record",
 				slog.String("ref", Ref(obj)))
@@ -522,7 +552,7 @@ func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egres
 				Reason:        reason,
 				Guidance:      fmt.Sprintf(GuidanceDenied, Ref(obj)),
 				EscalationRef: Ref(obj),
-			}
+			}, false
 		case !IsPending(obj):
 			s.logger.Info("escalation approved during hold; answering allow hint (decision point re-validates)",
 				slog.String("ref", Ref(obj)))
@@ -531,12 +561,12 @@ func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egres
 				Reason:        proctor.ReasonAllowedEscalation,
 				Guidance:      fmt.Sprintf(GuidanceApproved, Ref(obj)),
 				EscalationRef: Ref(obj),
-			}
+			}, false
 		}
-		return nil // still pending: keep watching
+		return nil, true // still pending: keep watching
 	}
-	if resp := observe(); resp != nil {
-		return resp // transition already landed before the wait started
+	if resp, keep := observe(); !keep {
+		return resp // transition landed, or stop waiting per observe
 	}
 	timer := time.NewTimer(s.approvalWait)
 	defer timer.Stop()
@@ -554,7 +584,7 @@ func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egres
 		case <-timer.C:
 			return nil // window elapsed: deny + recorded reference as today
 		case <-ticker.C:
-			if resp := observe(); resp != nil {
+			if resp, keep := observe(); !keep {
 				return resp
 			}
 		}
