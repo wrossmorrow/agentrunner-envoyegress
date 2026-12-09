@@ -686,8 +686,10 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	var pod struct {
 		Spec struct {
 			InitContainers []struct {
-				Name          string `json:"name"`
-				RestartPolicy string `json:"restartPolicy"`
+				Name          string   `json:"name"`
+				Image         string   `json:"image"`
+				Command       []string `json:"command"`
+				RestartPolicy string   `json:"restartPolicy"`
 				Env           []struct {
 					Name      string `json:"name"`
 					ValueFrom *struct {
@@ -737,6 +739,17 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	}
 	if len(pod.Spec.Containers) == 0 {
 		t.Fatal("the runner container (agentrunner's own) must remain as the pod's main container")
+	}
+	// Envoy image + explicit command: the reference render must pin the
+	// smoke-tested envoy line (same tag TestGKESmokeTestManifest enforces
+	// for deploy/smoke-test/gke-smoke-test.yaml — an older, never-smoke-
+	// tested envoy line would break the validated posture) and set command
+	// explicitly rather than relying on the image's default entrypoint.
+	if inits[1].Image != "envoyproxy/envoy:v1.40-latest" {
+		t.Errorf("envoy sidecar image = %q, want envoyproxy/envoy:v1.40-latest (the GKE-Autopilot-validated smoke-test line)", inits[1].Image)
+	}
+	if len(inits[1].Command) != 1 || inits[1].Command[0] != "envoy" {
+		t.Errorf("envoy sidecar must set command: [\"envoy\"] explicitly (mirroring the smoke test) instead of relying on the image default entrypoint, got %v", inits[1].Command)
 	}
 	for _, c := range inits {
 		if c.RestartPolicy != "Always" {

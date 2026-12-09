@@ -187,9 +187,16 @@ spec:
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
           readOnly: true
     - name: envoy
-      image: envoyproxy/envoy:v1.33-latest
+      # Same envoy line as the GKE-Autopilot-validated smoke test
+      # (deploy/smoke-test/gke-smoke-test.yaml, pinned by
+      # TestGKESmokeTestManifest): the reference render must not ship an
+      # older, never-smoke-tested envoy line.
+      image: envoyproxy/envoy:v1.40-latest
       imagePullPolicy: IfNotPresent
       restartPolicy: Always
+      # Explicit command, mirroring the smoke test: do not rely on the
+      # image's default entrypoint being envoy.
+      command: ["envoy"]
       # Envoy needs no capabilities and binds only 127.0.0.1:10000 (>1024).
       # Mirror the GKE-Autopilot-validated envoy container from the smoke
       # test (deploy/smoke-test/gke-smoke-test.yaml): fixed non-root
