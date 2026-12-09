@@ -93,3 +93,7 @@ containerize-decision-point tag="latest" *args="":
 
 # build both proctor and decision-point images
 containerize tag="latest" *args="": (containerize-proctor tag args) (containerize-decision-point tag args)
+
+# install or upgrade the central proctor control plane (e.g. just deploy-proctor sha-<commit>)
+deploy-proctor tag="":
+    bash deploy/install-proctor.sh "{{ tag }}"
