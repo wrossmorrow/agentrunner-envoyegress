@@ -91,6 +91,16 @@ func runRequestHeaders(t *testing.T, proc *EgressProcessor, headers ...*corev3.H
 	return fake.sent[0]
 }
 
+func TestReasonHeaderWireContract(t *testing.T) {
+	// Pin the wire-visible header name: the project-owned x-agentrunner-
+	// prefix (x-envoy-* is reserved by Envoy and may be stripped/rewritten).
+	// Bumping this is a breaking wire-contract change; update the docs in
+	// lockstep (README.md, docs/ARCHITECTURE.md, deploy/envoy bootstrap).
+	if got := ReasonHeader; got != "x-agentrunner-egress-reason" {
+		t.Errorf("ReasonHeader = %q, want %q", got, "x-agentrunner-egress-reason")
+	}
+}
+
 func TestEgressProcessor(t *testing.T) {
 	cases := []struct {
 		name        string

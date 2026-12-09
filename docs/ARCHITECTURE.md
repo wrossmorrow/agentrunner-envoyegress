@@ -236,12 +236,12 @@ the client-visible payload, not the decision:
   `urllib3`/`requests`) **discard the HTTP 403 response body** of a failed
   `CONNECT` and surface only e.g.
   `Received HTTP code 403 from proxy after CONNECT`.
-- `x-envoy-egress-reason` survives only on some clients.
+- `x-agentrunner-egress-reason` survives only on some clients.
 - Envoy's `ext_proc` `ImmediateResponse` cannot set custom HTTP/1.1 status
   reason phrases, so the reason code cannot ride the status line.
 
 Consequences for the contract above: the full `DenyBody()` body shape and the
-`x-envoy-egress-reason` header apply verbatim to plain-HTTP (non-CONNECT)
+`x-agentrunner-egress-reason` header apply verbatim to plain-HTTP (non-CONNECT)
 requests. On `CONNECT` denials an agent should treat the proxy 403 as
 "denied, reason not visible from this client"; a client-independent fallback
 (a loopback-only read-only endpoint on `decision-point`, e.g.

@@ -27,7 +27,7 @@
 # convention"): on a CONNECT rejection, standard clients (curl, git, Go
 # net/http, Python urllib3/requests) discard the HTTP 403 body and surface
 # only e.g. "Received HTTP code 403 from proxy after CONNECT". Plain HTTP
-# denials still carry the full DenyBody() body and x-envoy-egress-reason.
+# denials still carry the full DenyBody() body and x-agentrunner-egress-reason.
 #
 # Fail-closed mapping: Envoy's `failure_mode_allow: false` is the spelling
 # of "failure_mode_deny: true" — on processor timeout or stream error Envoy

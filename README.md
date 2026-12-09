@@ -46,7 +46,7 @@ An agentrunner render emits exactly this ext_proc filter block (from
 
 Denials are 403s whose body is `policy.Decision.DenyBody()` —
 `REASON: host. guidance.` — with the reason code also in the
-`x-envoy-egress-reason` response header. The ratified reason-code table (ten
+`x-agentrunner-egress-reason` response header. The ratified reason-code table (ten
 codes across `internal/policy` and `internal/proctor`, e.g.
 `EGRESS_HOST_NOT_ALLOWED`, `EGRESS_GRANT_EXPIRED`) and the wire contract are
 defined in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § "Egress denial
