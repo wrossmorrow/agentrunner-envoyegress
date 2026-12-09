@@ -248,16 +248,20 @@ func TestEscalationAllowRequiresCacheConfirmation(t *testing.T) {
 }
 
 func TestEscalationAllowHintWithoutCacheAgreementDenies(t *testing.T) {
-	// The impersonation test (issue #57): the Resolve channel is
+	// The impersonation/lag test (issue #57): the Resolve channel is
 	// unauthenticated until #33, so an impersonated/MITM'd proctor answering
 	// allowed:true must be harmless — the local cache holds no approved
-	// grant, the hint falls through to the ordinary deny path, and the
-	// decision keeps its EGRESS_GRANT_REQUIRED reason with the escalation
-	// guidance. The decision point's cache is the only enforcement authority.
+	// grant, and the deny keeps its EGRESS_GRANT_REQUIRED reason with the
+	// back-off fallback guidance. The proctor-supplied guidance must NOT be
+	// passed through on this path: an allow-flavored hint ("was approved; the
+	// request may proceed") contradicts the 403 and would drop the mandatory
+	// back-off wording the agent relies on to avoid hold-slot retry storms
+	// (also the expected answer when informer lag outruns the recheck). The
+	// decision point's cache is the only enforcement authority.
 	fake := &fakeResolver{resp: &egressv1.ResolveResponse{
 		Allowed:  true,
 		Reason:   proctor.ReasonAllowedEscalation,
-		Guidance: "trust me",
+		Guidance: "escalation egr-123 was approved; the request may proceed",
 	}}
 	proc := escalationProcessor(t, fake, 5*time.Second) // cache has no grants
 
@@ -275,8 +279,12 @@ func TestEscalationAllowHintWithoutCacheAgreementDenies(t *testing.T) {
 	if reason != proctor.ReasonGrantRequired {
 		t.Errorf("%s = %q, want %q", ReasonHeader, reason, proctor.ReasonGrantRequired)
 	}
-	if got := string(imm.GetBody()); !strings.Contains(got, "trust me") {
-		t.Errorf("body = %q, want the escalation guidance pass-through", got)
+	got := string(imm.GetBody())
+	if !strings.Contains(got, EscalationDenyGuidanceFallback) {
+		t.Errorf("body = %q, want the back-off fallback guidance", got)
+	}
+	if strings.Contains(got, "may proceed") || strings.Contains(got, "trust me") {
+		t.Errorf("body = %q, must not carry the proctor's allow-flavored hint guidance", got)
 	}
 }
 

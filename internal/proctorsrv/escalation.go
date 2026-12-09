@@ -158,8 +158,14 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 //     (proctor.ReasonAllowedEscalationApproved). A disagreeing cache falls
 //     through to the ordinary deny path below — an impersonated proctor is
 //     harmless while the channel is unauthenticated (#33).
-//   - deny answer (or an unconfirmed hint) ⇒ deny (same reason code) with
-//     escalation guidance (back-off wording; DenyBody renders it unchanged).
+//   - deny answer ⇒ deny (same reason code) with the escalation guidance
+//     (back-off wording; DenyBody renders it unchanged).
+//   - unconfirmed hint (issue #57 recheck disagrees, e.g. informer lag) ⇒
+//     deny (same reason code) with the back-off fallback guidance: the
+//     proctor's Allowed=true guidance ("was approved; the request may
+//     proceed") must never ride a deny — it would contradict the 403 and
+//     drop the back-off wording the protocol relies on to avoid hold-slot
+//     retry storms.
 func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision, caller Caller) proctor.Decision {
 	// Bounded concurrency: never queue — a denied request with no free
 	// hold slot skips the hold and denies immediately, so a retry storm
@@ -222,6 +228,11 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 		e.logger.Warn("escalation allow hint not confirmed by local cache; denying (hint, not verdict)",
 			slog.String("host", dec.Host),
 			slog.String("reason", dec.Reason))
+		return proctor.Decision{Decision: policy.Decision{
+			Host:     dec.Host,
+			Reason:   dec.Reason,
+			Guidance: EscalationDenyGuidanceFallback,
+		}}
 	}
 	return proctor.Decision{Decision: policy.Decision{
 		Host:     dec.Host,
