@@ -14,8 +14,12 @@
 #
 # Settled contract details:
 #   - Native sidecars (required shape): decision-point and envoy are
-#     initContainers with restartPolicy: Always, decision-point first so its
-#     ext_proc listener is up before envoy starts.
+#     initContainers with restartPolicy: Always, decision-point first. Kubelet
+#     orders init containers by startup, and for a sidecar it waits only on
+#     the previous sidecar's startupProbe (readiness probes don't gate
+#     ordering) — and /healthz binds before the ext_proc gRPC listener — so
+#     decision-point carries a startupProbe on the ext_proc port (8443) to
+#     ensure envoy only starts after :8443 is bound.
 #   - Envoy probe: envoy's readiness/startup check must be an exec probe
 #     against the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000) —
 #     not a tcpSocket: port probe — because Envoy binds 127.0.0.1:10000
@@ -89,8 +93,9 @@ spec:
   automountServiceAccountToken: false
   # Native sidecar shape (required, see docs/ARCHITECTURE.md render contract
   # item 2): both enforcement containers are initContainers with
-  # restartPolicy: Always, decision-point first so its ext_proc listener is
-  # up before envoy starts.
+  # restartPolicy: Always, decision-point first. Ordering alone does not wait
+  # for the ext_proc listener (only a startupProbe does, and /healthz binds
+  # before it), so decision-point's startupProbe sits on the ext_proc port.
   initContainers:
     - name: decision-point
       image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.0.0
@@ -147,6 +152,17 @@ spec:
         limits:
           cpu: 500m
           memory: 128Mi
+      # Cold-start ordering gate for the native-sidecar pair: kubelet waits
+      # on this startupProbe before starting envoy (readiness probes do not
+      # gate sidecar ordering), and /healthz binds before the ext_proc gRPC
+      # listener — so the probe must target the ext_proc port, not health.
+      # tcpSocket is safe here (unlike envoy's probe rule): decision-point
+      # binds 0.0.0.0:8443, so the kubelet's pod-IP dial reaches it.
+      startupProbe:
+        tcpSocket:
+          port: grpc-extproc
+        periodSeconds: 2
+        failureThreshold: 15
       readinessProbe:
         httpGet:
           path: /healthz
@@ -174,6 +190,12 @@ spec:
       image: envoyproxy/envoy:v1.33-latest
       imagePullPolicy: IfNotPresent
       restartPolicy: Always
+      # Envoy needs no capabilities and binds only 127.0.0.1:10000 (>1024),
+      # so the same least-privilege posture as decision-point is drop-in safe.
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: ["ALL"]
       args:
         - -c
         - /etc/envoy/bootstrap.yaml

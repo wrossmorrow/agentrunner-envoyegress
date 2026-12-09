@@ -649,8 +649,13 @@ func TestGKESmokeTestManifest(t *testing.T) {
 	}
 }
 
-type execProbe struct {
-	Exec struct {
+// sidecarProbe models the probe handlers we pin structurally: a tcpSocket
+// port probe and/or an exec command probe.
+type sidecarProbe struct {
+	TCPSocket *struct {
+		Port any `json:"port"`
+	} `json:"tcpSocket"`
+	Exec *struct {
 		Command []string `json:"command"`
 	} `json:"exec"`
 }
@@ -658,12 +663,15 @@ type execProbe struct {
 // TestDecisionPointNativeSidecarShape pins the Session C native-sidecar pod
 // shape structurally (issue #66; docs/ARCHITECTURE.md "What the agentrunner
 // render must emit" items 2, 4 and 5): decision-point and envoy are
-// initContainers with restartPolicy: Always (decision-point first), envoy's
-// probes are exec checks against the loopback listener (a tcpSocket: port
-// probe dials the pod IP and fails because Envoy binds 127.0.0.1:10000
-// only), the grant-scope identity + provenance env vars are downward-API
-// wired, the projected API credentials are mounted only in decision-point,
-// and the runner container carries the loopback proxy env in both casings.
+// initContainers with restartPolicy: Always (decision-point first, with its
+// ext_proc-port startupProbe as the actual cold-start ordering gate for
+// envoy), envoy's probes are exec checks against the loopback listener (a
+// tcpSocket: port probe dials the pod IP and fails because Envoy binds
+// 127.0.0.1:10000 only), both sidecars drop ALL capabilities and disallow
+// privilege escalation, the grant-scope identity + provenance env vars are
+// downward-API wired, the projected API credentials are mounted only in
+// decision-point, and the runner container carries the loopback proxy env
+// in both casings.
 func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	full := mustRead(t, "deploy/decision-point.yaml")
 	var podDoc string
@@ -691,8 +699,14 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 				VolumeMounts []struct {
 					Name string `json:"name"`
 				} `json:"volumeMounts"`
-				StartupProbe   *execProbe `json:"startupProbe"`
-				ReadinessProbe *execProbe `json:"readinessProbe"`
+				SecurityContext *struct {
+					AllowPrivilegeEscalation *bool `json:"allowPrivilegeEscalation"`
+					Capabilities             *struct {
+						Drop []string `json:"drop"`
+					} `json:"capabilities"`
+				} `json:"securityContext"`
+				StartupProbe   *sidecarProbe `json:"startupProbe"`
+				ReadinessProbe *sidecarProbe `json:"readinessProbe"`
 			} `json:"initContainers"`
 			Containers []struct {
 				Name string `json:"name"`
@@ -715,7 +729,7 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	// requires it — the render substitutes the real runner image).
 	inits := pod.Spec.InitContainers
 	if len(inits) != 2 || inits[0].Name != "decision-point" || inits[1].Name != "envoy" {
-		t.Fatalf("initContainers must be [decision-point, envoy] (decision-point first so its ext_proc listener is up before envoy starts), got %+v", inits)
+		t.Fatalf("initContainers must be [decision-point, envoy] (decision-point first; its ext_proc-port startupProbe is what actually gates envoy's start), got %+v", inits)
 	}
 	if len(pod.Spec.Containers) == 0 {
 		t.Fatal("the runner container (agentrunner's own) must remain as the pod's main container")
@@ -746,24 +760,66 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 
 	// Envoy probes: exec against the loopback listener, never a port probe
 	// (Envoy binds 127.0.0.1:10000 only; a tcpSocket: probe dials the pod IP
-	// and fails on GKE). Comment lines explain the rule, so only YAML lines
-	// (non-`#`) count.
-	for _, ln := range strings.Split(podDoc, "\n") {
-		if trimmed := strings.TrimSpace(ln); trimmed != "" && !strings.HasPrefix(trimmed, "#") && strings.Contains(ln, "tcpSocket") {
-			t.Errorf("envoy probe must not be a tcpSocket: port probe: Envoy binds 127.0.0.1:10000 only, and a port probe dials the pod IP (fails on GKE): %q", trimmed)
-		}
-	}
+	// and fails on GKE).
 	for _, probe := range []struct {
 		label string
-		p     *execProbe
+		p     *sidecarProbe
 	}{{"startupProbe", inits[1].StartupProbe}, {"readinessProbe", inits[1].ReadinessProbe}} {
 		if probe.p == nil {
 			t.Errorf("envoy must define a %s", probe.label)
 			continue
 		}
+		if probe.p.TCPSocket != nil {
+			t.Errorf("envoy %s must not be a tcpSocket: port probe: Envoy binds 127.0.0.1:10000 only, and a port probe dials the pod IP (fails on GKE)", probe.label)
+		}
+		if probe.p.Exec == nil {
+			t.Errorf("envoy %s must exec-probe the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000)", probe.label)
+			continue
+		}
 		cmd := strings.Join(probe.p.Exec.Command, " ")
 		if !strings.Contains(cmd, "dev/tcp/127.0.0.1/10000") {
 			t.Errorf("envoy %s must exec-probe the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000), got %q", probe.label, cmd)
+		}
+	}
+
+	// Decision-point startupProbe: the cold-start ordering gate for the
+	// sidecar pair. Kubelet waits only on the previous sidecar's
+	// startupProbe (readiness probes do not gate ordering) before starting
+	// envoy, and /healthz binds before the ext_proc gRPC listener — so the
+	// startupProbe must target the ext_proc port, never the health port.
+	// tcpSocket is correct here (the envoy loopback rule above is envoy-
+	// specific): decision-point binds 0.0.0.0:8443, so the kubelet's pod-IP
+	// dial reaches it; exec is not an option (distroless, no shell).
+	if inits[0].StartupProbe == nil {
+		t.Fatal("decision-point must define a startupProbe: it is the only signal kubelet waits on before starting envoy (readiness probes do not gate native-sidecar ordering), and /healthz binds before the ext_proc listener")
+	}
+	if inits[0].StartupProbe.Exec != nil {
+		t.Error("decision-point is distroless (no shell): its startupProbe must be tcpSocket, not exec")
+	}
+	if inits[0].StartupProbe.TCPSocket == nil {
+		t.Error("decision-point startupProbe must tcpSocket the ext_proc port (grpc-extproc/8443): envoy must only start once :8443 is bound")
+	} else if got := inits[0].StartupProbe.TCPSocket.Port; got != "grpc-extproc" && got != float64(8443) && got != 8443 {
+		t.Errorf("decision-point startupProbe port = %v, want grpc-extproc (or 8443): the gate must be the ext_proc listener, not /healthz", got)
+	}
+
+	// Least-privilege securityContext on both sidecars: envoy needs no
+	// capabilities and binds only 127.0.0.1:10000 (>1024), so dropping ALL
+	// and disallowing privilege escalation is drop-in safe for it too.
+	for _, c := range inits {
+		sc := c.SecurityContext
+		if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+			t.Errorf("%s sidecar must set allowPrivilegeEscalation: false", c.Name)
+		}
+		dropAll := false
+		if sc != nil && sc.Capabilities != nil {
+			for _, cap := range sc.Capabilities.Drop {
+				if cap == "ALL" {
+					dropAll = true
+				}
+			}
+		}
+		if !dropAll {
+			t.Errorf("%s sidecar must drop ALL capabilities", c.Name)
 		}
 	}
 

@@ -361,8 +361,19 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
    ~30s escalation hold degrades into a 504 instead of a clean 403.
 2. **The sidecar pair, in native-sidecar shape**: decision-point and envoy
    must both be `initContainers` with `restartPolicy: Always` (Kubernetes
-   native sidecars), with **decision-point first** so its ext_proc listener
-   is up before envoy starts. The decision-point container carries the image
+   native sidecars), with **decision-point first** — but ordering alone does
+   not wait for the ext_proc listener: for a sidecar, kubelet waits only on
+   the previous sidecar's **startupProbe** (readiness probes don't gate
+   ordering), and the binary binds `/healthz` before the ext_proc gRPC
+   listener. So the render must give decision-point a **startupProbe on the
+   ext_proc port (8443)** — a `tcpSocket` probe is fine here (unlike the
+   envoy loopback rule below), because decision-point binds the pod IP, not
+   loopback only — which gates envoy's start on the actual gRPC bind and
+   closes the cold-start availability gap (the gap is fail-closed either
+   way: ext_proc refused → `failure_mode_allow: false` → 403/503). Both
+   sidecars ship a hardened `securityContext` (`allowPrivilegeEscalation:
+   false`, `drop: ["ALL"]`; envoy needs no capabilities and binds only
+   `127.0.0.1:10000`). The decision-point container carries the image
    and args for the proctor address (`--proctor-address`), the escalation
    hold (`--escalation-hold`, `--escalation-hold-limit`), the static
    allowlist (`--allow`, repeatable; deny-all when empty), `--server-options`
