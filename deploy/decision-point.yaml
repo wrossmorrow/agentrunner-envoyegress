@@ -1,22 +1,34 @@
 # Decision-point reference manifest — the sidecar shape agentrunner's
 # envoyEgress render emits per runner pod (session C contract, see
-# docs/ARCHITECTURE.md). This file is NOT part of the agentrunner-egress
-# install order; it exists so the settled contract is reviewable and
-# greppable: decision-point image, --allow entries, --health-addr, ext_proc
-# on 8443 (the same port the Envoy bootstrap cluster targets), and no
-# sidecar-audience flag. The decision point is the pod's own sidecar: caller
-# identity ({namespace, ServiceAccount} grant-scope key) comes from the
-# pod's ServiceAccount, not from a sidecar-audience TokenReview.
+# docs/ARCHITECTURE.md "What the agentrunner render must emit"). This file
+# is NOT part of the agentrunner-egress install order; it exists so the
+# settled contract is reviewable and greppable: the native-sidecar pod shape
+# (decision-point + envoy as initContainers with restartPolicy: Always,
+# decision-point first), the decision-point image, --allow entries,
+# --health-addr, ext_proc on 8443 (the same port the Envoy bootstrap cluster
+# targets), the envoy loopback exec probe, the runner container's proxy env,
+# and no sidecar-audience flag. The decision point is the pod's own sidecar:
+# caller identity ({namespace, ServiceAccount} grant-scope key) comes from
+# the pod's own ServiceAccount (downward-API env EGRESS_NAMESPACE /
+# EGRESS_SERVICE_ACCOUNT below), not from a sidecar-audience TokenReview.
 #
 # Settled contract details:
+#   - Native sidecars (required shape): decision-point and envoy are
+#     initContainers with restartPolicy: Always, decision-point first so its
+#     ext_proc listener is up before envoy starts.
+#   - Envoy probe: envoy's readiness/startup check must be an exec probe
+#     against the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000) —
+#     not a tcpSocket: port probe — because Envoy binds 127.0.0.1:10000
+#     only and a port probe dials the pod IP, which fails on GKE.
 #   - ext_proc listens on 8443, configured via the server-options file
 #     below (the SDK default port differs from the settled contract, so the
-#     options file pins extproc_port: 8443).
-#   - Identity comes from the pod's downward-API env vars
-#     ($EGRESS_NAMESPACE via metadata.namespace, $EGRESS_SERVICE_ACCOUNT via
-#     spec.serviceAccountName), matching cmd/decision-point's flagOrEnv
-#     fallbacks without hardcoding pod-specific --namespace/--service-account
-#     args.
+#     options file pins extproc_port: 8443; ServerOptions replaces defaults
+#     wholesale, so every field must be spelled out).
+#   - --namespace / --service-account: the grant-scope identity flags, fed
+#     from the downward-API env vars EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT
+#     (session B wired the grant scope key; the render populates them).
+#     Empty identity keeps caller resolution deny-safe: every non-static
+#     host denies with EGRESS_REQUEST_INVALID.
 #   - Escalation hold targets the central proctor Service via
 #     --proctor-address (agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443).
 #   - /healthz on :8080 is served by the binary (internal/healthz).
@@ -24,13 +36,18 @@
 #     cluster's default API audience, mirroring proctor-deployment.yaml —
 #     the pod's SA holds namespaced get/list/watch on egressgrants (rbac.yaml)
 #     and its local decision cache is fed by watching grants, so the sidecar
-#     needs real API credentials. An unsynced cache denies (fail closed),
-#     expiry is re-checked at decision time, and revocation lags only until
-#     the watch observes it. The projection carries the full client-go InClusterConfig
+#     needs real API credentials. The projection (mounted only in the
+#     decision-point container) carries the full client-go InClusterConfig
 #     trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt
-#     ConfigMap) and namespace (downwardAPI): a projected serviceAccountToken
-#     source alone yields only the token file, and InClusterConfig() fails
-#     before any request when ca.crt or namespace is missing.
+#     ConfigMap) and namespace (downwardAPI): a projected
+#     serviceAccountToken source alone yields only the token file, and
+#     InClusterConfig() fails before any request when ca.crt or namespace is
+#     missing. An unsynced cache denies (fail closed), expiry is re-checked
+#     at decision time, and revocation lags only until the watch observes it.
+#   - The render also emits a per-runner-pod NetworkPolicy (DNS incl.
+#     169.254.20.10/32, Kubernetes API, proctor :8443 in agentrunner-egress,
+#     internet 80/443; blocking RFC1918 + 169.254.169.254/32) — see
+#     docs/ARCHITECTURE.md render contract item 6.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -50,11 +67,12 @@ data:
     unready_propagation_delay_seconds: 5
     termination_grace_period_seconds: 10
 ---
-# Reference runner pod: envoy + decision-point sidecar. The namespace
-# (runner-example) is a placeholder — the render substitutes each runner
-# namespace, and RBAC for SA "decision-point" (namespaced get/list/watch on
-# egressgrants, see rbac.yaml) is replicated per runner namespace by the
-# render.
+# Reference runner pod: envoy + decision-point native sidecars (initContainers
+# with restartPolicy: Always, decision-point first) plus the runner container
+# carrying the proxy env. The namespace (runner-example) is a placeholder —
+# the render substitutes each runner namespace, and RBAC for SA
+# "decision-point" (namespaced get/list/watch on egressgrants, see rbac.yaml)
+# is replicated per runner namespace by the render.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -69,20 +87,26 @@ metadata:
 spec:
   serviceAccountName: decision-point
   automountServiceAccountToken: false
-  containers:
+  # Native sidecar shape (required, see docs/ARCHITECTURE.md render contract
+  # item 2): both enforcement containers are initContainers with
+  # restartPolicy: Always, decision-point first so its ext_proc listener is
+  # up before envoy starts.
+  initContainers:
     - name: decision-point
       image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.0.0
       imagePullPolicy: IfNotPresent
+      restartPolicy: Always
       args:
         - --allow=pypi.org
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
-        # --namespace / --service-account flags are populated from the
-        # downward-API env vars below ($EGRESS_NAMESPACE /
-        # $EGRESS_SERVICE_ACCOUNT) so the container spec stays portable across
-        # runner namespaces.
+        # --namespace / --service-account: the {namespace, serviceAccount}
+        # grant-scope identity flags — the render populates them (directly
+        # or via the EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT downward-API
+        # env vars below). Empty identity denies every non-static host
+        # (EGRESS_REQUEST_INVALID) and disables the grant watch.
       ports:
         - name: grpc-extproc
           containerPort: 8443
@@ -97,9 +121,11 @@ spec:
         capabilities:
           drop: ["ALL"]
       env:
-        # Caller grant-scope identity {namespace, serviceAccount} populated via
-        # the downward API (consumed by cmd/decision-point's flagOrEnv
-        # fallbacks when --namespace / --service-account are unset).
+        # Grant-scope identity + escalation provenance, from the downward
+        # API. The binary reads these as fallbacks for --namespace /
+        # --service-account / --instance-id (flag wins when set), so the
+        # render must populate them: empty namespace/serviceAccount deny
+        # every non-static host with EGRESS_REQUEST_INVALID.
         - name: EGRESS_NAMESPACE
           valueFrom:
             fieldRef:
@@ -109,9 +135,7 @@ spec:
             fieldRef:
               fieldPath: spec.serviceAccountName
         # Decision-point instance identifier for escalation provenance
-        # (ResolveRequest.decision_point_id). Downward API populates env
-        # (not args), so the pod name is injected here and consumed via
-        # $EGRESS_INSTANCE_ID.
+        # (ResolveRequest.decision_point_id).
         - name: EGRESS_INSTANCE_ID
           valueFrom:
             fieldRef:
@@ -139,13 +163,84 @@ spec:
         - name: server-options
           mountPath: /etc/envoyegress
           readOnly: true
+        # The projected API credentials are mounted ONLY in decision-point
+        # (the sole container that talks to the Kubernetes API); envoy and
+        # the runner container get no ServiceAccount token at all
+        # (automountServiceAccountToken: false).
         - name: kube-api-token
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
           readOnly: true
+    - name: envoy
+      image: envoyproxy/envoy:v1.33-latest
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+      args:
+        - -c
+        - /etc/envoy/bootstrap.yaml
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: "1"
+          memory: 512Mi
+      # Startup/readiness must be an exec probe against the loopback
+      # listener: Envoy binds 127.0.0.1:10000 only, so a tcpSocket: port
+      # probe (which dials the pod IP) fails on GKE.
+      startupProbe:
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - exec 3<>/dev/tcp/127.0.0.1/10000
+        periodSeconds: 2
+        failureThreshold: 30
+      readinessProbe:
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - exec 3<>/dev/tcp/127.0.0.1/10000
+        periodSeconds: 10
+      volumeMounts:
+        - name: envoy-bootstrap
+          mountPath: /etc/envoy
+          readOnly: true
+  # The runner container itself is agentrunner's (image omitted here); what
+  # the render pins is its proxy env: loopback Envoy listener, both casings,
+  # plus NO_PROXY/no_proxy (values cluster-specific, placeholder here).
+  containers:
+    - name: agentrunner-runner
+      image: registry.example.com/agentrunner-runner:placeholder
+      command: ["sleep", "infinity"]
+      env:
+        - name: HTTP_PROXY
+          value: http://127.0.0.1:10000
+        - name: HTTPS_PROXY
+          value: http://127.0.0.1:10000
+        - name: http_proxy
+          value: http://127.0.0.1:10000
+        - name: https_proxy
+          value: http://127.0.0.1:10000
+        - name: NO_PROXY
+          value: 127.0.0.1,localhost,.svc,.cluster.local
+        - name: no_proxy
+          value: 127.0.0.1,localhost,.svc,.cluster.local
   volumes:
     - name: server-options
       configMap:
         name: decision-point-server-options
+    # The render materializes the deploy/envoy/proctor-bootstrap.yaml
+    # template (explicit forward proxy: HTTP_PROXY/HTTPS_PROXY at
+    # 127.0.0.1:10000, CONNECT + dynamic_forward_proxy, ext_proc against the
+    # local decision-point on 8443 — no host policy, no baked SNI fallback
+    # list) per runner pod under this ConfigMap.
+    - name: envoy-bootstrap
+      configMap:
+        name: agentrunner-envoy-bootstrap
+        items:
+          - key: envoy.yaml
+            path: bootstrap.yaml
     - name: kube-api-token
       projected:
         sources:

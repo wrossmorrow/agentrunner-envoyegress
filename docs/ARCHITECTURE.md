@@ -348,22 +348,65 @@ posted as an issue or PR comment on the repo that owns the agent workflow.
 Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 (default squid; parallel-run, not migrate). For envoy it emits:
 
-1. Envoy bootstrap ConfigMap: the explicit forward-proxy listener/filter-chain
-   template — `HTTP_PROXY`/`HTTPS_PROXY` at `http://127.0.0.1:10000`,
-   `CONNECT` + `dynamic_forward_proxy`, and the ext_proc filter pointing at
-   the decision-point address. There is **no baked static SNI fallback list**
-   and no `server_names` expansion requirement: the bootstrap carries no host
-   policy (issue #40).
+1. **Envoy bootstrap ConfigMap**: the explicit forward-proxy listener/
+   filter-chain template — `HTTP_PROXY`/`HTTPS_PROXY` at
+   `http://127.0.0.1:10000`, `CONNECT` + `dynamic_forward_proxy`, and the
+   ext_proc filter pointing at the decision-point address. There is **no
+   baked static SNI fallback list** and no `server_names` expansion
+   requirement: the bootstrap carries no host policy (issue #40).
    **Timeout contract (required shape):** the ext_proc filter's
    `grpc_service.timeout` and `message_timeout` must each be **greater than
    the decision-point escalation hold duration + margin** (e.g. 45s for the
    default 30s hold; see `deploy/envoy/proctor-bootstrap.yaml`), else the
    ~30s escalation hold degrades into a 504 instead of a clean 403.
-2. The **decision-point sidecar container**: image, and args for proctor
-   address, hold duration, and cache-sync parameters.
+2. **The sidecar pair, in native-sidecar shape**: decision-point and envoy
+   must both be `initContainers` with `restartPolicy: Always` (Kubernetes
+   native sidecars), with **decision-point first** so its ext_proc listener
+   is up before envoy starts. The decision-point container carries the image
+   and args for the proctor address (`--proctor-address`), the escalation
+   hold (`--escalation-hold`, `--escalation-hold-limit`), the static
+   allowlist (`--allow`, repeatable; deny-all when empty), `--server-options`
+   and `--health-addr` — **there is no grant-sync flag surface**: grants
+   arrive via the in-pod informer watch, not a flag. The grant-scope
+   identity (`{namespace, serviceAccount}`) and provenance
+   (`EGRESS_INSTANCE_ID`) come from the downward-API env vars
+   `EGRESS_NAMESPACE` (`metadata.namespace`),
+   `EGRESS_SERVICE_ACCOUNT` (`spec.serviceAccountName`) and
+   `EGRESS_INSTANCE_ID` (`metadata.name`) — the render **must** populate
+   them (directly or via the equivalent `--namespace`/`--service-account`
+   flags): empty identity denies every non-static host with
+   `EGRESS_REQUEST_INVALID`. **Envoy probe requirement:** envoy's
+   readiness/startup check must be an **exec probe against the loopback
+   listener** — e.g.
+   `/usr/bin/bash -c "exec 3<>/dev/tcp/127.0.0.1/10000"` — **not** a
+   `tcpSocket:` port probe: Envoy binds `127.0.0.1:10000` only, and a port
+   probe dials the pod IP, which fails on GKE.
+3. **`decision-point-server-options` ConfigMap**: pins `extproc_port: 8443`
+   plus **all** SDK `ServerOptions` fields spelled out — the SDK replaces
+   defaults wholesale, so every field must appear (see the mounted options
+   file in `deploy/decision-point.yaml`).
+4. **Per-runner-namespace RBAC + token wiring**: a ServiceAccount with a
+   read-only Role/RoleBinding on `egressgrants` (get/list/watch, mirroring
+   `deploy/rbac.yaml`), with `automountServiceAccountToken: false` and the
+   projected-token trio (`token`, `ca.crt` from `kube-root-ca.crt`,
+   `namespace` via downwardAPI) mounted **only in the decision-point
+   container** — a `serviceAccountToken` projection source alone yields only
+   the token file, and `InClusterConfig()` fails without `ca.crt`/`namespace`
+   before any request.
+5. **Runner container proxy env**: `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/
+   `https_proxy` = `http://127.0.0.1:10000` (lowercase variants included —
+   toolchains vary on which casing they honor), plus `NO_PROXY`/`no_proxy`.
+6. **Per-runner-pod NetworkPolicy**: egress allow to DNS (including the
+   `169.254.20.10/32` node-local DNS path), the Kubernetes API server (the
+   grant watch), the proctor `:8443` in `agentrunner-egress` (escalation),
+   and internet `80/443` — while blocking RFC1918 and `169.254.169.254/32`
+   (the outer L3/L4 DNS-rebinding guardrail referenced in
+   [Config delivery](#config-delivery) and `deploy/envoy/proctor-bootstrap.yaml`,
+   never spelled out anywhere else).
 
 Coupling to this repo is by address/config only; agentrunner never reads
-EgressGrant itself.
+EgressGrant itself. `deploy/decision-point.yaml` is the greppable
+reference statement of this pod shape.
 
 ## Session plan after this document
 
@@ -381,8 +424,14 @@ EgressGrant itself.
   repo, as `proctor watch-comments` — see
   [the comment contract](#egress-request-comment-contract).
 - **Session C (agentrunner render + conventions):** the render contract
-  above; the 403 body convention is ratified in
+  above; the denial conventions are ratified in
   [Egress denial convention](#egress-denial-convention-ratified) above —
-  agentrunner docs reference it. The `/egress-request` comment-watching
-  controller is this repo's (`proctor watch-comments`, issue #17); agentrunner
-  only renders the sidecar and never reads EgressGrant.
+  agentrunner docs and render notes must reference **both** the ratified 403
+  body convention and the `x-agentrunner-egress-{reason,host,escalation,guidance}`
+  response-header suite ([Denial headers](#denial-headers)), because on
+  `CONNECT` tunnel denials clients discard the 403 body and the response
+  headers are the only observable denial signal (see
+  [CONNECT tunnel denials](#connect-tunnel-denials-https-clients)). The
+  `/egress-request` comment-watching controller is this repo's
+  (`proctor watch-comments`, issue #17); agentrunner only renders the
+  sidecar and never reads EgressGrant.

@@ -476,17 +476,22 @@ func TestDecisionPointManifest(t *testing.T) {
 			t.Errorf("decision-point reference manifest missing %q", want)
 		}
 	}
-	// Settled contract: no sidecar-audience flag; identity comes from the
-	// downward-API env vars ($EGRESS_NAMESPACE / $EGRESS_SERVICE_ACCOUNT) so
-	// --namespace/--service-account flags are not hardcoded in container args.
-	// Same InClusterConfig requirement as the proctor: the grant watch needs
-	// token + ca.crt + namespace, not just a token.
+	// Settled contract: no sidecar-audience flag. Identity (--namespace /
+	// --service-account) is fed from the downward-API env vars
+	// EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT (session B wired the grant
+	// scope key; the render populates it — pinned structurally in
+	// TestDecisionPointNativeSidecarShape); the flags stay unset here as
+	// optional overrides. Same InClusterConfig requirement as the proctor:
+	// the grant watch needs token + ca.crt + namespace, not just a token.
 	requireInClusterProjection(t, dp, "decision-point manifest")
 	if strings.Contains(dp, audienceFlag) {
 		t.Error("decision-point must not pass the sidecar-audience flag: identity comes from the pod's own ServiceAccount")
 	}
 	if regexp.MustCompile(`(?m)^\s*-\s*--(namespace|service-account)=`).MatchString(dp) {
-		t.Error("decision-point --namespace/--service-account flags must not be hardcoded in args (identity comes from downward-API env vars)")
+		t.Error("decision-point --namespace/--service-account must stay unset in the reference manifest: identity is fed via EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT env (the flags are optional overrides)")
+	}
+	if !strings.Contains(dp, "EGRESS_NAMESPACE") || !strings.Contains(dp, "EGRESS_SERVICE_ACCOUNT") {
+		t.Error("decision-point manifest must carry the EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT downward-API env wiring (issue #66 render contract)")
 	}
 }
 
@@ -641,6 +646,197 @@ func TestGKESmokeTestManifest(t *testing.T) {
 		if proxyVars[key] != "http://127.0.0.1:10000" {
 			t.Errorf("client env %s = %q, want http://127.0.0.1:10000", key, proxyVars[key])
 		}
+	}
+}
+
+type execProbe struct {
+	Exec struct {
+		Command []string `json:"command"`
+	} `json:"exec"`
+}
+
+// TestDecisionPointNativeSidecarShape pins the Session C native-sidecar pod
+// shape structurally (issue #66; docs/ARCHITECTURE.md "What the agentrunner
+// render must emit" items 2, 4 and 5): decision-point and envoy are
+// initContainers with restartPolicy: Always (decision-point first), envoy's
+// probes are exec checks against the loopback listener (a tcpSocket: port
+// probe dials the pod IP and fails because Envoy binds 127.0.0.1:10000
+// only), the grant-scope identity + provenance env vars are downward-API
+// wired, the projected API credentials are mounted only in decision-point,
+// and the runner container carries the loopback proxy env in both casings.
+func TestDecisionPointNativeSidecarShape(t *testing.T) {
+	full := mustRead(t, "deploy/decision-point.yaml")
+	var podDoc string
+	for _, d := range strings.Split(full, "\n---\n") {
+		if strings.Contains(d, "kind: Pod") {
+			podDoc = d
+		}
+	}
+	if podDoc == "" {
+		t.Fatal("reference manifest must contain a Pod document")
+	}
+	var pod struct {
+		Spec struct {
+			InitContainers []struct {
+				Name          string `json:"name"`
+				RestartPolicy string `json:"restartPolicy"`
+				Env           []struct {
+					Name      string `json:"name"`
+					ValueFrom *struct {
+						FieldRef *struct {
+							FieldPath string `json:"fieldPath"`
+						} `json:"fieldRef"`
+					} `json:"valueFrom"`
+				} `json:"env"`
+				VolumeMounts []struct {
+					Name string `json:"name"`
+				} `json:"volumeMounts"`
+				StartupProbe   *execProbe `json:"startupProbe"`
+				ReadinessProbe *execProbe `json:"readinessProbe"`
+			} `json:"initContainers"`
+			Containers []struct {
+				Name string `json:"name"`
+				Env  []struct {
+					Name  string `json:"name"`
+					Value string `json:"value"`
+				} `json:"env"`
+				VolumeMounts []struct {
+					Name string `json:"name"`
+				} `json:"volumeMounts"`
+			} `json:"containers"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal([]byte(podDoc), &pod); err != nil {
+		t.Fatalf("parse Pod document: %v", err)
+	}
+
+	// Native sidecars: exactly two initContainers, decision-point first, both
+	// with restartPolicy: Always; at least one main container (Kubernetes
+	// requires it — the render substitutes the real runner image).
+	inits := pod.Spec.InitContainers
+	if len(inits) != 2 || inits[0].Name != "decision-point" || inits[1].Name != "envoy" {
+		t.Fatalf("initContainers must be [decision-point, envoy] (decision-point first so its ext_proc listener is up before envoy starts), got %+v", inits)
+	}
+	if len(pod.Spec.Containers) == 0 {
+		t.Fatal("the runner container (agentrunner's own) must remain as the pod's main container")
+	}
+	for _, c := range inits {
+		if c.RestartPolicy != "Always" {
+			t.Errorf("initContainer %q must set restartPolicy: Always (native sidecar shape); plain initContainers exit and are never restarted", c.Name)
+		}
+	}
+
+	// Grant-scope identity + provenance from the downward API.
+	wantEnv := map[string]string{
+		"EGRESS_NAMESPACE":       "metadata.namespace",
+		"EGRESS_SERVICE_ACCOUNT": "spec.serviceAccountName",
+		"EGRESS_INSTANCE_ID":     "metadata.name",
+	}
+	gotEnv := map[string]string{}
+	for _, e := range inits[0].Env {
+		if e.ValueFrom != nil && e.ValueFrom.FieldRef != nil {
+			gotEnv[e.Name] = e.ValueFrom.FieldRef.FieldPath
+		}
+	}
+	for name, path := range wantEnv {
+		if gotEnv[name] != path {
+			t.Errorf("decision-point env %s = %q (fieldRef), want %q: the render must populate the {namespace, serviceAccount} grant-scope key and provenance", name, gotEnv[name], path)
+		}
+	}
+
+	// Envoy probes: exec against the loopback listener, never a port probe
+	// (Envoy binds 127.0.0.1:10000 only; a tcpSocket: probe dials the pod IP
+	// and fails on GKE). Comment lines explain the rule, so only YAML lines
+	// (non-`#`) count.
+	for _, ln := range strings.Split(podDoc, "\n") {
+		if trimmed := strings.TrimSpace(ln); trimmed != "" && !strings.HasPrefix(trimmed, "#") && strings.Contains(ln, "tcpSocket") {
+			t.Errorf("envoy probe must not be a tcpSocket: port probe: Envoy binds 127.0.0.1:10000 only, and a port probe dials the pod IP (fails on GKE): %q", trimmed)
+		}
+	}
+	for _, probe := range []struct {
+		label string
+		p     *execProbe
+	}{{"startupProbe", inits[1].StartupProbe}, {"readinessProbe", inits[1].ReadinessProbe}} {
+		if probe.p == nil {
+			t.Errorf("envoy must define a %s", probe.label)
+			continue
+		}
+		cmd := strings.Join(probe.p.Exec.Command, " ")
+		if !strings.Contains(cmd, "dev/tcp/127.0.0.1/10000") {
+			t.Errorf("envoy %s must exec-probe the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000), got %q", probe.label, cmd)
+		}
+	}
+
+	// The projected API credentials (kube-api-token) are mounted only in
+	// decision-point — envoy and the runner container get no token at all.
+	mountsToken := func(vs []struct {
+		Name string `json:"name"`
+	}) int {
+		n := 0
+		for _, m := range vs {
+			if m.Name == "kube-api-token" {
+				n++
+			}
+		}
+		return n
+	}
+	if mountsToken(inits[0].VolumeMounts) != 1 {
+		t.Error("decision-point must mount the projected kube-api-token volume")
+	}
+	if mountsToken(inits[1].VolumeMounts) != 0 {
+		t.Error("envoy must not mount the kube-api-token volume: only decision-point talks to the Kubernetes API")
+	}
+	for _, c := range pod.Spec.Containers {
+		if mountsToken(c.VolumeMounts) != 0 {
+			t.Errorf("runner container %q must not mount the kube-api-token volume: only decision-point talks to the Kubernetes API", c.Name)
+		}
+	}
+
+	// Runner container proxy env: loopback Envoy listener in both casings
+	// plus NO_PROXY/no_proxy (render contract item 5).
+	if len(pod.Spec.Containers) == 0 {
+		t.Fatal("runner container missing")
+	}
+	runnerEnv := map[string]string{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		runnerEnv[e.Name] = e.Value
+	}
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if runnerEnv[name] != "http://127.0.0.1:10000" {
+			t.Errorf("runner container env %s = %q, want http://127.0.0.1:10000 (the loopback Envoy listener)", name, runnerEnv[name])
+		}
+	}
+	for _, name := range []string{"NO_PROXY", "no_proxy"} {
+		if _, ok := runnerEnv[name]; !ok {
+			t.Errorf("runner container env must include %s (render contract item 5)", name)
+		}
+	}
+}
+
+// TestRenderContractDocs guards the Session C render contract in
+// docs/ARCHITECTURE.md (issue #66): the native-sidecar pod shape, the envoy
+// loopback exec probe, the downward-API identity env vars, and the denial
+// header suite reference must stay in the contract text, and the stale
+// "cache-sync parameters" wording (there are no cache-sync flags) must not
+// return.
+func TestRenderContractDocs(t *testing.T) {
+	arch := mustRead(t, "docs/ARCHITECTURE.md")
+	for _, want := range []string{
+		"restartPolicy: Always",
+		"dev/tcp/127.0.0.1/10000",
+		"EGRESS_NAMESPACE",
+		"EGRESS_SERVICE_ACCOUNT",
+		"x-agentrunner-egress",
+		"decision-point-server-options",
+		"169.254.20.10/32",
+	} {
+		if !strings.Contains(arch, want) {
+			t.Errorf("docs/ARCHITECTURE.md render contract missing %q", want)
+		}
+	}
+	const cacheSync = "cache-" + "sync"
+	if strings.Contains(arch, cacheSync) {
+		t.Error("docs/ARCHITECTURE.md must not carry the stale cache-sync wording: cmd/decision-point has no cache-sync flags (issue #66)")
 	}
 }
 
