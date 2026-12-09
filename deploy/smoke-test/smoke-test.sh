@@ -38,7 +38,12 @@ kctl() {
   fi
 }
 
+TMP_KUBECONFIG=""
+
 cleanup() {
+  if [ -n "${TMP_KUBECONFIG}" ]; then
+    rm -f "${TMP_KUBECONFIG}"
+  fi
   if [ "${KEEP_NAMESPACE:-0}" = "1" ]; then
     echo "KEEP_NAMESPACE=1: leaving namespace egress-smoke-test intact"
     return
@@ -47,52 +52,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ -z "${API_SERVER_CIDR:-}" ]; then
-  api_ip="$(kctl -n default get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')"
-  if [ -z "${api_ip}" ]; then
-    echo "error: could not auto-discover Kubernetes API IP; set API_SERVER_CIDR=<ip/32>" >&2
-    exit 1
-  fi
-  API_SERVER_CIDR="${api_ip}/32"
-fi
-if [[ ! "${API_SERVER_CIDR}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
-  echo "error: invalid API_SERVER_CIDR '${API_SERVER_CIDR}'" >&2
-  exit 1
-fi
-
-if [ -z "${API_SERVER_PORT:-}" ]; then
-  API_SERVER_PORT="$(kctl -n default get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}' || true)"
-  API_SERVER_PORT="${API_SERVER_PORT:-443}"
-fi
-if [[ ! "${API_SERVER_PORT}" =~ ^[0-9]+$ ]]; then
-  echo "error: invalid API_SERVER_PORT '${API_SERVER_PORT}'" >&2
-  exit 1
-fi
-
-echo "==> Using IMAGE_TAG=${IMAGE_TAG}, API_SERVER=${API_SERVER_CIDR}:${API_SERVER_PORT}"
-
-# 1. Install the control plane (injecting real API CIDR + published image tag).
-kctl apply -f config/crd/egress.agentrunner.dev_egressgrants.yaml
-kctl apply -f deploy/rbac.yaml
-
-python3 - "${API_SERVER_CIDR}" "${API_SERVER_PORT}" deploy/networkpolicy.yaml <<'PY' | kctl apply -f -
-import sys
-cidr, port, path = sys.argv[1], sys.argv[2], sys.argv[3]
-text = open(path, "r", encoding="utf-8").read()
-assert "cidr: 192.0.2.1/32" in text, "expected 192.0.2.1/32 placeholder in deploy/networkpolicy.yaml"
-text = text.replace("cidr: 192.0.2.1/32", f"cidr: {cidr}", 1)
-if port != "443":
-    assert "          port: 443\n" in text, "expected port: 443 in deploy/networkpolicy.yaml"
-    text = text.replace("          port: 443\n", f"          port: {port}\n", 1)
-sys.stdout.write(text)
-PY
-
-kctl apply -f deploy/proctor-service.yaml
-
-sed -E "s|ghcr\.io/wrossmorrow/agentrunner-envoyegress-proctor:[A-Za-z0-9._-]+|ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:${IMAGE_TAG}|g" \
-  deploy/proctor-deployment.yaml | kctl apply -f -
-
-kctl -n agentrunner-egress rollout status deployment/agentrunner-envoyegress --timeout=180s
+echo "==> Installing/upgrading central proctor control plane (IMAGE_TAG=${IMAGE_TAG})"
+bash "${REPO_ROOT}/deploy/install-proctor.sh" "${IMAGE_TAG}"
 
 # 2. Deploy the smoke-test pod (namespace + bootstrap first, recreate immutable pod).
 if [ "$(kctl get namespace egress-smoke-test -o jsonpath='{.status.phase}' 2>/dev/null || true)" = "Terminating" ]; then
@@ -147,10 +108,25 @@ if [ -z "${pending_cr}" ]; then
 fi
 
 echo "==> Approving egress-smoke-test/${pending_cr}"
-go run ./cmd/proctor approve \
-  --escalation "egress-smoke-test/${pending_cr}" \
-  --ttl 15m \
-  --approved-by "${APPROVED_BY:-$USER}"
+if [ -n "${KUBE_CONTEXT:-}" ]; then
+  TMP_KUBECONFIG="$(mktemp "${TMPDIR:-/tmp}/egress-smoke-kubeconfig.XXXXXX")"
+  chmod 600 "${TMP_KUBECONFIG}"
+  kubectl config view --raw --flatten --minify --context "${KUBE_CONTEXT}" > "${TMP_KUBECONFIG}"
+  if [ ! -s "${TMP_KUBECONFIG}" ]; then
+    echo "error: failed to render kubeconfig for context '${KUBE_CONTEXT}'" >&2
+    exit 1
+  fi
+  go run ./cmd/proctor approve \
+    --kubeconfig "${TMP_KUBECONFIG}" \
+    --escalation "egress-smoke-test/${pending_cr}" \
+    --ttl 15m \
+    --approved-by "${APPROVED_BY:-$USER}"
+else
+  go run ./cmd/proctor approve \
+    --escalation "egress-smoke-test/${pending_cr}" \
+    --ttl 15m \
+    --approved-by "${APPROVED_BY:-$USER}"
+fi
 
 echo "==> Waiting for decision-point informer to pick up approved grant"
 allowed=0
