@@ -51,7 +51,7 @@ func resolveReq(host, ns, sa string) *egressv1.ResolveRequest {
 func TestResolveCommitsPendingAndDenies(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
@@ -100,7 +100,7 @@ func TestResolveFailsClosedOnCommitError(t *testing.T) {
 	store := newFakeStore()
 	store.failCreate = errors.New("api server unreachable")
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
@@ -122,7 +122,7 @@ func TestResolveFailsClosedOnCommitError(t *testing.T) {
 func TestResolveRejectsUnattributable(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 
 	for _, req := range []*egressv1.ResolveRequest{
 		{Host: "", Namespace: "agents", ServiceAccount: "builder"},            // no host
@@ -150,7 +150,7 @@ func TestResolveRejectsUnattributable(t *testing.T) {
 func TestResolveDeduplicates(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 
 	for i := 0; i < 5; i++ {
 		if _, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder")); err != nil {
@@ -178,7 +178,7 @@ func TestResolveDeduplicates(t *testing.T) {
 // Different tuples get different CRs (dedup is per {host, ns, sa}).
 func TestResolveDistinctTuples(t *testing.T) {
 	store := newFakeStore()
-	srv := NewServer(store, &fakeNotifier{}, nil)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithApprovalWait(0))
 	if _, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder")); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestResolveDeniedDoesNotRecommit(t *testing.T) {
 	// reaped and re-committed here, but a denial must stand forever.
 	clock := base.Add(48 * time.Hour)
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 
 	for i := 0; i < 3; i++ {
 		resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
@@ -266,7 +266,7 @@ func TestResolveConcurrentDenialDuringReapReportsDenied(t *testing.T) {
 
 	clock := base.Add(48 * time.Hour) // the 1h window lapsed: the reap path runs
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -314,7 +314,7 @@ func TestResolveCreateRaceWithDeniedWinnerReportsDenied(t *testing.T) {
 	store := &denyOnCreateStore{fakeStore: inner, denied: deniedCR("agents", name, "pypi.org", "1h", metav1.NewTime(base))}
 
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -349,7 +349,7 @@ func TestResolveCrossDoorDenialBlocksEscalation(t *testing.T) {
 	store.seed(denied)
 
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -382,7 +382,7 @@ func TestResolveWildcardDenialCoversSubdomain(t *testing.T) {
 	store.seed(denied)
 
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("api.example.com", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -415,7 +415,7 @@ func TestResolveNonDeniedCoveringRecordDoesNotBlock(t *testing.T) {
 
 	clock := base.Add(48 * time.Hour) // well past the stale CR's TTL
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -473,7 +473,7 @@ func TestResolveReapsLapsedPending(t *testing.T) {
 	store.seed(lapsed)
 
 	clock := base.Add(48 * time.Hour)
-	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
@@ -500,7 +500,7 @@ func TestResolveReusesApproved(t *testing.T) {
 	store.seed(approvedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "168h", metav1.NewTime(base), "admin-1"))
 
 	// Pin the clock inside the grant's TTL so the approved CR is not lapsed.
-	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return base.Add(time.Hour) }))
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return base.Add(time.Hour) }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -527,7 +527,7 @@ func TestResolveReopensEscalationAfterApprovedGrantExpiry(t *testing.T) {
 
 	clock := base.Add(48 * time.Hour) // the 1h grant lapsed long ago
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -573,7 +573,7 @@ func TestResolveLapsedApprovedDoesNotDestroyConcurrentChange(t *testing.T) {
 	}
 
 	clock := base.Add(48 * time.Hour)
-	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, &fakeNotifier{}, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -595,7 +595,7 @@ func TestResolveLapsedApprovedDoesNotDestroyConcurrentChange(t *testing.T) {
 func TestResolveNotifyFailureIsFailOpen(t *testing.T) {
 	store := newFakeStore()
 	notifier := &fakeNotifier{fail: errors.New("slack is down")}
-	srv := NewServer(store, notifier, nil)
+	srv := NewServer(store, notifier, nil, WithApprovalWait(0))
 
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
@@ -614,7 +614,7 @@ func TestResolveNotifyFailureIsFailOpen(t *testing.T) {
 // rejected and the escalation record is never silently lost.
 func TestResolveClampsCallerControlledFields(t *testing.T) {
 	store := newFakeStore()
-	srv := NewServer(store, &fakeNotifier{}, nil)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithApprovalWait(0))
 
 	longReason := strings.Repeat("é", 2000) // runes, not bytes
 	longSA := strings.Repeat("s", 300)      // over 253 with ns/
@@ -713,7 +713,7 @@ func TestResolveLapsedReapDoesNotDestroyConcurrentApproval(t *testing.T) {
 
 	clock := base.Add(48 * time.Hour)
 	notifier := &fakeNotifier{}
-	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }))
+	srv := NewServer(store, notifier, nil, WithClock(func() time.Time { return clock }), WithApprovalWait(0))
 	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
@@ -733,16 +733,16 @@ func TestResolveLapsedReapDoesNotDestroyConcurrentApproval(t *testing.T) {
 // WithPendingTTL stamps the configured TTL and rejects out-of-range values.
 func TestPendingTTLOption(t *testing.T) {
 	store := newFakeStore()
-	srv := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(6*time.Hour))
+	srv := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(6*time.Hour), WithApprovalWait(0))
 	if srv.pendingTT != 6*time.Hour {
 		t.Fatalf("pendingTT = %v, want 6h", srv.pendingTT)
 	}
 	// Out-of-range falls back to the default.
-	srv2 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(0))
+	srv2 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(0), WithApprovalWait(0))
 	if srv2.pendingTT != DefaultPendingTTL {
 		t.Errorf("pendingTT = %v, want default", srv2.pendingTT)
 	}
-	srv3 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(200*time.Hour))
+	srv3 := NewServer(store, &fakeNotifier{}, nil, WithPendingTTL(200*time.Hour), WithApprovalWait(0))
 	if srv3.pendingTT != DefaultPendingTTL {
 		t.Errorf("pendingTT = %v, want default (over cap)", srv3.pendingTT)
 	}
@@ -778,7 +778,7 @@ func (g *gatingStore) Get(ctx context.Context, namespace, name string) (*unstruc
 // slot is reused once a commit completes.
 func TestResolveBoundedInFlightCommits(t *testing.T) {
 	gs := &gatingStore{Store: newFakeStore(), entered: make(chan struct{}), release: make(chan struct{})}
-	srv := NewServer(gs, &fakeNotifier{}, nil, WithMaxConcurrentResolves(1))
+	srv := NewServer(gs, &fakeNotifier{}, nil, WithMaxConcurrentResolves(1), WithApprovalWait(0))
 
 	// First Resolve holds the only slot (blocked inside the gated store).
 	type result struct {
@@ -855,8 +855,167 @@ func TestResolveBoundedInFlightCommits(t *testing.T) {
 
 func TestWithMaxConcurrentResolvesDefaults(t *testing.T) {
 	// Values <= 0 fall back to DefaultMaxConcurrentResolves.
-	srv := NewServer(newFakeStore(), &fakeNotifier{}, nil, WithMaxConcurrentResolves(0))
+	srv := NewServer(newFakeStore(), &fakeNotifier{}, nil, WithMaxConcurrentResolves(0), WithApprovalWait(0))
 	if cap(srv.resolveSem) != DefaultMaxConcurrentResolves {
 		t.Errorf("resolveSem cap = %d, want the default %d", cap(srv.resolveSem), DefaultMaxConcurrentResolves)
+	}
+}
+
+// --- Approve-during-hold (issue #57) ---
+
+// waitServer builds a Server with a configured approval-wait window and a
+// short polling cadence so the wait tests stay fast and deterministic.
+func waitServer(store Store, n Notifier, wait, poll time.Duration) *Server {
+	srv := NewServer(store, n, nil, WithApprovalWait(wait))
+	srv.approvalPoll = poll
+	return srv
+}
+
+// waitForPendingCR blocks until the tuple's escalation CR is committed and
+// pending (the wait tests need the commit to have landed before they
+// transition the CR).
+func waitForPendingCR(t *testing.T, store *fakeStore, host, ns, sa string) string {
+	t.Helper()
+	name := escalationCRName(host, ns, sa)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		obj, err := store.Get(context.Background(), ns, name)
+		if err == nil && IsPending(obj) {
+			return name
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("escalation CR %s/%s never became pending (last err: %v)", ns, name, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Test 1: an approval landing during the hold window turns the answer into
+// the allow HINT (+ ref) — the same request is not denied twice (issue #57).
+func TestResolveWaitsForApprovalAndAnswersAllow(t *testing.T) {
+	store := newFakeStore()
+	notifier := &fakeNotifier{}
+	srv := waitServer(store, notifier, 5*time.Second, 2*time.Millisecond)
+
+	done := make(chan *egressv1.ResolveResponse, 1)
+	go func() {
+		resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+		if err != nil {
+			t.Errorf("Resolve: %v", err)
+		}
+		done <- resp
+	}()
+
+	name := waitForPendingCR(t, store, "pypi.org", "agents", "builder")
+	approver := NewApprover(store, notifier, nil)
+	if _, err := approver.Approve(context.Background(), ApproveRequest{
+		Namespace:  "agents",
+		Name:       name,
+		ApprovedBy: "admin-1",
+		TTL:        time.Hour,
+	}); err != nil {
+		t.Fatalf("Approve: %v", err)
+	}
+
+	select {
+	case resp := <-done:
+		if !resp.GetAllowed() {
+			t.Fatalf("approved during hold must answer the allow hint, got %+v", resp)
+		}
+		if resp.GetEscalationRef() != "agents/"+name {
+			t.Errorf("ref = %q, want the approved CR", resp.GetEscalationRef())
+		}
+		if !strings.Contains(resp.GetGuidance(), "agents/"+name) {
+			t.Errorf("guidance %q must carry the approved CR reference", resp.GetGuidance())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resolve never answered after the approval landed")
+	}
+}
+
+// Test 3: no approval within the window ⇒ deny + recorded reference exactly
+// as before (today's behavior preserved), after the window elapses.
+func TestResolveApprovalWaitTimeoutDeniesWithReference(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 150*time.Millisecond, 2*time.Millisecond)
+
+	start := time.Now()
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("no approval within the window must deny")
+	}
+	if resp.GetEscalationRef() == "" || !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+		t.Fatalf("resp = %+v, want deny + recorded reference", resp)
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Errorf("elapsed = %v, want the wait window to elapse before answering", elapsed)
+	}
+}
+
+// Test 4: caller cancellation mid-wait stops the wait promptly (gRPC cancels
+// the server ctx on client disconnect / hold deadline) — and the commit
+// slot is not held during the wait, so an abandoned wait pins nothing.
+func TestResolveApprovalWaitAbortsOnCallerCancel(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 10*time.Second, 2*time.Millisecond)
+	srv.resolveSem = make(chan struct{}, 1)
+
+	done := make(chan *egressv1.ResolveResponse, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		resp, _ := srv.Resolve(ctx, resolveReq("pypi.org", "agents", "builder"))
+		done <- resp
+	}()
+
+	// The wait is in flight and the commit slot is already released: the
+	// approval wait runs OUTSIDE resolveSem, so a long wait pins no commit
+	// slot (issue #57: a cancelled caller frees the slot immediately).
+	waitForPendingCR(t, store, "pypi.org", "agents", "builder")
+	if n := len(srv.resolveSem); n != 0 {
+		t.Fatalf("resolveSem held %d slot(s) during the approval wait, want 0", n)
+	}
+	cancel() // caller disconnects mid-wait
+	select {
+	case resp := <-done:
+		// The handler returns a deny value, but nothing is delivered on a
+		// cancelled stream; the caller's side is already fail-closed deny.
+		if resp.GetAllowed() {
+			t.Fatal("cancelled wait must never produce an allow")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled wait must stop promptly, not run out the 10s window")
+	}
+}
+
+// Test 5: a denied tuple (#48 semantics) never waits: the deny answer
+// references the denial record immediately — no wait, no churn.
+func TestResolveDeniedTupleDoesNotWait(t *testing.T) {
+	store := newFakeStore()
+	denied := deniedCR("agents", escalationCRName("pypi.org", "agents", "builder"), "pypi.org", "1h", metav1.NewTime(time.Now()))
+	store.seed(denied)
+	srv := waitServer(store, &fakeNotifier{}, 5*time.Second, 2*time.Millisecond)
+
+	start := time.Now()
+	resp, err := srv.Resolve(context.Background(), resolveReq("pypi.org", "agents", "builder"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if elapsed > time.Second {
+		t.Errorf("elapsed = %v, want no wait on a denied tuple", elapsed)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("a denied tuple must deny")
+	}
+	if resp.GetEscalationRef() != Ref(denied) {
+		t.Errorf("ref = %q, want the denial record %q", resp.GetEscalationRef(), Ref(denied))
+	}
+	if store.creates != 0 || store.deletes != 0 {
+		t.Errorf("denied tuple must not churn the record: creates=%d deletes=%d", store.creates, store.deletes)
 	}
 }

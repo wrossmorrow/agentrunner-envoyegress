@@ -125,6 +125,20 @@ Flow:
    rather than the bare `/egress-request` guidance used for plain denials;
    see [Egress denial convention](#egress-denial-convention-ratified).
 
+Approve-during-hold (issue #57): instead of answering in milliseconds,
+intake's `Resolve` waits out the approval window (proctor `--approval-wait`,
+default 25s — below the decision-point hold) watching the committed pending
+CR for the pending→approved transition. Approved in time ⇒ the answer is
+`allowed: true` + the CR reference — a **hint, not a verdict**. The decision
+point re-runs its Decider against its informer-backed cache and allows only
+when the cache independently contains a valid approved grant for
+{host, namespace, serviceAccount} (`EGRESS_ALLOWED_ESCALATION_APPROVED`);
+a disagreeing cache falls through to the ordinary deny. Timeout, deletion,
+or caller cancellation ⇒ the ordinary deny + recorded reference. Denied
+tuples never wait (issue #48 semantics unchanged). The decision point's
+cache is the only enforcement authority; the unauthenticated channel never
+carries a live allow verdict.
+
 Constraints and consequences:
 
 - The hold is a **blocking wait on denials only**; allows never touch the
@@ -151,17 +165,18 @@ Constraints and consequences:
   interim mitigation; the escalation machinery already honors ctx
   cancellation end-to-end, so wiring a per-request context later needs no
   further design.
-- **Transport auth is a hard gate on session B** (blocking, not optional
-  polish): the decision-point→proctor Resolve channel is plaintext gRPC
+- **Transport auth is a hard gate before hints become verdicts (issue
+  #33):** the decision-point→proctor Resolve channel is plaintext gRPC
   (`internal/proctorsrv.DialProctor`), so no caller is authenticated and
   anyone able to impersonate the ClusterIP path could assert any
-  {namespace, serviceAccount}. Today this degrades harmlessly to deny (the
-  proctor serves a **deny-only** Resolve: it records escalations but never
-  answers `Allowed=true`). Before the proctor honors any
-  `Allowed=true` answer, the channel needs mTLS — or at minimum SA-token
-  authn plus a restrictive proctor ingress NetworkPolicy admitting only
-  decision-point identities — and the proctor side must stay deny-only
-  until that gate is met. Plaintext must never carry live allow decisions.
+  {namespace, serviceAccount}. That is harmless today: the proctor's
+  `Allowed=true` answers (approve-during-hold hints, issue #57) are
+  advisory — the decision point allows only on its own cache evidence, so
+  an impersonated proctor answering `Allowed=true` denies. Before a hint
+  may ever upgrade to an authoritative verdict, the channel needs mTLS — or
+  at minimum SA-token authn plus a restrictive proctor ingress
+  NetworkPolicy admitting only decision-point identities. Plaintext must
+  never carry live allow verdicts; enforcement never rides on it.
 
 ## Egress denial convention (ratified)
 
@@ -200,7 +215,8 @@ token. Current set (defined in `internal/policy`, extended by
 | --- | --- |
 | `EGRESS_ALLOWED_STATIC` | Host matched the baked/config static allowlist (allow; not a 403 body). |
 | `EGRESS_ALLOWED_GRANT` | An in-scope, unexpired EgressGrant covered the host (allow; not a 403 body). |
-| `EGRESS_ALLOWED_ESCALATION` | The request was held and the proctor's escalation Resolve answered allow (allow; not a 403 body). |
+| `EGRESS_ALLOWED_ESCALATION` | The request was held and the proctor's escalation Resolve answered allow as an **authoritative verdict** (reserved for #33, Resolve-channel authn; allow; not a 403 body). |
+| `EGRESS_ALLOWED_ESCALATION_APPROVED` | The escalation was approved during the hold and the decision point's local cache independently confirmed a valid approved grant before allowing (issue #57, approve-during-hold; allow; not a 403 body). |
 | `EGRESS_HOST_NOT_ALLOWED` | Host is valid but not allowlisted and not covered by a grant. |
 | `EGRESS_HOST_INVALID` | Host string could not be normalized (empty or unparseable). |
 | `EGRESS_REQUEST_INVALID` | Request itself was missing identity data (namespace or service account). |

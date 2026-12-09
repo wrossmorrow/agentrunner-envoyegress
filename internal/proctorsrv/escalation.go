@@ -24,6 +24,19 @@
 // weakens the allow path; under a hostile retry loop the bound only caps
 // denial-path throughput and proctor load, not enforcement of static rules.
 //
+// Approve-during-hold (issue #57): the intake side of Resolve waits out the
+// hold window watching the committed pending EgressGrant for the
+// pending->approved transition and answers Allowed=true + ref when a human
+// approves in time. The decision point treats that answer as a HINT, not a
+// verdict: on Allowed=true it re-runs Decider.Evaluate against its
+// informer-backed cache and allows only when the cache independently
+// contains a valid approved grant for {host, namespace, serviceAccount}
+// (ReasonAllowedEscalationApproved). The Resolve channel is unauthenticated
+// until #33, so the re-validation is what keeps an impersonated/MITM'd
+// proctor harmless: its Allowed=true is a wake-up-and-revalidate nudge, and
+// a disagreeing cache falls through to the ordinary deny path. The
+// decision point's cache remains the only enforcement authority.
+//
 // KNOWN LIMITATION — hold is not yet tied to the ext_proc stream lifecycle.
 // The hold context should abort when the client disconnects / the Envoy
 // stream cancels, but the ext_proc SDK (envoy-extproc-sdk-go v0.4.0) cannot
@@ -34,8 +47,10 @@
 // the SDK exposes a per-request context, the bounded semaphore above is the
 // interim mitigation (a cancelled stream's slot frees at the hold deadline,
 // not earlier); the escalation machinery itself already honors ctx.Done
-// end-to-end, so wiring a stream context later needs no further changes
-// here beyond passing it into escalate's parent.
+// end-to-end — and so does the intake side: gRPC cancels the server context
+// when the caller disconnects or the hold deadline passes, which stops the
+// approval wait there (issue #57), so wiring a stream context later needs no
+// further changes here beyond passing it into escalate's parent.
 package proctorsrv
 
 import (
@@ -93,14 +108,17 @@ type EscalationResolver interface {
 // does not dial eagerly: a proctor that is down surfaces as a Resolve
 // error, which the hold path treats as fail-open (ordinary deny).
 //
-// SECURITY DEBT — HARD GATE for session B: the transport is plaintext
-// (insecure credentials) and the proctor cannot verify which workload is
-// asking. Today this degrades harmlessly to deny (the proctor serves no
-// Resolve yet). Before the proctor ever honors Allowed=true, this channel
-// needs mTLS (or at minimum SA-token authn plus a restrictive proctor
-// ingress NetworkPolicy admitting only decision-point identities); until
-// that gate is met the proctor side must stay deny-only. Plaintext must
-// never carry live allow decisions.
+// SECURITY DEBT — HARD GATE for session B / issue #33: the transport is
+// plaintext (insecure credentials) and the proctor cannot verify which
+// workload is asking. The channel now carries approve-during-hold allow
+// HINTS (issue #57), but hints are advisory only: the decision point never
+// allows on the answer alone — it re-validates against its own cache first,
+// so an impersonated/MITM'd proctor answering Allowed=true is harmless
+// (a disagreeing cache denies). Before a hint may ever upgrade to an
+// authoritative verdict, this channel needs mTLS (or at minimum SA-token
+// authn plus a restrictive proctor ingress NetworkPolicy admitting only
+// decision-point identities). Plaintext must never carry live allow
+// verdicts; enforcement never rides on it.
 func DialProctor(_ context.Context, addr string) (EscalationResolver, func() error, error) {
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -134,9 +152,14 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 //     the package note on the SDK limitation) ⇒ return dec unchanged
 //     (fail-open shipping: the ordinary structured 403 — an escalation
 //     failure must never change the deny or the fail-closed posture).
-//   - allowed answer ⇒ allow with proctor.ReasonAllowedEscalation.
-//   - deny answer ⇒ deny (same reason code) with escalation guidance
-//     (back-off wording; DenyBody renders it unchanged).
+//   - allowed answer ⇒ HINT, not verdict (issue #57): re-run the Decider
+//     against the informer-backed cache and allow only when the cache
+//     independently contains a valid approved grant for the tuple
+//     (proctor.ReasonAllowedEscalationApproved). A disagreeing cache falls
+//     through to the ordinary deny path below — an impersonated proctor is
+//     harmless while the channel is unauthenticated (#33).
+//   - deny answer (or an unconfirmed hint) ⇒ deny (same reason code) with
+//     escalation guidance (back-off wording; DenyBody renders it unchanged).
 func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision, caller Caller) proctor.Decision {
 	// Bounded concurrency: never queue — a denied request with no free
 	// hold slot skips the hold and denies immediately, so a retry storm
@@ -172,12 +195,33 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 		return dec
 	}
 	if resp.GetAllowed() {
-		return proctor.Decision{Decision: policy.Decision{
-			Host:     dec.Host,
-			Allowed:  true,
-			Reason:   proctor.ReasonAllowedEscalation,
-			Guidance: resp.GetGuidance(),
-		}}
+		// Issue #57, half 1: the unauthenticated Resolve channel must never
+		// carry enforcement authority. Treat Allowed=true as a hint and
+		// re-validate locally: allow only when the informer-backed cache
+		// independently contains a valid approved grant for the tuple (an
+		// approval that landed during the hold shows up here). Under an
+		// impersonated/MITM'd proctor the cache disagrees and the hint falls
+		// through to the ordinary deny path below.
+		recheck := e.decider.Evaluate(proctor.Request{
+			Namespace:      caller.Namespace,
+			ServiceAccount: caller.ServiceAccount,
+			Host:           dec.Host,
+		})
+		if recheck.Allowed {
+			e.logger.Info("escalation allow hint confirmed by local cache; allowing",
+				slog.String("host", dec.Host),
+				slog.String("caller_namespace", caller.Namespace),
+				slog.String("caller_service_account", caller.ServiceAccount))
+			return proctor.Decision{Decision: policy.Decision{
+				Host:     dec.Host,
+				Allowed:  true,
+				Reason:   proctor.ReasonAllowedEscalationApproved,
+				Guidance: resp.GetGuidance(),
+			}}
+		}
+		e.logger.Warn("escalation allow hint not confirmed by local cache; denying (hint, not verdict)",
+			slog.String("host", dec.Host),
+			slog.String("reason", dec.Reason))
 	}
 	return proctor.Decision{Decision: policy.Decision{
 		Host:     dec.Host,

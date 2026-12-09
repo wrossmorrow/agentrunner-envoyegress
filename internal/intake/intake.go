@@ -48,12 +48,24 @@
 // invariants, mandatory TTL (CEL cap 168h), and provenance (RequestedBy =
 // escalation requester, ApprovedBy = operator, ApprovalRef = escalation CR
 // ref), then commits, then notifies.
+//
+// Approve-during-hold (issue #57): after the commit, Resolve waits out the
+// approval window (DefaultApprovalWait, WithApprovalWait) watching the
+// committed CR for the pending->approved transition. Approved in time =>
+// an Allowed=true HINT plus the CR reference; timeout, denial, deletion, or
+// caller cancellation => the ordinary deny + reference answer. The hint is
+// advisory: the decision point re-validates against its own informer-backed
+// cache before honoring it, so intake never becomes the enforcement
+// authority (the Resolve channel is unauthenticated until #33). Denied
+// tuples (issue #48) never wait: the deny answer references the denial
+// record and nothing is re-committed.
 package intake
 
 import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -70,6 +82,18 @@ import (
 // before it lapses (and is reaped). Pending escalations are expiry-bounded
 // by design: an unanswered escalation must not sit around forever.
 const DefaultPendingTTL = 24 * time.Hour
+
+// DefaultApprovalWait is how long Resolve watches a committed pending
+// escalation for the pending->approved transition before answering deny
+// (issue #57, approve-during-hold). Keep it comfortably BELOW the decision
+// point's hold duration (decision-point default 30s): the wait must end
+// with an answer the decision point can still deliver inside its hold.
+const DefaultApprovalWait = 25 * time.Second
+
+// defaultApprovalPoll is the approval-wait polling cadence: the store is
+// the Kubernetes API (approvals are resourceVersion-guarded writes), so the
+// wait observes CR state with a short poll rather than a private watch.
+const defaultApprovalPoll = 250 * time.Millisecond
 
 // DefaultMaxConcurrentResolves bounds the in-flight Resolve handling that
 // commits escalation CRs (issue #35). The dedup path already bounds junk-CR
@@ -110,6 +134,11 @@ const (
 	// re-committed, and the response points at the denial record. No
 	// trailing period: the decision point's DenyBody appends one.
 	GuidanceDenied = "escalation %s was denied; this request is not recorded, contact your operator"
+	// GuidanceApproved renders when the escalation was approved during the
+	// hold window (issue #57): the response is the allow HINT and the
+	// decision point still re-validates locally before allowing. %s is the
+	// approved CR reference.
+	GuidanceApproved = "escalation %s was approved; the request may proceed"
 )
 
 // Outcome labels for the escalation/approval counters.
@@ -245,14 +274,16 @@ func (n *LogNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error 
 // endpoint the decision points call over gRPC.
 type Server struct {
 	egressv1.UnimplementedEgressServiceServer
-	store      Store
-	notifier   Notifier
-	logger     *slog.Logger
-	metrics    *Metrics
-	pendingTT  time.Duration
-	maxResolve int
-	resolveSem chan struct{} // bounded in-flight commitEscalation (issue #35)
-	now        func() time.Time
+	store        Store
+	notifier     Notifier
+	logger       *slog.Logger
+	metrics      *Metrics
+	pendingTT    time.Duration
+	maxResolve   int
+	resolveSem   chan struct{} // bounded in-flight commitEscalation (issue #35)
+	approvalWait time.Duration // approve-during-hold window (issue #57)
+	approvalPoll time.Duration // approval-wait polling cadence
+	now          func() time.Time
 }
 
 // ServerOption customizes a Server.
@@ -272,6 +303,25 @@ func WithPendingTTL(d time.Duration) ServerOption {
 // WithClock overrides the clock (tests).
 func WithClock(now func() time.Time) ServerOption {
 	return func(s *Server) { s.now = now }
+}
+
+// WithApprovalWait sets the approve-during-hold window (issue #57): how
+// long Resolve watches a committed pending escalation for the
+// pending->approved transition before answering deny. Values > 0 set the
+// window; 0 disables the wait (answer immediately — the pre-#57 behavior);
+// negative falls back to DefaultApprovalWait. Keep the window below the
+// decision point's hold duration so the answer is still deliverable.
+func WithApprovalWait(d time.Duration) ServerOption {
+	return func(s *Server) {
+		switch {
+		case d > 0:
+			s.approvalWait = d
+		case d < 0:
+			s.approvalWait = DefaultApprovalWait
+		default:
+			s.approvalWait = 0
+		}
+	}
 }
 
 // WithMaxConcurrentResolves bounds the number of Resolve calls in flight
@@ -295,12 +345,14 @@ func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...Serv
 		logger = slog.Default()
 	}
 	s := &Server{
-		store:      store,
-		notifier:   notifier,
-		logger:     logger,
-		pendingTT:  DefaultPendingTTL,
-		maxResolve: DefaultMaxConcurrentResolves,
-		now:        time.Now,
+		store:        store,
+		notifier:     notifier,
+		logger:       logger,
+		pendingTT:    DefaultPendingTTL,
+		maxResolve:   DefaultMaxConcurrentResolves,
+		approvalWait: DefaultApprovalWait,
+		approvalPoll: defaultApprovalPoll,
+		now:          time.Now,
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -314,11 +366,18 @@ func (s *Server) SetMetrics(m *Metrics) { s.metrics = m }
 
 // Resolve answers a decision point's "can't decide" call.
 //
-// Initial answer policy (docs/ARCHITECTURE.md): ALWAYS deny. The escalation
-// is recorded by committing a pending EgressGrant CR first (the durable
+// Answer policy (docs/ARCHITECTURE.md, issue #57): the escalation is
+// recorded by committing a pending EgressGrant CR first (the durable
 // record), and the log+metric notification is recorded only after the commit
-// succeeds. Fail closed on enforcement, fail open on recording: a CR-write
-// failure still answers deny, just without an escalation reference.
+// succeeds. Resolve then watches the committed CR for the pending->approved
+// transition out the approval window (WithApprovalWait): approved in time =>
+// an Allowed=true HINT plus the CR reference; otherwise deny. The hint is
+// advisory — the decision point re-validates against its own cache before
+// honoring it, so intake is never the enforcement authority (the Resolve
+// channel is unauthenticated until #33). Fail closed on enforcement, fail
+// open on recording: a CR-write failure still answers deny, just without an
+// escalation reference. Denied tuples (#48) answer deny referencing the
+// denial record with no wait, no churn, and no re-commit.
 //
 // Resolve never returns a gRPC error for a well-formed call: transport-level
 // failures at the decision point already mean "deny" (fail closed), and an
@@ -356,14 +415,17 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 	// The hold stays best-effort end-to-end — enforcement still denies.
 	select {
 	case s.resolveSem <- struct{}{}:
-		defer func() { <-s.resolveSem }()
 	case <-ctx.Done():
 		s.logger.Warn("escalation intake abandoned while waiting for a commit slot",
 			slog.String("host", host), slog.String("error", ctx.Err().Error()))
 		return deny(GuidanceUnrecorded, ""), nil
 	}
 
-	ref, outcome, err := s.commitEscalation(ctx, host, req)
+	ref, outcome, cur, err := s.commitEscalation(ctx, host, req)
+	// Release the commit slot as soon as the commit outcome is known: the
+	// approve-during-hold wait (issue #57) must not pin a commit slot, and a
+	// caller that disconnects mid-wait frees nothing it still holds.
+	<-s.resolveSem
 	if err != nil {
 		// Commit failure: fail closed on enforcement (still deny), fail open
 		// on recording — log the failure and emit NO notification.
@@ -403,7 +465,100 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		s.logger.Warn("escalation notification failed (fail-open; commit stands)",
 			slog.String("ref", ref), slog.String("error", nerr.Error()))
 	}
+
+	// Approve-during-hold (issue #57): a still-pending CR is worth waiting
+	// on — watch it for the pending->approved transition out the approval
+	// window. Non-pending reuses (e.g. an already-approved, unexpired CR)
+	// keep the ordinary deny + reference answer below; denied tuples already
+	// returned above (issue #48: no wait, no churn).
+	if s.approvalWait > 0 && cur != nil && IsPending(cur) {
+		if resp := s.waitForApproval(ctx, ref, reason); resp != nil {
+			return resp, nil
+		}
+	}
 	return deny(fmt.Sprintf(GuidanceRecorded, ref), ref), nil
+}
+
+// waitForApproval implements approve-during-hold (issue #57): block up to
+// s.approvalWait watching the committed escalation CR for the
+// pending->approved (or pending->denied) transition, polling the store —
+// the Kubernetes API is the single source of truth and approvals are
+// resourceVersion-guarded writes, so the observation follows the same state
+// semantics the decision point's cache relies on.
+//
+//   - approved in time (spec.approvedBy set) ⇒ the allow HINT: Allowed=true
+//     plus the CR reference and reason. The hint is advisory — the decision
+//     point re-validates against its own informer-backed cache before
+//     honoring it, so intake stays a hint-giver, never the enforcement
+//     authority.
+//   - denied in time ⇒ the #48 deny answer referencing the denial record.
+//   - window elapsed, CR deleted, undecidable read, or caller cancellation
+//     (gRPC cancels the server ctx on client disconnect / hold deadline) ⇒
+//     nil: the caller answers deny + the recorded reference exactly as
+//     before. A cancelled caller gets no answer delivered — its own side is
+//     already fail-closed to deny — and no commit slot is held (the wait
+//     runs outside resolveSem).
+func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egressv1.ResolveResponse {
+	// ref is "namespace/name" (the canonical CR reference).
+	ns, name, ok := strings.Cut(ref, "/")
+	if !ok || ns == "" || name == "" {
+		return nil
+	}
+	observe := func() *egressv1.ResolveResponse {
+		obj, err := s.store.Get(ctx, ns, name)
+		switch {
+		case err != nil:
+			if notFound(err) {
+				return nil // deleted (e.g. reaped): no transition to honor
+			}
+			s.logger.Warn("approval wait: CR read failed; answering as recorded",
+				slog.String("ref", ref), slog.String("error", err.Error()))
+			return nil // undecidable: stop waiting, deny as today
+		case IsDenied(obj):
+			s.logger.Info("escalation denied during hold; answering deny referencing the denial record",
+				slog.String("ref", Ref(obj)))
+			return &egressv1.ResolveResponse{
+				Allowed:       false,
+				Reason:        reason,
+				Guidance:      fmt.Sprintf(GuidanceDenied, Ref(obj)),
+				EscalationRef: Ref(obj),
+			}
+		case !IsPending(obj):
+			s.logger.Info("escalation approved during hold; answering allow hint (decision point re-validates)",
+				slog.String("ref", Ref(obj)))
+			return &egressv1.ResolveResponse{
+				Allowed:       true,
+				Reason:        proctor.ReasonAllowedEscalation,
+				Guidance:      fmt.Sprintf(GuidanceApproved, Ref(obj)),
+				EscalationRef: Ref(obj),
+			}
+		}
+		return nil // still pending: keep watching
+	}
+	if resp := observe(); resp != nil {
+		return resp // transition already landed before the wait started
+	}
+	timer := time.NewTimer(s.approvalWait)
+	defer timer.Stop()
+	ticker := time.NewTicker(s.approvalPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			// Caller disconnected (or its hold deadline hit): stop. Nothing
+			// else to do — the commit slot is already released and the
+			// caller's side fails closed to deny.
+			s.logger.Warn("approval wait abandoned: caller gone",
+				slog.String("ref", ref), slog.String("error", ctx.Err().Error()))
+			return nil
+		case <-timer.C:
+			return nil // window elapsed: deny + recorded reference as today
+		case <-ticker.C:
+			if resp := observe(); resp != nil {
+				return resp
+			}
+		}
+	}
 }
 
 // commitEscalation commits the pending escalation CR for {host, ns, sa},
@@ -411,8 +566,11 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 // reaping a lapsed one first, and short-circuiting on a terminal denied
 // CR — whether recorded under the deterministic name or under another
 // intake door (never delete-and-recreate a denial, issue #48). It returns
-// the CR reference and the outcome (committed|reused|denied).
-func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, err error) {
+// the CR reference, the outcome (committed|reused|denied), and the CR as
+// observed/committed at this point (the approve-during-hold wait uses it to
+// tell a still-pending CR from a settled reuse; nil only when nothing was
+// observed alongside an error).
+func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, cur *unstructured.Unstructured, err error) {
 	name := escalationCRName(host, req.GetNamespace(), req.GetServiceAccount())
 	existing, gerr := s.store.Get(ctx, req.GetNamespace(), name)
 	switch {
@@ -424,9 +582,9 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 		// reference; Resolve answers deny referencing it without a
 		// re-commit. The reaper spares denied CRs, so this record
 		// stands until an operator deletes it.
-		return Ref(existing), OutcomeDenied, nil
+		return Ref(existing), OutcomeDenied, existing, nil
 	case gerr != nil && !notFound(gerr):
-		return "", "", fmt.Errorf("look up escalation CR: %w", gerr)
+		return "", "", nil, fmt.Errorf("look up escalation CR: %w", gerr)
 	}
 
 	// Cross-door denied scan (issue #48): a terminal denial blocks this
@@ -439,10 +597,10 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 	// stays the fast path for the common same-door repeat.
 	denied, derr := s.findDeniedCovering(ctx, host, req.GetNamespace(), req.GetServiceAccount())
 	if derr != nil {
-		return "", "", derr
+		return "", "", nil, derr
 	}
 	if denied != nil {
-		return Ref(denied), OutcomeDenied, nil
+		return Ref(denied), OutcomeDenied, denied, nil
 	}
 
 	if existing != nil {
@@ -461,9 +619,9 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 					slog.String("ref", Ref(existing)))
 				if derr := s.store.DeleteIfUnchanged(ctx, existing.GetNamespace(), existing.GetName(), existing.GetResourceVersion()); derr != nil && !notFound(derr) {
 					if conflict(derr) {
-						return Ref(existing), OutcomeReused, nil
+						return Ref(existing), OutcomeReused, existing, nil
 					}
-					return "", "", fmt.Errorf("delete lapsed approved escalation %s: %w", Ref(existing), derr)
+					return "", "", nil, fmt.Errorf("delete lapsed approved escalation %s: %w", Ref(existing), derr)
 				}
 			} else {
 				// Already approved and still within its TTL: the grant (if
@@ -471,7 +629,7 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 				// answer policy is still deny, and the existing CR is the
 				// reference. An undecidable expiry falls here too (fail safe:
 				// never delete a record whose lapse cannot be established).
-				return Ref(existing), OutcomeReused, nil
+				return Ref(existing), OutcomeReused, existing, nil
 			}
 		default:
 			if exp, ok := Expiry(existing); ok && !s.now().Before(exp) {
@@ -491,22 +649,22 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 						// terminal denial landing in the race window is reported
 						// as a denied hit, never as a normal reused escalation.
 						if cur, gerr := s.store.Get(ctx, existing.GetNamespace(), existing.GetName()); gerr == nil && IsDenied(cur) {
-							return Ref(cur), OutcomeDenied, nil
+							return Ref(cur), OutcomeDenied, cur, nil
 						}
-						return Ref(existing), OutcomeReused, nil
+						return Ref(existing), OutcomeReused, existing, nil
 					}
-					return "", "", fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
+					return "", "", nil, fmt.Errorf("reap lapsed escalation %s: %w", Ref(existing), derr)
 				}
 			} else {
 				// Open pending escalation: reuse it (debounce).
-				return Ref(existing), OutcomeReused, nil
+				return Ref(existing), OutcomeReused, existing, nil
 			}
 		}
 	}
 
 	obj, err := s.pendingCR(host, req, name)
 	if err != nil {
-		return "", "", err
+		return "", "", nil, err
 	}
 	if _, cerr := s.store.Create(ctx, obj); cerr != nil {
 		if alreadyExists(cerr) {
@@ -517,14 +675,14 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 			// not a reused/recorded escalation (issue #48 invariant).
 			if got, rerr := s.store.Get(ctx, req.GetNamespace(), name); rerr == nil {
 				if IsDenied(got) {
-					return Ref(got), OutcomeDenied, nil
+					return Ref(got), OutcomeDenied, got, nil
 				}
-				return Ref(got), OutcomeReused, nil
+				return Ref(got), OutcomeReused, got, nil
 			}
 		}
-		return "", "", fmt.Errorf("commit escalation CR: %w", cerr)
+		return "", "", nil, fmt.Errorf("commit escalation CR: %w", cerr)
 	}
-	return obj.GetNamespace() + "/" + obj.GetName(), OutcomeCommitted, nil
+	return obj.GetNamespace() + "/" + obj.GetName(), OutcomeCommitted, obj, nil
 }
 
 // findDeniedCovering scans the namespace for a terminal denied CR —

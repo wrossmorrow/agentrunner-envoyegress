@@ -24,7 +24,7 @@ import (
 // on one port and that Resolve answers deny + a recorded reference end to end.
 func TestResolveOverGRPCH2C(t *testing.T) {
 	store := newFakeStore()
-	srv := NewServer(store, &fakeNotifier{}, nil)
+	srv := NewServer(store, &fakeNotifier{}, nil, WithApprovalWait(0))
 
 	grpcServer := grpc.NewServer()
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)

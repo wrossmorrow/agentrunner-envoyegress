@@ -34,8 +34,19 @@ const (
 	// ReasonAllowedEscalation: the decision point held an
 	// EGRESS_GRANT_REQUIRED denial, asked the central proctor to Resolve
 	// it, and the proctor answered allow (escalation hold, see
-	// docs/ARCHITECTURE.md).
+	// docs/ARCHITECTURE.md). Reserved for an authoritative proctor verdict
+	// (#33, Resolve-channel authn): the Resolve channel is unauthenticated
+	// today, so an Allowed=true answer alone never allows (issue #57).
 	ReasonAllowedEscalation = "EGRESS_ALLOWED_ESCALATION"
+	// ReasonAllowedEscalationApproved: approve-during-hold (issue #57). The
+	// escalation was approved inside the hold window and the decision
+	// point's local cache independently confirmed a valid approved grant
+	// for {host, namespace, serviceAccount} before the request was allowed.
+	// Distinct from ReasonAllowedEscalation on purpose: reason codes are a
+	// wire-visible contract, so a cache-confirmed allow (evidence in the
+	// runner's own cache) stays distinguishable from a future
+	// proctor-verdict allow (advisory -> authoritative, #33).
+	ReasonAllowedEscalationApproved = "EGRESS_ALLOWED_ESCALATION_APPROVED"
 	// ReasonHostInvalid: the host string could not be normalized (empty or
 	// unparseable).
 	ReasonHostInvalid = policy.ReasonHostInvalid
