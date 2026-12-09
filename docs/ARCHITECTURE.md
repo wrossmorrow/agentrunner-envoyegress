@@ -371,9 +371,12 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
    loopback only — which gates envoy's start on the actual gRPC bind and
    closes the cold-start availability gap (the gap is fail-closed either
    way: ext_proc refused → `failure_mode_allow: false` → 403/503). Both
-   sidecars ship a hardened `securityContext` (`allowPrivilegeEscalation:
-   false`, `drop: ["ALL"]`; envoy needs no capabilities and binds only
-   `127.0.0.1:10000`). The decision-point container carries the image
+   sidecars ship a hardened `securityContext` (`runAsNonRoot: true`,
+   `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
+   `drop: ["ALL"]`, and a fixed non-root uid/gid — envoy: 101, matching the
+   GKE-Autopilot-validated envoy container in the smoke test; Autopilot
+   rejects root containers). Envoy needs no capabilities and binds only
+   `127.0.0.1:10000`. The decision-point container carries the image
    and args for the proctor address (`--proctor-address`), the escalation
    hold (`--escalation-hold`, `--escalation-hold-limit`), the static
    allowlist (`--allow`, repeatable; deny-all when empty), `--server-options`

@@ -700,7 +700,11 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 					Name string `json:"name"`
 				} `json:"volumeMounts"`
 				SecurityContext *struct {
-					AllowPrivilegeEscalation *bool `json:"allowPrivilegeEscalation"`
+					AllowPrivilegeEscalation *bool  `json:"allowPrivilegeEscalation"`
+					RunAsNonRoot             *bool  `json:"runAsNonRoot"`
+					ReadOnlyRootFilesystem   *bool  `json:"readOnlyRootFilesystem"`
+					RunAsUser                *int64 `json:"runAsUser"`
+					RunAsGroup               *int64 `json:"runAsGroup"`
 					Capabilities             *struct {
 						Drop []string `json:"drop"`
 					} `json:"capabilities"`
@@ -804,11 +808,21 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 
 	// Least-privilege securityContext on both sidecars: envoy needs no
 	// capabilities and binds only 127.0.0.1:10000 (>1024), so dropping ALL
-	// and disallowing privilege escalation is drop-in safe for it too.
+	// and disallowing privilege escalation is drop-in safe for it too. Both
+	// sidecars must also be non-root with a read-only rootfs (Autopilot
+	// rejects root containers), and envoy must pin the fixed non-root
+	// uid/gid 101 the GKE-Autopilot-validated envoy container uses (the
+	// envoy image's default user runs as root unless uid is pinned).
 	for _, c := range inits {
 		sc := c.SecurityContext
 		if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
 			t.Errorf("%s sidecar must set allowPrivilegeEscalation: false", c.Name)
+		}
+		if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot {
+			t.Errorf("%s sidecar must set runAsNonRoot: true", c.Name)
+		}
+		if sc == nil || sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+			t.Errorf("%s sidecar must set readOnlyRootFilesystem: true", c.Name)
 		}
 		dropAll := false
 		if sc != nil && sc.Capabilities != nil {
@@ -821,6 +835,9 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 		if !dropAll {
 			t.Errorf("%s sidecar must drop ALL capabilities", c.Name)
 		}
+	}
+	if sc := inits[1].SecurityContext; sc == nil || sc.RunAsUser == nil || *sc.RunAsUser != 101 || sc.RunAsGroup == nil || *sc.RunAsGroup != 101 {
+		t.Errorf("envoy sidecar must pin runAsUser/runAsGroup 101 (the GKE-Autopilot-validated posture from deploy/smoke-test/gke-smoke-test.yaml): Autopilot rejects root containers, so a render copying a default-user envoy verbatim would fail admission or run enforcement as root")
 	}
 
 	// The projected API credentials (kube-api-token) are mounted only in

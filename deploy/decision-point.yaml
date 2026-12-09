@@ -190,10 +190,18 @@ spec:
       image: envoyproxy/envoy:v1.33-latest
       imagePullPolicy: IfNotPresent
       restartPolicy: Always
-      # Envoy needs no capabilities and binds only 127.0.0.1:10000 (>1024),
-      # so the same least-privilege posture as decision-point is drop-in safe.
+      # Envoy needs no capabilities and binds only 127.0.0.1:10000 (>1024).
+      # Mirror the GKE-Autopilot-validated envoy container from the smoke
+      # test (deploy/smoke-test/gke-smoke-test.yaml): fixed non-root
+      # uid/gid 101 (the envoy image's own non-root user) and a read-only
+      # rootfs — Autopilot rejects root containers, so the render must not
+      # copy a default-user envoy verbatim.
       securityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        runAsNonRoot: true
         allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
         capabilities:
           drop: ["ALL"]
       args:
