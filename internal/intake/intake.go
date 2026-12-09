@@ -85,10 +85,20 @@ const DefaultPendingTTL = 24 * time.Hour
 
 // DefaultApprovalWait is how long Resolve watches a committed pending
 // escalation for the pending->approved transition before answering deny
-// (issue #57, approve-during-hold). Keep it comfortably BELOW the decision
-// point's hold duration (decision-point default 30s): the wait must end
-// with an answer the decision point can still deliver inside its hold.
+// (issue #57, approve-during-hold). The wait is clamped to the caller's
+// remaining Resolve deadline (the decision point's hold), minus
+// approvalDeliveryMargin (issue #71): a caller whose hold is shorter than
+// this window gets its deny+reference answer before the hold expires
+// instead of abandoning the wait, so robustness does not depend on
+// operators keeping approval-wait and the decision-point hold in lockstep.
 const DefaultApprovalWait = 25 * time.Second
+
+// approvalDeliveryMargin is subtracted from a deadline-clamped approval
+// wait (issue #71): when the caller's deadline is shorter than
+// s.approvalWait, the wait ends this much before the deadline so the
+// deny+recorded-reference answer can be returned and delivered rather than
+// racing the caller's give-up.
+const approvalDeliveryMargin = 2 * time.Second
 
 // defaultApprovalPoll is the approval-wait polling cadence: the store is
 // the Kubernetes API (approvals are resourceVersion-guarded writes), so the
@@ -321,8 +331,10 @@ func WithClock(now func() time.Time) ServerOption {
 // long Resolve watches a committed pending escalation for the
 // pending->approved transition before answering deny. Values > 0 set the
 // window; 0 disables the wait (answer immediately — the pre-#57 behavior);
-// negative falls back to DefaultApprovalWait. Keep the window below the
-// decision point's hold duration so the answer is still deliverable.
+// negative falls back to DefaultApprovalWait. The window is clamped to the
+// caller's remaining Resolve deadline minus approvalDeliveryMargin
+// (issue #71), so a hold shorter than the configured window never leaves
+// the wait structurally outliving the caller.
 func WithApprovalWait(d time.Duration) ServerOption {
 	return func(s *Server) {
 		switch {
@@ -505,7 +517,8 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 }
 
 // waitForApproval implements approve-during-hold (issue #57): block up to
-// s.approvalWait watching the committed escalation CR for the
+// min(s.approvalWait, caller deadline - approvalDeliveryMargin) (issue #71)
+// watching the committed escalation CR for the
 // pending->approved (or pending->denied) transition, polling the store —
 // the Kubernetes API is the single source of truth and approvals are
 // resourceVersion-guarded writes, so the observation follows the same state
@@ -517,10 +530,12 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 //     honoring it, so intake stays a hint-giver, never the enforcement
 //     authority.
 //   - denied in time ⇒ the #48 deny answer referencing the denial record.
-//   - window elapsed, CR deleted, undecidable read, or caller cancellation
-//     (gRPC cancels the server ctx on client disconnect / hold deadline) ⇒
-//     nil: the caller answers deny + the recorded reference exactly as
-//     before. A deleted CR (e.g. reaped) and any read failure stop the wait
+//   - window elapsed (s.approvalWait, clamped to the caller's remaining
+//     deadline minus the delivery margin so the answer lands before the
+//     caller gives up — issue #71), CR deleted, undecidable read, or
+//     caller cancellation (gRPC cancels the server ctx on client
+//     disconnect) ⇒ nil: the caller answers deny + the recorded reference
+//     exactly as before. A deleted CR (e.g. reaped) and any read failure stop the wait
 //     immediately rather than run out the window — there is no point
 //     polling a dead or erroring CR. A cancelled caller gets no answer
 //     delivered — its own side is already fail-closed to deny — and no
@@ -568,7 +583,25 @@ func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egres
 	if resp, keep := observe(); !keep {
 		return resp // transition landed, or stop waiting per observe
 	}
-	timer := time.NewTimer(s.approvalWait)
+	// Issue #71: clamp the window to the caller's remaining deadline so
+	// the wait never structurally outlives the caller's hold — a hold
+	// shorter than s.approvalWait used to mean "approval wait abandoned:
+	// caller gone" on every request. ctx.Done() remains the hard bail-out
+	// for genuine disconnects; this clamp only bounds the wait itself.
+	wait := s.approvalWait
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= approvalDeliveryMargin {
+			// The caller gives up before a waited-for answer could be
+			// delivered: stop waiting and answer deny + recorded reference
+			// right now instead.
+			return nil
+		}
+		if clamped := remaining - approvalDeliveryMargin; clamped < wait {
+			wait = clamped
+		}
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	ticker := time.NewTicker(s.approvalPoll)
 	defer ticker.Stop()

@@ -141,39 +141,44 @@ func TestEscalationHoldDenyCarriesEscalationGuidance(t *testing.T) {
 }
 
 func TestEscalationFailOpenShippingFallsBackToOrdinaryDeny(t *testing.T) {
-	// (b) Any escalation-call failure — proctor error, non-OK, or hold
-	// exceeded (deadline) — falls through to the ordinary structured 403:
-	// the deny and the fail-closed posture never change, and no allow is
-	// ever produced from a failed escalation.
+	// (b) Any escalation-call failure — proctor error, non-OK, or the hold
+	// deadline elapsed — falls through to a structured 403: the deny and
+	// the fail-closed posture never change, and no allow is ever produced
+	// from a failed escalation. A DeadlineExceeded is the one exception
+	// (issue #71): the hold window elapsed after a possible commit, so the
+	// deny keeps the escalation back-off guidance rather than degrading to
+	// the plain /egress-request text.
 	p := policy.NewPolicy([]string{"pypi.org"})
 	plainDec := proctor.NewDecider(p, noGrants(), nil)
 	plain := plainDec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "evil.example.org"})
 
 	cases := []struct {
-		name string
-		fake *fakeResolver
+		name       string
+		fake       *fakeResolver
+		escalation bool // the deny keeps escalation guidance (issue #71)
 	}{
-		{"server-error", &fakeResolver{err: status.Error(codes.Unavailable, "proctor down")}},
-		{"non-ok-status", &fakeResolver{err: status.Error(codes.PermissionDenied, "nope")}},
-		{"hold-exceeded", &fakeResolver{err: context.DeadlineExceeded, cancel: true, delay: 2 * time.Second}},
+		{"server-error", &fakeResolver{err: status.Error(codes.Unavailable, "proctor down")}, false},
+		{"non-ok-status", &fakeResolver{err: status.Error(codes.PermissionDenied, "nope")}, false},
+		{"hold-exceeded", &fakeResolver{err: status.Error(codes.DeadlineExceeded, "context deadline exceeded")}, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			hold := 5 * time.Second
-			if tc.name == "hold-exceeded" {
-				hold = 50 * time.Millisecond
-			}
-			proc := NewEgressProcessor(plainDec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(tc.fake, hold))
+			proc := NewEgressProcessor(plainDec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(tc.fake, 5*time.Second))
 			resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org"))
 			imm := resp.GetImmediateResponse()
 			if imm == nil {
 				t.Fatalf("escalation failure must never allow, got %T", resp.Response)
 			}
-			if got := string(imm.GetBody()); got != plain.DenyBody() {
-				t.Errorf("body = %q, want the ordinary deny body %q", got, plain.DenyBody())
+			body := string(imm.GetBody())
+			if tc.escalation {
+				if !strings.Contains(body, EscalationDenyGuidanceFallback) {
+					t.Errorf("body = %q, want the escalation back-off fallback guidance (issue #71)", body)
+				}
+			} else if body != plain.DenyBody() {
+				t.Errorf("body = %q, want the ordinary deny body %q", body, plain.DenyBody())
 			}
 			// Fail-open fall-through keeps the escalation header absent:
-			// no escalation was recorded.
+			// no escalation ref was delivered with the error.
 			if _, present := headerMap(imm)[EscalationHeader]; present {
 				t.Errorf("%s must be absent when the hold fails open (got %q)", EscalationHeader, headerMap(imm)[EscalationHeader])
 			}
@@ -181,6 +186,37 @@ func TestEscalationFailOpenShippingFallsBackToOrdinaryDeny(t *testing.T) {
 				t.Errorf("Resolve calls = %d, want 1", tc.fake.calls.Load())
 			}
 		})
+	}
+}
+
+func TestEscalationDeadlineExceededKeepsEscalationGuidance(t *testing.T) {
+	// Issue #71: a Resolve that ends in DeadlineExceeded means the hold
+	// window elapsed after a possible commit — the escalation is likely
+	// recorded. The deny keeps the escalation back-off guidance (not the
+	// plain /egress-request text), the reason code is unchanged, and no
+	// EscalationRef is fabricated (the header stays omitted per the
+	// x-agentrunner-egress-escalation contract: never on Resolve errors).
+	fake := &fakeResolver{err: status.Error(codes.DeadlineExceeded, "context deadline exceeded")}
+	proc := escalationProcessor(t, fake, 5*time.Second)
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org"))
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatalf("deadline-exceeded must still deny, got %T", resp.Response)
+	}
+	body := string(imm.GetBody())
+	if !strings.Contains(body, EscalationDenyGuidanceFallback) {
+		t.Errorf("body = %q, want the escalation back-off fallback guidance", body)
+	}
+	hdrs := headerMap(imm)
+	if _, present := hdrs[EscalationHeader]; present {
+		t.Errorf("%s must be absent on Resolve errors (got %q)", EscalationHeader, hdrs[EscalationHeader])
+	}
+	if got := hdrs[ReasonHeader]; got != proctor.ReasonGrantRequired {
+		t.Errorf("%s = %q, want %q", ReasonHeader, got, proctor.ReasonGrantRequired)
+	}
+	if fake.calls.Load() != 1 {
+		t.Errorf("Resolve calls = %d, want 1", fake.calls.Load())
 	}
 }
 

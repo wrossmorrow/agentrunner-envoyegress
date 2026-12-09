@@ -127,7 +127,9 @@ Flow:
 
 Approve-during-hold (issue #57): instead of answering in milliseconds,
 intake's `Resolve` waits out the approval window (proctor `--approval-wait`,
-default 25s — below the decision-point hold) watching the committed pending
+default 25s — clamped to the caller's remaining hold deadline minus a small
+delivery margin, so the wait never structurally outlives the caller's hold
+(issue #71)) watching the committed pending
 CR for the pending→approved transition. Approved in time ⇒ the answer is
 `allowed: true` + the CR reference — a **hint, not a verdict**. The decision
 point re-runs its Decider against its informer-backed cache and allows only
