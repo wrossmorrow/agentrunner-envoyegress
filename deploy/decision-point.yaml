@@ -12,9 +12,13 @@
 #   - ext_proc listens on 8443, configured via the server-options file
 #     below (the SDK default port differs from the settled contract, so the
 #     options file pins extproc_port: 8443).
-#   - --namespace / --service-account are stub flags, documented but
-#     deliberately unpopulated until session B wires downward-API identity;
-#     empty values keep caller resolution deny-safe.
+#   - Identity comes from the pod's downward-API env vars
+#     ($EGRESS_NAMESPACE via metadata.namespace, $EGRESS_SERVICE_ACCOUNT via
+#     spec.serviceAccountName), matching cmd/decision-point's flagOrEnv
+#     fallbacks without hardcoding pod-specific --namespace/--service-account
+#     args.
+#   - Escalation hold targets the central proctor Service via
+#     --proctor-address (agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443).
 #   - /healthz on :8080 is served by the binary (internal/healthz).
 #   - ServiceAccount token: projected (not automounted) and kept at the
 #     cluster's default API audience, mirroring proctor-deployment.yaml —
@@ -74,20 +78,11 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
-        # Escalation hold (docs/ARCHITECTURE.md "Escalation protocol") is
-        # deliberately NOT enabled in this reference manifest yet: the
-        # central proctor serves no gRPC Resolve server until session B,
-        # and deploy/networkpolicy.yaml admits no ingress on the proctor
-        # pod, so a --proctor-address here would only stall or fail every
-        # EGRESS_GRANT_REQUIRED denial for zero functional gain. When the
-        # proctor Resolve server and its ingress NetworkPolicy rule land,
-        # add --proctor-address (proctor-service.yaml ClusterIP, port
-        # 8443) and --escalation-hold (must stay below the Envoy
-        # bootstrap's grpc_service.timeout / message_timeout, 45s). The
-        # instance identifier below is wired now so provenance is in place
-        # when the hold is enabled.
-        # --namespace / --service-account: stub flags, intentionally unset
-        # until downward-API identity wiring lands (session B).
+        - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+        # --namespace / --service-account flags are populated from the
+        # downward-API env vars below ($EGRESS_NAMESPACE /
+        # $EGRESS_SERVICE_ACCOUNT) so the container spec stays portable across
+        # runner namespaces.
       ports:
         - name: grpc-extproc
           containerPort: 8443
@@ -102,6 +97,17 @@ spec:
         capabilities:
           drop: ["ALL"]
       env:
+        # Caller grant-scope identity {namespace, serviceAccount} populated via
+        # the downward API (consumed by cmd/decision-point's flagOrEnv
+        # fallbacks when --namespace / --service-account are unset).
+        - name: EGRESS_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: EGRESS_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
         # Decision-point instance identifier for escalation provenance
         # (ResolveRequest.decision_point_id). Downward API populates env
         # (not args), so the pod name is injected here and consumed via

@@ -26,6 +26,7 @@ escalation gRPC surface).
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
 | `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar on `127.0.0.1:8443`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
+| `smoke-test/gke-smoke-test.yaml`, `smoke-test/smoke-test.sh` | GKE Autopilot end-to-end smoke-test manifest and runner script |
 | `../images/proctor/Dockerfile` | Central proctor image (`./cmd/proctor`), multi-stage, distroless, non-root |
 | `../images/decision-point/Dockerfile` | Decision-point image (`./cmd/decision-point`), same shape |
 
@@ -267,3 +268,50 @@ denies (fail closed).
 - Manifests are validated in review with `kubeconform -strict -summary
   config/crd/ deploy/` when available; CEL rules are skipped by
   `kubectl apply --dry-run=client`.
+
+## GKE Autopilot smoke test
+
+End-to-end check on GKE Autopilot using `deploy/smoke-test/gke-smoke-test.yaml`
+and the published GHCR images (`:latest` or a pinned `:sha-<commit>`):
+
+```sh
+# Scripted end-to-end run (defaults IMAGE_TAG to sha-<7-char origin/main> and
+# auto-discovers the cluster API CIDR):
+./deploy/smoke-test/smoke-test.sh [IMAGE_TAG]
+```
+
+Or run the steps manually:
+
+```sh
+# 1. Install the control plane (use your cluster's API server CIDR in networkpolicy.yaml
+#    via `kubectl get endpoints kubernetes -o wide`, and swap :0.0.0 in
+#    proctor-deployment.yaml for :latest or a published :sha-<commit> tag).
+kubectl apply -f config/crd/egress.agentrunner.dev_egressgrants.yaml
+kubectl apply -f deploy/rbac.yaml
+# apply your edited copy of deploy/networkpolicy.yaml (with real API CIDR)
+kubectl apply -f deploy/proctor-service.yaml
+# apply deploy/proctor-deployment.yaml with a published image tag
+
+kubectl -n agentrunner-egress rollout status deployment/agentrunner-envoyegress
+
+# 2. Deploy the smoke-test pod (decision-point + envoy sidecars + curl client).
+kubectl apply -f deploy/smoke-test/gke-smoke-test.yaml
+kubectl -n egress-smoke-test apply -f deploy/envoy/proctor-bootstrap.yaml
+kubectl -n egress-smoke-test wait --for=condition=Ready pod/egress-smoke-test --timeout=180s
+
+# 3. Exercise static allow, plain HTTP escalation deny, and HTTPS CONNECT deny.
+kubectl -n egress-smoke-test exec pod/egress-smoke-test -c client -- curl -sS -I https://pypi.org
+kubectl -n egress-smoke-test exec pod/egress-smoke-test -c client -- curl -sS -i http://example.com
+kubectl -n egress-smoke-test exec pod/egress-smoke-test -c client -- curl -v https://example.com || true
+
+# 4. Inspect the pending escalation CR, approve it from your laptop, and re-test.
+kubectl -n egress-smoke-test get egressgrants
+go run ./cmd/proctor approve \
+  --escalation egress-smoke-test/<pending-cr-name> \
+  --ttl 15m \
+  --approved-by "$USER"
+kubectl -n egress-smoke-test exec pod/egress-smoke-test -c client -- curl -sS -I https://example.com
+
+# 5. Clean up the smoke-test namespace.
+kubectl delete namespace egress-smoke-test
+```

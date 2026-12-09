@@ -1,0 +1,261 @@
+# GKE Autopilot smoke-test manifest for agentrunner-envoyegress.
+#
+# Sets up an isolated egress-smoke-test namespace with:
+#   - ServiceAccount + namespaced read-only Role/RoleBinding for decision-point
+#   - ConfigMap/decision-point-server-options (ext_proc on :8443)
+#   - Pod/egress-smoke-test with two native sidecars (decision-point + envoy)
+#     and a minimal curl client container wired with HTTP_PROXY/HTTPS_PROXY ->
+#     http://127.0.0.1:10000 (the client holds zero k8s API credentials).
+#
+# Prerequisites:
+#   1. Central proctor deployed in agentrunner-egress (deploy/README.md) with
+#      proctor-deployment.yaml updated to a published tag (e.g. :latest) and
+#      networkpolicy.yaml updated with the cluster's real API server CIDR.
+#   2. Apply deploy/envoy/proctor-bootstrap.yaml into egress-smoke-test before
+#      or alongside this file:
+#        kubectl -n egress-smoke-test apply -f deploy/envoy/proctor-bootstrap.yaml
+#        kubectl apply -f deploy/smoke-test/gke-smoke-test.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: egress-smoke-test
+  labels:
+    agentrunner.dev/egress: smoke-test
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: decision-point
+  namespace: egress-smoke-test
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agentrunner-envoyegress-decision-point
+  namespace: egress-smoke-test
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+rules:
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agentrunner-envoyegress-decision-point
+  namespace: egress-smoke-test
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: agentrunner-envoyegress-decision-point
+subjects:
+  - kind: ServiceAccount
+    name: decision-point
+    namespace: egress-smoke-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: decision-point-server-options
+  namespace: egress-smoke-test
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: decision-point
+data:
+  options.yaml: |
+    extproc_port: 8443
+    metrics_http_port: 9090
+    max_concurrent_streams: 1000
+    unready_propagation_delay_seconds: 5
+    termination_grace_period_seconds: 10
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: egress-smoke-test
+  namespace: egress-smoke-test
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: smoke-test
+    agentrunner.dev/role: envoy-sidecar
+  annotations:
+    agentrunner.dev/egress-backend: envoy
+spec:
+  serviceAccountName: decision-point
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    seccompProfile:
+      type: RuntimeDefault
+  initContainers:
+    - name: decision-point
+      image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:latest
+      imagePullPolicy: Always
+      restartPolicy: Always
+      args:
+        - --allow=pypi.org
+        - --allow=registry.npmjs.org
+        - --health-addr=:8080
+        - --server-options=/etc/envoyegress/options.yaml
+        - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+        - --escalation-hold=15s
+      env:
+        - name: EGRESS_NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: EGRESS_SERVICE_ACCOUNT
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.serviceAccountName
+        - name: EGRESS_INSTANCE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+      ports:
+        - name: grpc-extproc
+          containerPort: 8443
+          protocol: TCP
+        - name: health
+          containerPort: 8080
+          protocol: TCP
+      startupProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 1
+        periodSeconds: 2
+        failureThreshold: 15
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 2
+        periodSeconds: 10
+      livenessProbe:
+        httpGet:
+          path: /healthz
+          port: health
+        initialDelaySeconds: 10
+        periodSeconds: 20
+      securityContext:
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 500m
+          memory: 256Mi
+      volumeMounts:
+        - name: server-options
+          mountPath: /etc/envoyegress
+          readOnly: true
+        - name: kube-api-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+    - name: envoy
+      image: envoyproxy/envoy:v1.40-latest
+      imagePullPolicy: IfNotPresent
+      restartPolicy: Always
+      command: ["envoy"]
+      args:
+        - -c
+        - /etc/envoy/envoy.yaml
+      startupProbe:
+        # Envoy binds 127.0.0.1:10000 (loopback-only), whereas kubelet's
+        # tcpSocket probe dials the Pod IP; probe loopback via bash /dev/tcp.
+        exec:
+          command:
+            - /usr/bin/bash
+            - -c
+            - "exec 3<>/dev/tcp/127.0.0.1/10000"
+        initialDelaySeconds: 1
+        periodSeconds: 2
+        failureThreshold: 15
+      securityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          cpu: 500m
+          memory: 512Mi
+      volumeMounts:
+        - name: envoy-bootstrap
+          mountPath: /etc/envoy
+          readOnly: true
+  containers:
+    - name: client
+      image: curlimages/curl:8.12.1
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "3600"]
+      env:
+        - name: HTTP_PROXY
+          value: http://127.0.0.1:10000
+        - name: HTTPS_PROXY
+          value: http://127.0.0.1:10000
+        - name: http_proxy
+          value: http://127.0.0.1:10000
+        - name: https_proxy
+          value: http://127.0.0.1:10000
+        - name: NO_PROXY
+          value: localhost,127.0.0.1
+        - name: no_proxy
+          value: localhost,127.0.0.1
+      securityContext:
+        runAsUser: 100
+        runAsGroup: 101
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      resources:
+        requests:
+          cpu: 50m
+          memory: 128Mi
+        limits:
+          cpu: 250m
+          memory: 256Mi
+  volumes:
+    - name: server-options
+      configMap:
+        name: decision-point-server-options
+    - name: envoy-bootstrap
+      configMap:
+        name: agentrunner-envoy-bootstrap
+    - name: kube-api-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              expirationSeconds: 3600
+              path: token
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - key: ca.crt
+                  path: ca.crt
+          - downwardAPI:
+              items:
+                - path: namespace
+                  fieldRef:
+                    fieldPath: metadata.namespace
