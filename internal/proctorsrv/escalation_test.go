@@ -81,6 +81,13 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+// resolverFunc adapts a function to EscalationResolver (tests).
+type resolverFunc func(ctx context.Context, in *egressv1.ResolveRequest, opts ...grpc.CallOption) (*egressv1.ResolveResponse, error)
+
+func (f resolverFunc) Resolve(ctx context.Context, in *egressv1.ResolveRequest, opts ...grpc.CallOption) (*egressv1.ResolveResponse, error) {
+	return f(ctx, in, opts...)
+}
+
 func TestEscalationHoldDenyCarriesEscalationGuidance(t *testing.T) {
 	// (a) The hold path fires on EGRESS_GRANT_REQUIRED and the proctor
 	// answers deny with a recorded escalation reference: the 403 keeps the
@@ -169,25 +176,115 @@ func TestEscalationFailOpenShippingFallsBackToOrdinaryDeny(t *testing.T) {
 	}
 }
 
-func TestEscalationAllow(t *testing.T) {
-	// (c) A Resolve allow answer continues the request with the escalation
-	// reason code EGRESS_ALLOWED_ESCALATION.
+func TestEscalationAllowRequiresCacheConfirmation(t *testing.T) {
+	// (c) Issue #57, half 1: the proctor's allowed:true answer is a HINT,
+	// not a verdict — the request continues (approve-during-hold e2e at the
+	// processor level: the approved grant is already in the informer-backed
+	// cache before the re-validation) and the allow carries the
+	// cache-confirmed reason code EGRESS_ALLOWED_ESCALATION_APPROVED.
+	g, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          []string{"escalated.example.org"},
+		Namespace:      "agents",
+		ServiceAccount: "agent-sa",
+		ExpiresAt:      time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("NewGrant: %v", err)
+	}
+
+	// Simulate approve-during-hold end to end at the processor level: the
+	// cache starts empty (so the request escalates), the approval lands
+	// while the hold is in flight (the resolver call is the stand-in for the
+	// window), and the informer-backed cache holds the approved grant by the
+	// time the decision point re-validates the hint.
+	var (
+		mu    sync.Mutex
+		cache []proctor.EgressGrant
+	)
+	source := proctor.GrantFunc(func() ([]proctor.EgressGrant, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]proctor.EgressGrant(nil), cache...), nil
+	})
+	dec := proctor.NewDecider(policy.NewPolicy([]string{"pypi.org"}), source, nil)
 	fake := &fakeResolver{resp: &egressv1.ResolveResponse{
 		Allowed:  true,
 		Reason:   proctor.ReasonAllowedEscalation,
 		Guidance: "granted by escalation",
 	}}
-	proc := escalationProcessor(t, fake, 5*time.Second)
+	// The wrapper plays the proctor that approves during the hold: by the
+	// time it answers, the approved CR is already in the local cache.
+	approving := resolverFunc(func(ctx context.Context, in *egressv1.ResolveRequest, opts ...grpc.CallOption) (*egressv1.ResolveResponse, error) {
+		mu.Lock()
+		cache = append(cache, g)
+		mu.Unlock()
+		return fake.Resolve(ctx, in, opts...)
+	})
+	proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+		WithEscalation(approving, 5*time.Second))
 
-	resp := runRequestHeaders(t, proc, hdr(":authority", "escalated.example.org"))
-	if imm := resp.GetImmediateResponse(); imm != nil {
-		t.Fatalf("escalation allow should continue, got 403: %s", imm.GetBody())
+	// Hint + cache agree ⇒ the request continues.
+	if resp := runRequestHeaders(t, proc, hdr(":authority", "escalated.example.org")); resp.GetImmediateResponse() != nil {
+		t.Fatalf("hint + cache agreement should continue, got 403: %s", resp.GetImmediateResponse().GetBody())
 	}
 	if fake.calls.Load() != 1 {
 		t.Errorf("Resolve calls = %d, want 1", fake.calls.Load())
 	}
-	if proctor.ReasonAllowedEscalation != "EGRESS_ALLOWED_ESCALATION" {
-		t.Errorf("reason code = %q, want the wire-visible EGRESS_ALLOWED_ESCALATION", proctor.ReasonAllowedEscalation)
+
+	// The allow carries the cache-confirmed reason code, never the
+	// proctor's own answer code.
+	got := proc.escalate(context.Background(),
+		proctor.Decision{Decision: policy.Decision{Host: "escalated.example.org", Reason: proctor.ReasonGrantRequired}},
+		Caller{Namespace: "agents", ServiceAccount: "agent-sa"})
+	if !got.Allowed {
+		t.Fatalf("escalate = %+v, want allow", got)
+	}
+	if got.Reason != proctor.ReasonAllowedEscalationApproved {
+		t.Errorf("reason = %q, want the cache-confirmed code %q", got.Reason, proctor.ReasonAllowedEscalationApproved)
+	}
+	if proctor.ReasonAllowedEscalationApproved != "EGRESS_ALLOWED_ESCALATION_APPROVED" {
+		t.Errorf("reason code = %q, want the wire-visible token", proctor.ReasonAllowedEscalationApproved)
+	}
+}
+
+func TestEscalationAllowHintWithoutCacheAgreementDenies(t *testing.T) {
+	// The impersonation/lag test (issue #57): the Resolve channel is
+	// unauthenticated until #33, so an impersonated/MITM'd proctor answering
+	// allowed:true must be harmless — the local cache holds no approved
+	// grant, and the deny keeps its EGRESS_GRANT_REQUIRED reason with the
+	// back-off fallback guidance. The proctor-supplied guidance must NOT be
+	// passed through on this path: an allow-flavored hint ("was approved; the
+	// request may proceed") contradicts the 403 and would drop the mandatory
+	// back-off wording the agent relies on to avoid hold-slot retry storms
+	// (also the expected answer when informer lag outruns the recheck). The
+	// decision point's cache is the only enforcement authority.
+	fake := &fakeResolver{resp: &egressv1.ResolveResponse{
+		Allowed:  true,
+		Reason:   proctor.ReasonAllowedEscalation,
+		Guidance: "escalation egr-123 was approved; the request may proceed",
+	}}
+	proc := escalationProcessor(t, fake, 5*time.Second) // cache has no grants
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org"))
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatal("hint without cache agreement must deny, got continue")
+	}
+	var reason string
+	for _, h := range imm.GetHeaders().GetSetHeaders() {
+		if h.GetHeader().GetKey() == ReasonHeader {
+			reason = string(h.GetHeader().GetRawValue())
+		}
+	}
+	if reason != proctor.ReasonGrantRequired {
+		t.Errorf("%s = %q, want %q", ReasonHeader, reason, proctor.ReasonGrantRequired)
+	}
+	got := string(imm.GetBody())
+	if !strings.Contains(got, EscalationDenyGuidanceFallback) {
+		t.Errorf("body = %q, want the back-off fallback guidance", got)
+	}
+	if strings.Contains(got, "may proceed") || strings.Contains(got, "trust me") {
+		t.Errorf("body = %q, must not carry the proctor's allow-flavored hint guidance", got)
 	}
 }
 
