@@ -83,6 +83,12 @@ type Decision struct {
 	// Grant is the matched grant when Allowed via a dynamic grant; nil for
 	// static allows and for all denials.
 	Grant *EgressGrant
+	// EscalationRef is the escalation / denied CR ref (namespace/name,
+	// ResolveResponse.escalation_ref) when the escalation hold recorded
+	// an escalation that answered deny; empty otherwise. It stays out of
+	// policy.Decision and DenyBody — it rides the
+	// x-agentrunner-egress-escalation header only.
+	EscalationRef string
 }
 
 // Decider evaluates egress requests against the static allowlist and a

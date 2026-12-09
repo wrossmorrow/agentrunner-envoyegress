@@ -113,15 +113,18 @@ func TestEscalationHoldDenyCarriesEscalationGuidance(t *testing.T) {
 		t.Errorf("body = %q, want the required back-off wording", body)
 	}
 	// Reason code stays EGRESS_GRANT_REQUIRED (the escalation guidance is a
-	// DenyBody guidance variant, not a new code).
-	var reason string
-	for _, h := range imm.GetHeaders().GetSetHeaders() {
-		if h.GetHeader().GetKey() == ReasonHeader {
-			reason = string(h.GetHeader().GetRawValue())
-		}
+	// DenyBody guidance variant, not a new code), and the structured header
+	// suite (issue #64) carries the escalation ref and the (sanitized)
+	// guidance alongside it.
+	hdrs := headerMap(imm)
+	if got := hdrs[ReasonHeader]; got != proctor.ReasonGrantRequired {
+		t.Errorf("%s = %q, want %q", ReasonHeader, got, proctor.ReasonGrantRequired)
 	}
-	if reason != proctor.ReasonGrantRequired {
-		t.Errorf("%s = %q, want %q", ReasonHeader, reason, proctor.ReasonGrantRequired)
+	if got := hdrs[EscalationHeader]; got != "esc-123" {
+		t.Errorf("%s = %q, want the escalation ref %q", EscalationHeader, got, "esc-123")
+	}
+	if got := hdrs[GuidanceHeader]; got != "escalation recorded as esc-123; retry shortly with exponential backoff" {
+		t.Errorf("%s = %q, want the rendered escalation guidance", GuidanceHeader, got)
 	}
 	// The Resolve request carries the enforcement inputs plus the
 	// decision-point instance identifier (escalation provenance).
@@ -168,6 +171,11 @@ func TestEscalationFailOpenShippingFallsBackToOrdinaryDeny(t *testing.T) {
 			}
 			if got := string(imm.GetBody()); got != plain.DenyBody() {
 				t.Errorf("body = %q, want the ordinary deny body %q", got, plain.DenyBody())
+			}
+			// Fail-open fall-through keeps the escalation header absent:
+			// no escalation was recorded.
+			if _, present := headerMap(imm)[EscalationHeader]; present {
+				t.Errorf("%s must be absent when the hold fails open (got %q)", EscalationHeader, headerMap(imm)[EscalationHeader])
 			}
 			if tc.fake.calls.Load() != 1 {
 				t.Errorf("Resolve calls = %d, want 1", tc.fake.calls.Load())
@@ -374,6 +382,36 @@ func TestEscalationGuidancePassThrough(t *testing.T) {
 			t.Errorf("body = %q, want exactly one sentence-final period per DenyBody contract", body)
 		}
 	})
+}
+
+func TestEscalationGuidanceHeaderSanitized(t *testing.T) {
+	// Guidance may be proctor pass-through over plaintext gRPC (untrusted
+	// input per the SECURITY DEBT note in escalation.go): header values
+	// must never carry CR/LF (header injection), while the body passes
+	// through unchanged.
+	const raw = "escalation pending\r\ninjected: header\r\n; retry with exponential backoff"
+	fake := &fakeResolver{resp: &egressv1.ResolveResponse{
+		EscalationRef: "esc-crlf",
+		Guidance:      raw,
+	}}
+	proc := escalationProcessor(t, fake, 5*time.Second)
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "evil.example.org"))
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatalf("expected 403, got %T", resp.Response)
+	}
+	hdrs := headerMap(imm)
+	got := hdrs[GuidanceHeader]
+	if strings.ContainsAny(got, "\r\n") {
+		t.Errorf("%s = %q, want no CR/LF", GuidanceHeader, got)
+	}
+	if want := strings.NewReplacer("\r", "", "\n", "").Replace(raw); got != want {
+		t.Errorf("%s = %q, want %q", GuidanceHeader, got, want)
+	}
+	if body := string(imm.GetBody()); !strings.Contains(body, raw) {
+		t.Errorf("body = %q, want the unsanitized guidance pass-through", body)
+	}
 }
 
 func TestEscalationDisabledWithoutWiring(t *testing.T) {

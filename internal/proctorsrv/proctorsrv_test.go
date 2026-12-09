@@ -92,12 +92,48 @@ func runRequestHeaders(t *testing.T, proc *EgressProcessor, headers ...*corev3.H
 }
 
 func TestReasonHeaderWireContract(t *testing.T) {
-	// Pin the wire-visible header name: the project-owned x-agentrunner-
-	// prefix (x-envoy-* is reserved by Envoy and may be stripped/rewritten).
-	// Bumping this is a breaking wire-contract change; update the docs in
-	// lockstep (README.md, docs/ARCHITECTURE.md, deploy/envoy bootstrap).
-	if got := ReasonHeader; got != "x-agentrunner-egress-reason" {
-		t.Errorf("ReasonHeader = %q, want %q", got, "x-agentrunner-egress-reason")
+	// Pin the wire-visible header names: the project-owned
+	// x-agentrunner- prefix (x-envoy-* is reserved by Envoy and may be
+	// stripped/rewritten). Bumping any of these is a breaking wire-contract
+	// change; update the docs in lockstep (README.md, docs/ARCHITECTURE.md,
+	// deploy/envoy bootstrap).
+	for got, want := range map[string]string{
+		ReasonHeader:     "x-agentrunner-egress-reason",
+		HostHeader:       "x-agentrunner-egress-host",
+		EscalationHeader: "x-agentrunner-egress-escalation",
+		GuidanceHeader:   "x-agentrunner-egress-guidance",
+	} {
+		if got != want {
+			t.Errorf("header = %q, want %q", got, want)
+		}
+	}
+}
+
+// headerMap extracts the set headers from an immediate response into a map.
+func headerMap(imm *extprocv3.ImmediateResponse) map[string]string {
+	out := map[string]string{}
+	if imm == nil {
+		return out
+	}
+	for _, h := range imm.GetHeaders().GetSetHeaders() {
+		out[h.GetHeader().GetKey()] = string(h.GetHeader().GetRawValue())
+	}
+	return out
+}
+
+func TestSanitizeHeaderValue(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"clean value", "clean value"},
+		{"ok\r\nX-Injected: 1", "okX-Injected: 1"},
+		{"\nhidden", "hidden"},
+		{"\r\n", ""},
+		{"", ""},
+		{"kept\tvalue", "kept\tvalue"}, // tabs are legal in header values
+	}
+	for _, tc := range cases {
+		if got := sanitizeHeaderValue(tc.in); got != tc.want {
+			t.Errorf("sanitizeHeaderValue(%q) = %q, want %q", tc.in, got, tc.want)
+		}
 	}
 }
 
@@ -156,6 +192,25 @@ func TestEgressProcessor(t *testing.T) {
 			}
 			if reason != want.Reason {
 				t.Errorf("%s = %q, want %q", ReasonHeader, reason, want.Reason)
+			}
+			// Denial header suite (issue #64): host and guidance ride
+			// alongside the reason; the escalation header is absent on
+			// plain (non-escalated) denials, and the host header is
+			// omitted when the host does not normalize (e.g.
+			// EGRESS_HOST_INVALID).
+			hdrs := headerMap(imm)
+			if got := hdrs[GuidanceHeader]; got != want.Guidance {
+				t.Errorf("%s = %q, want %q", GuidanceHeader, got, want.Guidance)
+			}
+			if _, present := hdrs[EscalationHeader]; present {
+				t.Errorf("%s must be absent on plain denials (got %q)", EscalationHeader, hdrs[EscalationHeader])
+			}
+			if h, ok := policy.NormalizeHost(want.Host); ok && h != "" {
+				if got := hdrs[HostHeader]; got != h {
+					t.Errorf("%s = %q, want %q", HostHeader, got, h)
+				}
+			} else if _, present := hdrs[HostHeader]; present {
+				t.Errorf("%s must be absent when the host does not normalize (got %q)", HostHeader, hdrs[HostHeader])
 			}
 		})
 	}
