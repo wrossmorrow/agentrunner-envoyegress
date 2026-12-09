@@ -32,8 +32,10 @@ import (
 const (
 	// ProcessorName identifies the processor in logs and x-extproc-names.
 	ProcessorName = "agentrunner-egress-proctor"
-	// ReasonHeader carries the policy reason code on denials.
-	ReasonHeader = "x-envoy-egress-reason"
+	// ReasonHeader carries the policy reason code on denials. It uses the
+	// project-owned x-agentrunner- prefix to avoid Envoy's reserved
+	// x-envoy-* header namespace (Envoy owns and may strip/rewrite those).
+	ReasonHeader = "x-agentrunner-egress-reason"
 	// MetadataNamespace is the dynamic-metadata namespace for identity.
 	MetadataNamespace = "egress"
 )
