@@ -25,6 +25,7 @@ import (
 
 	"github.com/wrossmorrow/envoy-extproc-sdk-go"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 )
 
@@ -36,6 +37,22 @@ const (
 	// project-owned x-agentrunner- prefix to avoid Envoy's reserved
 	// x-envoy-* header namespace (Envoy owns and may strip/rewrite those).
 	ReasonHeader = "x-agentrunner-egress-reason"
+	// HostHeader carries the normalized denied host (decision.Host) on
+	// denials. Set only when the host is non-empty and normalizes cleanly
+	// via policy.NormalizeHost: on EGRESS_HOST_INVALID the decision's host
+	// is the raw un-normalized input, so the header is omitted there.
+	HostHeader = "x-agentrunner-egress-host"
+	// EscalationHeader carries the escalation / denied CR ref
+	// (namespace/name, ResolveResponse.escalation_ref) on denials whose
+	// escalation was recorded. Set only when an escalation ref exists:
+	// never on plain (non-escalated) denials, hold-skip paths, or Resolve
+	// errors.
+	EscalationHeader = "x-agentrunner-egress-escalation"
+	// GuidanceHeader carries the single-line guidance string
+	// (decision.Guidance), so `curl -v` shows the exact next action
+	// (retry with backoff vs. post an /egress-request vs. terminal
+	// denial) even when the body is discarded.
+	GuidanceHeader = "x-agentrunner-egress-guidance"
 	// MetadataNamespace is the dynamic-metadata namespace for identity.
 	MetadataNamespace = "egress"
 )
@@ -225,13 +242,37 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 			slog.String("reason", decision.Reason),
 			slog.String("caller_namespace", caller.Namespace),
 			slog.String("caller_service_account", caller.ServiceAccount))
-		return ctx.CancelRequest(403,
-			map[string]extproc.HeaderValue{
-				ReasonHeader: {Value: decision.Reason},
-			},
-			decision.DenyBody())
+		headers := map[string]extproc.HeaderValue{
+			ReasonHeader:   {Value: decision.Reason},
+			GuidanceHeader: {Value: sanitizeHeaderValue(decision.Guidance)},
+		}
+		// Host header only for a cleanly normalized host: on
+		// EGRESS_HOST_INVALID the decision's host is the raw input, so
+		// the header is omitted (see HostHeader doc).
+		if h, ok := policy.NormalizeHost(decision.Host); ok && h != "" {
+			headers[HostHeader] = extproc.HeaderValue{Value: sanitizeHeaderValue(h)}
+		}
+		// Escalation header only when the hold path recorded an
+		// escalation ref (plain denials, hold-skip, and Resolve errors
+		// leave it empty).
+		if decision.EscalationRef != "" {
+			headers[EscalationHeader] = extproc.HeaderValue{Value: sanitizeHeaderValue(decision.EscalationRef)}
+		}
+		return ctx.CancelRequest(403, headers, decision.DenyBody())
 	}
 	return ctx.ContinueRequest()
+}
+
+// sanitizeHeaderValue strips CR and LF so a header value can never carry
+// embedded newlines (header injection / response splitting). Guidance can
+// be proctor pass-through (resp.GetGuidance() over plaintext gRPC —
+// untrusted input per the SECURITY DEBT note in escalation.go), so it must
+// always pass through this sanitizer; the body is not sanitized.
+func sanitizeHeaderValue(v string) string {
+	if !strings.ContainsAny(v, "\r\n") {
+		return v
+	}
+	return strings.NewReplacer("\r", "", "\n", "").Replace(v)
 }
 
 // ProcessResponseHeaders is a no-op continue; response phases are NONE in

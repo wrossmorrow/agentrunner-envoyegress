@@ -229,6 +229,30 @@ token. Current set (defined in `internal/policy`, extended by
 New reason codes are **additive**: existing codes are never redefined or
 removed, so a grep for a known token stays stable as codes are added.
 
+### Denial headers
+
+Every 403 also carries a compact header suite under the project-owned
+`x-agentrunner-` prefix (defined in `internal/proctorsrv`, pinned by
+`TestReasonHeaderWireContract`), so denial state is inspectable via
+`curl -v` even when the body is discarded:
+
+| Header | Value | Omit rule |
+| --- | --- | --- |
+| `x-agentrunner-egress-reason` | the reason code (same token as the body) | never — present on every 403 |
+| `x-agentrunner-egress-host` | the normalized denied host | omitted when the host is empty or does not normalize cleanly (on `EGRESS_HOST_INVALID` the body's host is the raw un-normalized input, so it is not published as a header) |
+| `x-agentrunner-egress-escalation` | the escalation / denied CR ref (`namespace/name`, `ResolveResponse.escalation_ref`) | omitted unless the escalation was recorded — never on plain (non-escalated) denials, hold-skip paths, or Resolve errors |
+| `x-agentrunner-egress-guidance` | the single-line guidance string (`decision.Guidance`) | never — present on every 403 |
+
+Header values are sanitized: CR/LF are stripped (the guidance can be
+proctor pass-through over plaintext gRPC — untrusted input). The `DenyBody()`
+body is **not** sanitized; it keeps emitting the full text unchanged.
+
+The escalation ref is a structured field on `proctor.Decision`
+(`Decision.EscalationRef`); it deliberately stays out of `policy.Decision`
+and `DenyBody()` — the ref rides the header only. The ref may also appear
+in guidance prose (the escalation template embeds it), but clients must
+read the header, never parse prose.
+
 ### Escalation variant
 
 When the request was held and escalated (see [Escalation protocol](#escalation-protocol-cant-decide))
@@ -255,6 +279,13 @@ the client-visible payload, not the decision:
 - `x-agentrunner-egress-reason` survives only on some clients.
 - Envoy's `ext_proc` `ImmediateResponse` cannot set custom HTTP/1.1 status
   reason phrases, so the reason code cannot ride the status line.
+
+The mitigation for the body loss is the denial header suite (see
+[Denial headers](#denial-headers)): `curl -v` on a `CONNECT` denial shows
+the reason, host, escalation ref (when recorded), and the exact next action
+in the response headers, so the agent does not need the body or extra
+endpoints to distinguish "retry with backoff (escalation recorded)" from
+"post an `/egress-request`" from "terminal denial".
 
 Consequences for the contract above: the full `DenyBody()` body shape and the
 `x-agentrunner-egress-reason` header apply verbatim to plain-HTTP (non-CONNECT)

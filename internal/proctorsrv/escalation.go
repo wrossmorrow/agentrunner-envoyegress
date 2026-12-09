@@ -159,7 +159,8 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 //     through to the ordinary deny path below — an impersonated proctor is
 //     harmless while the channel is unauthenticated (#33).
 //   - deny answer ⇒ deny (same reason code) with the escalation guidance
-//     (back-off wording; DenyBody renders it unchanged).
+//     (back-off wording; DenyBody renders it unchanged) and the
+//     structured EscalationRef from ResolveResponse.escalation_ref.
 //   - unconfirmed hint (issue #57 recheck disagrees, e.g. informer lag) ⇒
 //     deny (same reason code) with the back-off fallback guidance: the
 //     proctor's Allowed=true guidance ("was approved; the request may
@@ -234,9 +235,15 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 			Guidance: EscalationDenyGuidanceFallback,
 		}}
 	}
-	return proctor.Decision{Decision: policy.Decision{
-		Host:     dec.Host,
-		Reason:   dec.Reason,
-		Guidance: escalationGuidance(resp),
-	}}
+	return proctor.Decision{
+		Decision: policy.Decision{
+			Host:     dec.Host,
+			Reason:   dec.Reason,
+			Guidance: escalationGuidance(resp),
+		},
+		// Structured escalation ref for the
+		// x-agentrunner-egress-escalation header (never parsed out of
+		// the guidance prose).
+		EscalationRef: resp.GetEscalationRef(),
+	}
 }
