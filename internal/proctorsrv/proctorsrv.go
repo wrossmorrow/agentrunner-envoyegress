@@ -111,9 +111,12 @@ type EgressProcessor struct {
 type Option func(*EgressProcessor)
 
 // WithEscalation wires the escalation hold path: on
-// proctor.ReasonGrantRequired the processor holds the request up to hold
-// waiting on resolver.Resolve (docs/ARCHITECTURE.md "Escalation protocol").
-// A nil resolver or hold <= 0 disables the path (plain denials).
+// proctor.ReasonGrantRequired or proctor.ReasonGrantExpired the processor
+// holds the request up to hold waiting on resolver.Resolve
+// (docs/ARCHITECTURE.md "Escalation protocol"). The expired reason fires
+// too so a lapsed approved grant re-escalates (intake's lapsed-approved
+// reopen path re-commits a fresh pending CR; issue #73). A nil resolver or
+// hold <= 0 disables the path (plain denials).
 func WithEscalation(resolver EscalationResolver, hold time.Duration) Option {
 	return func(e *EgressProcessor) {
 		e.escalation = resolver
@@ -211,11 +214,12 @@ func (e *EgressProcessor) ProcessRequestHeaders(ctx *extproc.RequestContext, hea
 	})
 
 	// Escalation hold (denials only): a "can't decide" result (no static
-	// match, no covering grant) blocks up to the hold duration on the
-	// proctor's Resolve before answering. Allows never touch the resolver
+	// match, no covering grant, or a covering grant that has lapsed) blocks
+	// up to the hold duration on the proctor's Resolve before answering. Allows never touch the resolver
 	// (ARCHITECTURE: the latency cost is deliberate, don't optimize it
 	// away).
-	if !decision.Allowed && e.escalation != nil && e.hold > 0 && decision.Reason == proctor.ReasonGrantRequired {
+	if !decision.Allowed && e.escalation != nil && e.hold > 0 &&
+		(decision.Reason == proctor.ReasonGrantRequired || decision.Reason == proctor.ReasonGrantExpired) {
 		// The hold context is parented on context.Background(): the ext_proc
 		// SDK (v0.4.0) cannot surface stream cancellation to the processor
 		// (RequestContext carries no Go context; see escalation.go's package

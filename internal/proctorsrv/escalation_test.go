@@ -2,6 +2,7 @@ package proctorsrv
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"strings"
@@ -220,6 +221,199 @@ func TestEscalationDeadlineExceededKeepsEscalationGuidance(t *testing.T) {
 	}
 }
 
+func TestEscalationHoldFiresOnExpiredGrant(t *testing.T) {
+	// Issue #73: a lapsed approved grant (EGRESS_GRANT_EXPIRED) also holds
+	// and calls Resolve, so intake's lapsed-approved reopen path can
+	// re-commit a fresh pending escalation CR — otherwise the expired CR
+	// would wedge re-escalation for the tuple until manual deletion. The
+	// 403 keeps the EGRESS_GRANT_EXPIRED reason code, carries the recorded
+	// escalation ref, and the Resolve request reports the expired reason.
+	fake := &fakeResolver{resp: &egressv1.ResolveResponse{
+		Allowed:       false,
+		Reason:        proctor.ReasonGrantRequired,
+		EscalationRef: "esc-73",
+	}}
+	proc := NewEgressProcessor(expiredGrantDecider(t, "lapsed.example.org"),
+		NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+		WithEscalation(fake, 5*time.Second))
+
+	resp := runRequestHeaders(t, proc, hdr(":authority", "lapsed.example.org"))
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		t.Fatalf("expected 403, got %T", resp.Response)
+	}
+	body := string(imm.GetBody())
+	if !strings.Contains(body, "escalation recorded as esc-73") {
+		t.Errorf("body = %q, want it to carry the escalation reference", body)
+	}
+	hdrs := headerMap(imm)
+	if got := hdrs[ReasonHeader]; got != proctor.ReasonGrantExpired {
+		t.Errorf("%s = %q, want %q", ReasonHeader, got, proctor.ReasonGrantExpired)
+	}
+	if got := hdrs[EscalationHeader]; got != "esc-73" {
+		t.Errorf("%s = %q, want the escalation ref %q", EscalationHeader, got, "esc-73")
+	}
+	if fake.calls.Load() != 1 {
+		t.Fatalf("Resolve calls = %d, want 1", fake.calls.Load())
+	}
+	if fake.last.GetHost() != "lapsed.example.org" || fake.last.GetNamespace() != "agents" ||
+		fake.last.GetServiceAccount() != "agent-sa" || fake.last.GetReason() != proctor.ReasonGrantExpired {
+		t.Errorf("ResolveRequest = %+v, want the denied host + caller identity + the expired reason", fake.last)
+	}
+}
+
+func TestEscalationHoldSemanticsOnExpiredGrant(t *testing.T) {
+	// Issue #73: the hold semantics are unchanged for the expired reason:
+	// DeadlineExceeded keeps the escalation back-off fallback guidance
+	// (issue #71) with the reason code intact, and hold-slot exhaustion
+	// (issue #35) still skips the hold with the ordinary 403.
+	t.Run("deadline-exceeded-keeps-escalation-guidance", func(t *testing.T) {
+		fake := &fakeResolver{err: status.Error(codes.DeadlineExceeded, "context deadline exceeded")}
+		proc := NewEgressProcessor(expiredGrantDecider(t, "lapsed.example.org"),
+			NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(fake, 5*time.Second))
+
+		resp := runRequestHeaders(t, proc, hdr(":authority", "lapsed.example.org"))
+		imm := resp.GetImmediateResponse()
+		if imm == nil {
+			t.Fatal("deadline-exceeded must still deny, got continue")
+		}
+		if got := string(imm.GetBody()); !strings.Contains(got, EscalationDenyGuidanceFallback) {
+			t.Errorf("body = %q, want the escalation back-off fallback guidance", got)
+		}
+		hdrs := headerMap(imm)
+		if _, present := hdrs[EscalationHeader]; present {
+			t.Errorf("%s must be absent on Resolve errors (got %q)", EscalationHeader, hdrs[EscalationHeader])
+		}
+		if got := hdrs[ReasonHeader]; got != proctor.ReasonGrantExpired {
+			t.Errorf("%s = %q, want %q", ReasonHeader, got, proctor.ReasonGrantExpired)
+		}
+		if fake.calls.Load() != 1 {
+			t.Errorf("Resolve calls = %d, want 1", fake.calls.Load())
+		}
+	})
+
+	t.Run("exhausted-holds-skip-resolve", func(t *testing.T) {
+		// One hold slot, both requests target expired-grant hosts: the first
+		// parks on release (deterministic hold end), the second must skip
+		// the hold and answer with the ordinary EGRESS_GRANT_EXPIRED deny.
+		release := make(chan struct{})
+		fake := &fakeResolver{
+			resp:    &egressv1.ResolveResponse{Allowed: false}, // deny, no ref => fallback guidance
+			release: release,
+			entered: make(chan struct{}),
+		}
+		dec := expiredGrantDecider(t, "*.lapsed.example.org")
+		proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(),
+			WithEscalation(fake, 5*time.Second), WithMaxConcurrentHolds(1))
+		plain := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "bar.lapsed.example.org"})
+
+		stream1, done1 := startStream(t, proc, context.Background(), hdr(":authority", "foo.lapsed.example.org"))
+		select {
+		case <-fake.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("first escalation hold never started")
+		}
+
+		stream2, done2 := startStream(t, proc, context.Background(), hdr(":authority", "bar.lapsed.example.org"))
+		select {
+		case err := <-done2:
+			if err != nil {
+				t.Fatalf("second stream: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("exhausted hold must deny immediately, but the request queued")
+		}
+		got := string(stream2.sent[0].GetImmediateResponse().GetBody())
+		if got != plain.DenyBody() {
+			t.Errorf("exhausted-hold body = %q, want the ordinary deny body %q", got, plain.DenyBody())
+		}
+		if n := fake.calls.Load(); n != 1 {
+			t.Fatalf("Resolve calls = %d, want 1 (exhausted hold must not call Resolve)", n)
+		}
+
+		close(release)
+		select {
+		case err := <-done1:
+			if err != nil {
+				t.Fatalf("first stream: %v", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("first hold never completed")
+		}
+		if got := string(stream1.sent[0].GetImmediateResponse().GetBody()); !strings.Contains(got, EscalationDenyGuidanceFallback) {
+			t.Errorf("first-hold body = %q, want the escalation guidance", got)
+		}
+	})
+}
+
+func TestNonEscalatableDenialsNeverInvokeResolve(t *testing.T) {
+	// Issue #73 scope guard: widening the hold gate to the expired reason
+	// must NOT pull in other deny reasons. A scope-mismatched grant or a
+	// failing grant source still answers with the ordinary 403 and never
+	// touches the escalation RPC.
+	t.Run("scope-mismatch", func(t *testing.T) {
+		// A live grant scoped to a different {namespace, serviceAccount}
+		// yields EGRESS_GRANT_SCOPE_MISMATCH.
+		g, err := proctor.NewGrant(proctor.EgressGrant{
+			Hosts:          []string{"scoped.example.org"},
+			Namespace:      "other",
+			ServiceAccount: "other-sa",
+			ExpiresAt:      time.Now().Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatalf("NewGrant: %v", err)
+		}
+		dec := proctor.NewDecider(policy.NewPolicy(nil), proctor.GrantFunc(func() ([]proctor.EgressGrant, error) {
+			return []proctor.EgressGrant{g}, nil
+		}), nil)
+		if got := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "scoped.example.org"}); got.Reason != proctor.ReasonGrantScopeMismatch {
+			t.Fatalf("decision = %+v, want %q", got, proctor.ReasonGrantScopeMismatch)
+		}
+		fake := &fakeResolver{resp: &egressv1.ResolveResponse{Allowed: false}}
+		proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(fake, 5*time.Second))
+		if imm := runRequestHeaders(t, proc, hdr(":authority", "scoped.example.org")).GetImmediateResponse(); imm == nil {
+			t.Fatal("scope mismatch must deny")
+		}
+		if fake.calls.Load() != 0 {
+			t.Errorf("Resolve calls = %d, want 0: scope mismatch must not escalate", fake.calls.Load())
+		}
+	})
+
+	t.Run("grant-source-error", func(t *testing.T) {
+		dec := proctor.NewDecider(policy.NewPolicy(nil), proctor.GrantFunc(func() ([]proctor.EgressGrant, error) {
+			return nil, errors.New("informer outage")
+		}), nil)
+		if got := dec.Evaluate(proctor.Request{Namespace: "agents", ServiceAccount: "agent-sa", Host: "x.example.org"}); got.Reason != proctor.ReasonGrantSourceError {
+			t.Fatalf("decision = %+v, want %q", got, proctor.ReasonGrantSourceError)
+		}
+		fake := &fakeResolver{resp: &egressv1.ResolveResponse{Allowed: false}}
+		proc := NewEgressProcessor(dec, NewStaticCallerResolver("agents", "agent-sa"), discardLogger(), WithEscalation(fake, 5*time.Second))
+		if imm := runRequestHeaders(t, proc, hdr(":authority", "x.example.org")).GetImmediateResponse(); imm == nil {
+			t.Fatal("grant source error must deny")
+		}
+		if fake.calls.Load() != 0 {
+			t.Errorf("Resolve calls = %d, want 0: grant source error must not escalate", fake.calls.Load())
+		}
+	})
+}
+
+// expiredGrantDecider returns a Decider whose cache holds a single grant
+// covering hosts that expired an hour ago (issue #73 fixtures).
+func expiredGrantDecider(t *testing.T, hosts string) *proctor.Decider {
+	t.Helper()
+	g, err := proctor.NewGrant(proctor.EgressGrant{
+		Hosts:          []string{hosts},
+		Namespace:      "agents",
+		ServiceAccount: "agent-sa",
+		ExpiresAt:      time.Now().Add(-time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("NewGrant: %v", err)
+	}
+	return proctor.NewDecider(policy.NewPolicy([]string{"pypi.org"}),
+		proctor.GrantFunc(func() ([]proctor.EgressGrant, error) { return []proctor.EgressGrant{g}, nil }), nil)
+}
+
 func TestEscalationAllowRequiresCacheConfirmation(t *testing.T) {
 	// (c) Issue #57, half 1: the proctor's allowed:true answer is a HINT,
 	// not a verdict — the request continues (approve-during-hold e2e at the
@@ -358,7 +552,7 @@ func TestAllowsNeverInvokeEscalation(t *testing.T) {
 		t.Fatalf("grant allow should continue, got 403")
 	}
 	// Non-escalatable denials (invalid host / invalid request) also never
-	// hold: only EGRESS_GRANT_REQUIRED escalates.
+	// hold: only EGRESS_GRANT_REQUIRED and EGRESS_GRANT_EXPIRED escalate.
 	if resp := runRequestHeaders(t, proc, hdr(":authority", "not a host!")); resp.GetImmediateResponse() == nil {
 		t.Fatalf("invalid host should deny")
 	}

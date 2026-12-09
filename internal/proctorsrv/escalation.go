@@ -1,7 +1,9 @@
 // Escalation hold path: when the Decider reports EGRESS_GRANT_REQUIRED (no
-// static match, no covering grant), the decision point holds the request
-// briefly and asks the central proctor to Resolve the {host, namespace,
-// serviceAccount} tuple over gRPC (proto/egress/v1/egress.proto).
+// static match, no covering grant) or EGRESS_GRANT_EXPIRED (a covering grant
+// that has lapsed — the reopen path re-commits a fresh pending escalation,
+// issue #73), the decision point holds the request briefly and asks the
+// central proctor to Resolve the {host, namespace, serviceAccount} tuple
+// over gRPC (proto/egress/v1/egress.proto).
 //
 // Per docs/ARCHITECTURE.md ("Escalation protocol"):
 //   - the hold is a blocking wait on denials only; allows never touch the
