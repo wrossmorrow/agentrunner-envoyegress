@@ -992,6 +992,40 @@ func TestResolveApprovalWaitAbortsOnCallerCancel(t *testing.T) {
 	}
 }
 
+// Test 4b (issue #71): a caller deadline SHORTER than the approval window
+// clamps the wait — the deny + recorded reference answer lands well inside
+// the caller's deadline (wait ends deadline - delivery margin) instead of
+// the wait structurally outliving the hold and being abandoned.
+func TestResolveApprovalWaitClampsToCallerDeadline(t *testing.T) {
+	store := newFakeStore()
+	srv := waitServer(store, &fakeNotifier{}, 10*time.Second, 2*time.Millisecond)
+
+	const callerDeadline = 2500 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), callerDeadline)
+	defer cancel()
+	start := time.Now()
+	resp, err := srv.Resolve(ctx, resolveReq("pypi.org", "agents", "builder"))
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if resp.GetAllowed() {
+		t.Fatal("no approval within the clamped window must deny")
+	}
+	if resp.GetEscalationRef() == "" || !strings.Contains(resp.GetGuidance(), resp.GetEscalationRef()) {
+		t.Fatalf("resp = %+v, want deny + recorded reference", resp)
+	}
+	// Clamped wait = callerDeadline - approvalDeliveryMargin = 500ms: the
+	// answer must land inside the caller's deadline, not after the 10s
+	// window (and not by racing the deadline itself).
+	if elapsed >= callerDeadline {
+		t.Errorf("elapsed = %v, want the answer before the %v caller deadline", elapsed, callerDeadline)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("elapsed = %v, want the wait clamped to deadline-margin, not run out the 10s window", elapsed)
+	}
+}
+
 // Test 5: a denied tuple (#48 semantics) never waits: the deny answer
 // references the denial record immediately — no wait, no churn.
 func TestResolveDeniedTupleDoesNotWait(t *testing.T) {

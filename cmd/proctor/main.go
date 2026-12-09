@@ -113,7 +113,7 @@ func serve(args []string, logger *slog.Logger) error {
 	pendingTTL := fs.Duration("pending-ttl", intake.DefaultPendingTTL, "expiry-bounded TTL stamped on pending escalation CRs so unanswered escalations lapse (must be positive and <= 168h)")
 	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
 	resolveConcurrency := fs.Int("resolve-concurrency", intake.DefaultMaxConcurrentResolves, "max in-flight escalation Resolve calls committing CRs; over-cap calls queue and are denied without a recorded escalation when their context is done (bounds proctor-side footprint under cross-host storms)")
-	approvalWait := fs.Duration("approval-wait", intake.DefaultApprovalWait, "how long Resolve watches a committed pending escalation for the pending->approved transition before answering deny (approve-during-hold, issue #57); the allow answer is a hint the decision point re-validates locally; keep below the decision-point hold duration; 0 disables the wait")
+	approvalWait := fs.Duration("approval-wait", intake.DefaultApprovalWait, "how long Resolve watches a committed pending escalation for the pending->approved transition before answering deny (approve-during-hold, issue #57); the allow answer is a hint the decision point re-validates locally; the wait is clamped to the caller's remaining hold deadline minus a delivery margin (issue #71); 0 disables the wait")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

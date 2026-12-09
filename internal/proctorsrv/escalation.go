@@ -10,10 +10,13 @@
 //     (deploy/envoy/proctor-bootstrap.yaml pins grpc_service.timeout and
 //     message_timeout above the default 30s hold), else the hold degrades
 //     into a 504 instead of a clean 403;
-//   - fail-open shipping: any escalation-call failure (proctor down, hold
-//     timeout, non-OK) falls through to the ordinary structured 403 — an
-//     escalation failure must never change the deny or the fail-closed
-//     posture.
+//   - fail-open shipping: any escalation-call failure (proctor down,
+//     non-OK) falls through to the ordinary structured 403 — an escalation
+//     failure must never change the deny or the fail-closed posture. A
+//     DeadlineExceeded from Resolve is the exception (issue #71): the hold
+//     window elapsed after a possible commit, so the deny keeps the
+//     escalation back-off guidance instead of degrading to the plain
+//     /egress-request text.
 //
 // Concurrency bound (issue #35): holds are bounded by a small semaphore
 // (DefaultMaxConcurrentHolds slots). When every slot is in flight the hold
@@ -60,7 +63,9 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
@@ -147,9 +152,13 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 //   - no free hold slot (concurrency bound, issue #35) ⇒ return dec
 //     unchanged without calling Resolve: the ordinary structured 403 answers
 //     immediately (the hold is best-effort; fail-open shipping preserved).
-//   - Resolve error, non-OK, parent or hold deadline exceeded (e.g. stream
-//     cancellation once a stream context is plumbed through parent — see
-//     the package note on the SDK limitation) ⇒ return dec unchanged
+//   - DeadlineExceeded from Resolve (issue #71): the hold window elapsed
+//     after a possible commit, so answer deny (same reason code) with the
+//     back-off fallback guidance — no EscalationRef is fabricated (the
+//     header stays omitted per the x-agentrunner-egress-escalation
+//     contract).
+//   - other Resolve error / non-OK (e.g. proctor down, parent cancellation
+//     — see the package note on the SDK limitation) ⇒ return dec unchanged
 //     (fail-open shipping: the ordinary structured 403 — an escalation
 //     failure must never change the deny or the fail-closed posture).
 //   - allowed answer ⇒ HINT, not verdict (issue #57): re-run the Decider
@@ -193,6 +202,24 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 		DecisionPointId: e.decisionPointID,
 	})
 	if err != nil {
+		if status.Code(err) == codes.DeadlineExceeded {
+			// Issue #71: the hold window elapsed after a possible commit —
+			// the escalation is likely recorded — so keep the escalation
+			// semantics: deny (same reason code) with the back-off fallback
+			// guidance instead of degrading to the plain /egress-request
+			// text. Never fabricate an EscalationRef: the
+			// x-agentrunner-egress-escalation header stays omitted on
+			// Resolve errors.
+			e.logger.Warn("escalation hold window elapsed; denying with escalation guidance",
+				slog.String("host", dec.Host),
+				slog.String("reason", dec.Reason),
+				slog.String("error", err.Error()))
+			return proctor.Decision{Decision: policy.Decision{
+				Host:     dec.Host,
+				Reason:   dec.Reason,
+				Guidance: EscalationDenyGuidanceFallback,
+			}}
+		}
 		// Fail-open shipping: never change the deny on an escalation
 		// failure; log and fall through to the ordinary 403.
 		e.logger.Warn("escalation call failed; ordinary deny (fail-open shipping)",
