@@ -42,7 +42,11 @@ system, not a binary.
 > port, no sidecar-audience flag), `deploy/decision-point.yaml` is the reference
 > sidecar shape, RBAC splits the decision-point (read-only) from the grant
 > writer (proctor), and the Envoy bootstrap targets the local decision-point
-> sidecar on 8443 — one contract: ext_proc/escalation port **8443**, no
+> sidecar over its pod-private Unix domain socket (EGR-07b, issue #78: the
+> bootstrap cluster is a `pipe:` endpoint at
+> `/var/run/decision-point/extproc.sock` on a pod-private emptyDir — no TCP
+> ext_proc listener) — one contract: escalation port **8443**, ext_proc on the
+> pod-private UDS, no
 > `--audience` flag, `/healthz` served by both binaries (decision-point on
 > `:8080`; proctor on its `:8443` debug listener).
 
@@ -370,7 +374,13 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 1. **Envoy bootstrap ConfigMap**: the explicit forward-proxy listener/
    filter-chain template — `HTTP_PROXY`/`HTTPS_PROXY` at
    `http://127.0.0.1:10000`, `CONNECT` + `dynamic_forward_proxy`, and the
-   ext_proc filter pointing at the decision-point address. The CONNECT route
+   ext_proc filter pointing at the decision-point cluster, whose endpoint is
+   a **`pipe:` address** (`/var/run/decision-point/extproc.sock`, issue #78)
+   — the decision-point serves ext_proc on a pod-private Unix domain socket,
+   so no TCP loopback ext_proc listener exists for the same-pod agent to
+   reach (residual limitation: loopback scraping of the remaining loopback
+   listeners — metrics `:9090`, proxy `:10000` — is mitigated by their
+   loopback binds, not eliminated). The CONNECT route
    must hop through the `tls_inspect`/`sni_ext_proc` internal-listener SNI
    re-check (enabled by the `envoy.bootstrap.internal_listener` bootstrap
    extension) rather than dialing the upstream directly (issue #76). There
@@ -386,13 +396,24 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
    native sidecars), with **decision-point first** — but ordering alone does
    not wait for the ext_proc listener: for a sidecar, kubelet waits only on
    the previous sidecar's **startupProbe** (readiness probes don't gate
-   ordering), and the binary binds `/healthz` before the ext_proc gRPC
-   listener. So the render must give decision-point a **startupProbe on the
-   ext_proc port (8443)** — a `tcpSocket` probe is fine here (unlike the
-   envoy loopback rule below), because decision-point binds the pod IP, not
-   loopback only — which gates envoy's start on the actual gRPC bind and
-   closes the cold-start availability gap (the gap is fail-closed either
-   way: ext_proc refused → `failure_mode_allow: false` → 403/503). Both
+   ordering). In UDS mode (issue #78) the binary binds the ext_proc Unix
+   socket **before** `/healthz`, so the render must give decision-point an
+   **`httpGet /healthz` startupProbe on `:8080`** — a green `/healthz`
+   implies the socket is already bound, which gates envoy's start on the
+   actual ext_proc listener with no TCP ext_proc port to dial (the gap is
+   fail-closed either
+   way: ext_proc refused → `failure_mode_allow: false` → 403/503). The socket
+   lives on a **pod-private `emptyDir`** (`decision-point-extproc`, socket
+   dir `/var/run/decision-point`), mounted **only** into decision-point
+   (writable — `readOnlyRootFilesystem: true` blocks a filesystem path) and
+   envoy (read is enough: connecting to a UDS needs write permission on the
+   socket file, not the directory), **never** into the runner/agent
+   container; the socket keeps the binary's `0666` default mode (EGR-07b.1)
+   so envoy (uid 101) reaches it without a pod `fsGroup`. TCP fallback note:
+   the binary still serves ext_proc on TCP when `--extproc-unix-socket` is
+   unset (that fallback is covered by the EGR-07b.1 cmd/decision-point
+   tests), but both shipped manifests always pass the flag — the deployed
+   topology has no TCP ext_proc listener. Both
    sidecars ship a hardened `securityContext` (`runAsNonRoot: true`,
    `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`,
    `drop: ["ALL"]`, and a fixed non-root uid/gid — envoy: 101, matching the
@@ -401,7 +422,8 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
    `127.0.0.1:10000`. The decision-point container carries the image
    and args for the proctor address (`--proctor-address`), the escalation
    hold (`--escalation-hold`, `--escalation-hold-limit`), the static
-   allowlist (`--allow`, repeatable; deny-all when empty), `--server-options`
+   allowlist (`--allow`, repeatable; deny-all when empty),
+   `--extproc-unix-socket` (the UDS path), `--server-options`
    and `--health-addr` — **there is no grant-sync flag surface**: grants
    arrive via the in-pod informer watch, not a flag. The grant-scope
    identity (`{namespace, serviceAccount}`) and provenance
@@ -417,10 +439,14 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
    `/usr/bin/bash -c "exec 3<>/dev/tcp/127.0.0.1/10000"` — **not** a
    `tcpSocket:` port probe: Envoy binds `127.0.0.1:10000` only, and a port
    probe dials the pod IP, which fails on GKE.
-3. **`decision-point-server-options` ConfigMap**: pins `extproc_port: 8443`
-   plus **all** SDK `ServerOptions` fields spelled out — the SDK replaces
+3. **`decision-point-server-options` ConfigMap**: **no `extproc_port`** —
+   ext_proc serves on the pod-private Unix domain socket, so the SDK TCP
+   listen-port field does not apply (UDS mode disables the SDK TCP path and
+   the binary ignores the field) — plus **all** remaining SDK `ServerOptions`
+   fields spelled out (`metrics_http_port` et al.) — the SDK replaces
    defaults wholesale, so every field must appear (see the mounted options
-   file in `deploy/decision-point.yaml`).
+   file in `deploy/decision-point.yaml`). The metrics listener binds
+   loopback only (the binary's `--metrics-bind-address` default).
 4. **Per-runner-namespace RBAC + token wiring**: a ServiceAccount with a
    read-only Role/RoleBinding on `egressgrants` (get/list/watch, mirroring
    `deploy/rbac.yaml`), with `automountServiceAccountToken: false` and the

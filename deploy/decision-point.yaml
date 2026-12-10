@@ -5,8 +5,10 @@
 # settled contract is reviewable and greppable: the native-sidecar pod shape
 # (decision-point + envoy as initContainers with restartPolicy: Always,
 # decision-point first), the decision-point image, --allow entries,
-# --health-addr, ext_proc on 8443 (the same port the Envoy bootstrap cluster
-# targets), the envoy loopback exec probe, the runner container's proxy env,
+# --health-addr, ext_proc on the pod-private Unix domain socket
+# /var/run/decision-point/extproc.sock (the same pipe path the Envoy
+# bootstrap cluster targets, issue #78), the envoy loopback exec probe, the
+# runner container's proxy env,
 # and no sidecar-audience flag. The decision point is the pod's own sidecar:
 # caller identity ({namespace, ServiceAccount} grant-scope key) comes from
 # the pod's own ServiceAccount (downward-API env EGRESS_NAMESPACE /
@@ -17,17 +19,31 @@
 #     initContainers with restartPolicy: Always, decision-point first. Kubelet
 #     orders init containers by startup, and for a sidecar it waits only on
 #     the previous sidecar's startupProbe (readiness probes don't gate
-#     ordering) — and /healthz binds before the ext_proc gRPC listener — so
-#     decision-point carries a startupProbe on the ext_proc port (8443) to
-#     ensure envoy only starts after :8443 is bound.
+#     ordering). In Unix-socket mode (EGR-07b, issue #78) the binary binds
+#     the ext_proc UDS listener BEFORE /healthz, so decision-point's
+#     startupProbe is an httpGet /healthz check on :8080 — a green /healthz
+#     implies the socket is already bound, which keeps it a valid cold-start
+#     ordering gate for envoy without any TCP ext_proc port.
 #   - Envoy probe: envoy's readiness/startup check must be an exec probe
 #     against the loopback listener (exec 3<>/dev/tcp/127.0.0.1/10000) —
 #     not a tcpSocket: port probe — because Envoy binds 127.0.0.1:10000
 #     only and a port probe dials the pod IP, which fails on GKE.
-#   - ext_proc listens on 8443, configured via the server-options file
-#     below (the SDK default port differs from the settled contract, so the
-#     options file pins extproc_port: 8443; ServerOptions replaces defaults
-#     wholesale, so every field must be spelled out).
+#   - ext_proc serves on a pod-private Unix domain socket, configured via
+#     --extproc-unix-socket below; the Envoy bootstrap cluster targets the
+#     same path via a pipe: address. The socket lives on the pod-private
+#     decision-point-extproc emptyDir, mounted only into decision-point
+#     (writable — readOnlyRootFilesystem: true blocks a filesystem path) and
+#     envoy (read is enough: connecting to a UDS needs write permission on
+#     the socket file, not on the directory), never into the runner
+#     container. Socket mode stays at the binary's 0666 default (EGR-07b.1)
+#     so envoy (uid 101) can reach it without a pod fsGroup; 0660 would
+#     require securityContext.fsGroup: 101. TCP fallback note: the binary
+#     still serves ext_proc on TCP when --extproc-unix-socket is unset
+#     (fallback covered by the EGR-07b.1 cmd/decision-point tests) — but
+#     both manifests always pass the flag, so the deployed topology has no
+#     TCP ext_proc listener; loopback scraping of the remaining loopback
+#     listeners (metrics :9090, proxy :10000) is mitigated by their loopback
+#     binds, not eliminated.
 #   - --namespace / --service-account: the grant-scope identity flags, fed
 #     from the downward-API env vars EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT
 #     (session B wired the grant scope key; the render populates them).
@@ -69,10 +85,13 @@ metadata:
     app.kubernetes.io/component: decision-point
 data:
   options.yaml: |
-    # ext_proc port pinned to the settled 8443 contract; remaining values
-    # mirror the SDK defaults (ServerOptions replaces defaults wholesale,
-    # so every field must be spelled out).
-    extproc_port: 8443
+    # ext_proc serves on the pod-private Unix domain socket
+    # (--extproc-unix-socket below, issue #78): there is no TCP listen port
+    # to pin, so no extproc_port is set (the field only configures the SDK
+    # TCP path, which UDS mode disables — the binary ignores it). The
+    # remaining values mirror the SDK defaults; ServerOptions replaces
+    # defaults wholesale, so every field must be spelled out. The metrics
+    # listener binds loopback only (--metrics-bind-address default).
     metrics_http_port: 9090
     max_concurrent_streams: 1000
     unready_propagation_delay_seconds: 5
@@ -101,8 +120,10 @@ spec:
   # Native sidecar shape (required, see docs/ARCHITECTURE.md render contract
   # item 2): both enforcement containers are initContainers with
   # restartPolicy: Always, decision-point first. Ordering alone does not wait
-  # for the ext_proc listener (only a startupProbe does, and /healthz binds
-  # before it), so decision-point's startupProbe sits on the ext_proc port.
+  # for the ext_proc listener (only a startupProbe does); in UDS mode the
+  # binary binds the socket before /healthz, so decision-point's startupProbe
+  # sits on /healthz (:8080) and still gates envoy's start on the ext_proc
+  # listener being up.
   initContainers:
     - name: decision-point
       image: ghcr.io/wrossmorrow/agentrunner-envoyegress-decision-point:0.0.0
@@ -113,6 +134,12 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
+        # ext_proc on the pod-private Unix domain socket (issue #78): the
+        # same path the Envoy bootstrap pipe: cluster targets. The socket
+        # dir is the decision-point-extproc emptyDir (writable here,
+        # read-only in envoy); mode stays at the binary's 0666 default so
+        # envoy (uid 101) can reach it without a pod fsGroup.
+        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
         # --namespace / --service-account: the {namespace, serviceAccount}
         # grant-scope identity flags — the render populates them (directly
@@ -120,9 +147,6 @@ spec:
         # env vars below). Empty identity denies every non-static host
         # (EGRESS_REQUEST_INVALID) and disables the grant watch.
       ports:
-        - name: grpc-extproc
-          containerPort: 8443
-          protocol: TCP
         - name: health
           containerPort: 8080
           protocol: TCP
@@ -167,13 +191,15 @@ spec:
           memory: 128Mi
       # Cold-start ordering gate for the native-sidecar pair: kubelet waits
       # on this startupProbe before starting envoy (readiness probes do not
-      # gate sidecar ordering), and /healthz binds before the ext_proc gRPC
-      # listener — so the probe must target the ext_proc port, not health.
-      # tcpSocket is safe here (unlike envoy's probe rule): decision-point
-      # binds 0.0.0.0:8443, so the kubelet's pod-IP dial reaches it.
+      # gate sidecar ordering). In UDS mode the binary binds the ext_proc
+      # socket BEFORE /healthz, so a green httpGet /healthz implies the
+      # socket is up — a valid gate with no TCP ext_proc port to dial. (The
+      # pre-UDS shape probed the ext_proc port instead; that port no longer
+      # exists.)
       startupProbe:
-        tcpSocket:
-          port: grpc-extproc
+        httpGet:
+          path: /healthz
+          port: health
         periodSeconds: 2
         failureThreshold: 15
       readinessProbe:
@@ -192,6 +218,13 @@ spec:
         - name: server-options
           mountPath: /etc/envoyegress
           readOnly: true
+        # Pod-private ext_proc socket dir (issue #78): decision-point writes
+        # the socket here (writable — required because
+        # readOnlyRootFilesystem: true blocks a filesystem path); envoy
+        # mounts the same volume read-only to reach it. Never mounted into
+        # the runner container.
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
         # The projected API credentials are mounted ONLY in decision-point
         # (the sole container that talks to the Kubernetes API); envoy and
         # the runner container get no ServiceAccount token at all
@@ -256,6 +289,12 @@ spec:
         - name: envoy-bootstrap
           mountPath: /etc/envoy
           readOnly: true
+        # Reach the decision-point ext_proc Unix socket (issue #78). Read is
+        # enough: connecting to a UDS requires write permission on the
+        # socket file (mode 0666), not on the directory.
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
+          readOnly: true
   # The runner container itself is agentrunner's (image omitted here); what
   # the render pins is its proxy env: loopback Envoy listener, both casings,
   # plus NO_PROXY/no_proxy (values cluster-specific, placeholder here).
@@ -280,10 +319,20 @@ spec:
     - name: server-options
       configMap:
         name: decision-point-server-options
+    # Pod-private ext_proc socket dir (issue #78): shared by decision-point
+    # (writable, creates the socket) and envoy (read-only client). Never
+    # mounted into the runner/agent container, so the same-pod agent has no
+    # filesystem path to the unauthenticated ext_proc surface. Residual
+    # limitation: loopback scraping of the remaining loopback listeners
+    # (metrics :9090, proxy :10000) is mitigated by their loopback binds,
+    # not eliminated.
+    - name: decision-point-extproc
+      emptyDir: {}
     # The render materializes the deploy/envoy/proctor-bootstrap.yaml
     # template (explicit forward proxy: HTTP_PROXY/HTTPS_PROXY at
     # 127.0.0.1:10000, CONNECT + dynamic_forward_proxy, ext_proc against the
-    # local decision-point on 8443 — no host policy, no baked SNI fallback
+    # local decision-point on its pod-private Unix socket — no host policy,
+    # no baked SNI fallback
     # list) per runner pod under this ConfigMap.
     - name: envoy-bootstrap
       configMap:

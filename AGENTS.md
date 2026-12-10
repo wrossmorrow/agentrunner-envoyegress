@@ -22,8 +22,11 @@ this file is the agent-facing operating summary.
   allows or denials.
 
 Naming: "proctor" always means the central component; the ext_proc binary is
-the "decision-point". Deploy contract (settled, issue #12): ext_proc /
-escalation port **8443**, no `--audience` flag (caller identity comes from
+the "decision-point". Deploy contract (settled, issue #12; ext_proc UDS
+variant issue #78): ext_proc serves on a pod-private Unix domain socket
+(`/var/run/decision-point/extproc.sock`, decision-point + envoy share the
+socket-dir emptyDir; escalation port stays **8443**), no `--audience` flag
+(caller identity comes from
 the pod's own ServiceAccount), RBAC in `deploy/rbac.yaml` splits
 enforcement (decision-point, read-only) from grant writer (proctor).
 

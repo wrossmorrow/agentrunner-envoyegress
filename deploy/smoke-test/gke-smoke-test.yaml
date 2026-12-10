@@ -2,10 +2,14 @@
 #
 # Sets up an isolated egress-smoke-test namespace with:
 #   - ServiceAccount + namespaced read-only Role/RoleBinding for decision-point
-#   - ConfigMap/decision-point-server-options (ext_proc on :8443)
+#   - ConfigMap/decision-point-server-options (ext_proc on the pod-private
+#     Unix domain socket; no TCP extproc_port — issue #78)
 #   - Pod/egress-smoke-test with two native sidecars (decision-point + envoy)
-#     and a minimal curl client container wired with HTTP_PROXY/HTTPS_PROXY ->
-#     http://127.0.0.1:10000 (the client holds zero k8s API credentials).
+#     sharing the decision-point-extproc emptyDir (decision-point writable,
+#     envoy read-only), and a minimal curl client container wired with
+#     HTTP_PROXY/HTTPS_PROXY ->
+#     http://127.0.0.1:10000 (the client holds zero k8s API credentials and
+#     never mounts the socket volume).
 #
 # Prerequisites:
 #   1. Central proctor deployed in agentrunner-egress (deploy/README.md) with
@@ -71,7 +75,11 @@ metadata:
     app.kubernetes.io/component: decision-point
 data:
   options.yaml: |
-    extproc_port: 8443
+    # No extproc_port: ext_proc serves on the pod-private Unix domain socket
+    # (--extproc-unix-socket below, issue #78), so the SDK TCP listen-port
+    # field does not apply; remaining fields mirror the SDK defaults
+    # (ServerOptions replaces defaults wholesale, so every field must be
+    # spelled out).
     metrics_http_port: 9090
     max_concurrent_streams: 1000
     unready_propagation_delay_seconds: 5
@@ -105,6 +113,11 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
+        # ext_proc on the pod-private Unix domain socket (issue #78): the
+        # same path the Envoy bootstrap pipe: cluster targets. Mode stays at
+        # the binary's 0666 default so envoy (uid 101) can reach it without
+        # a pod fsGroup.
+        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
         - --escalation-hold=15s
       env:
@@ -121,13 +134,13 @@ spec:
             fieldRef:
               fieldPath: metadata.name
       ports:
-        - name: grpc-extproc
-          containerPort: 8443
-          protocol: TCP
         - name: health
           containerPort: 8080
           protocol: TCP
       startupProbe:
+        # In UDS mode the binary binds the ext_proc socket BEFORE /healthz,
+        # so a green httpGet /healthz implies the socket is up: a valid
+        # cold-start ordering gate for envoy with no TCP ext_proc port.
         httpGet:
           path: /healthz
           port: health
@@ -164,6 +177,11 @@ spec:
         - name: server-options
           mountPath: /etc/envoyegress
           readOnly: true
+        # Pod-private ext_proc socket dir (writable here — required because
+        # readOnlyRootFilesystem: true); envoy mounts it read-only. Never
+        # mounted into the client container.
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
         - name: kube-api-token
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
           readOnly: true
@@ -204,6 +222,12 @@ spec:
         - name: envoy-bootstrap
           mountPath: /etc/envoy
           readOnly: true
+        # Reach the decision-point ext_proc Unix socket (issue #78); read is
+        # enough (connect() needs write permission on the socket file, not
+        # the directory).
+        - name: decision-point-extproc
+          mountPath: /var/run/decision-point
+          readOnly: true
   containers:
     - name: client
       image: curlimages/curl:8.12.1
@@ -240,6 +264,11 @@ spec:
     - name: server-options
       configMap:
         name: decision-point-server-options
+    # Pod-private ext_proc socket dir (issue #78): shared by decision-point
+    # (writable) and envoy (read-only) only — never mounted into the client
+    # container.
+    - name: decision-point-extproc
+      emptyDir: {}
     - name: envoy-bootstrap
       configMap:
         name: agentrunner-envoy-bootstrap
