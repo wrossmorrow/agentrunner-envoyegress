@@ -1097,7 +1097,9 @@ func requireExtProcInvariants(t *testing.T, label string, hcm *hcmv3.HttpConnect
 // host and is denied), and the `sni_ext_proc` internal listener (same HCM
 // shape as the outer chain, CONNECT route on dynamic_forward_proxy_cluster)
 // so decision-point policy-checks the real TLS SNI, not just the claimed
-// CONNECT :authority. The dns_cache_config must be identical (full proto
+// CONNECT :authority. A missing SNI expands Envoy's %REQUESTED_SERVER_NAME%
+// substitution to "-" and is denied as EGRESS_HOST_INVALID. The
+// dns_cache_config must be identical (full proto
 // equality, not just the name) between both dynamic_forward_proxy HTTP
 // filters and the cluster — same-name caches are shared and Envoy refuses
 // to load the config when their settings differ, and `envoy --mode
@@ -1189,6 +1191,12 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 	if len(tlsInspect.GetFilterChains()) != 1 {
 		t.Fatalf("tls_inspect must have exactly one filter chain (fail-closed: non-TLS payloads must match no chain and be closed), found %d", len(tlsInspect.GetFilterChains()))
 	}
+	// A default_filter_chain on listenerv3.Listener would make tls_inspect
+	// fail-open for non-TLS payloads (they would match the default chain
+	// instead of being closed) — pin its absence explicitly.
+	if tlsInspect.GetDefaultFilterChain() != nil {
+		t.Fatal("tls_inspect must not define default_filter_chain (fail-closed: non-TLS payloads must match no chain and be closed)")
+	}
 	chain := tlsInspect.GetFilterChains()[0]
 	if got := chain.GetFilterChainMatch().GetTransportProtocol(); got != "tls" {
 		t.Errorf("tls_inspect filter_chain_match.transport_protocol = %q, want \"tls\" (non-TLS payloads must not reach an upstream)", got)
@@ -1203,9 +1211,11 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 		t.Errorf("tls_inspect tcp_proxy cluster = %q, want sni_ext_proc_cluster", got)
 	}
 	// The tunneling hostname re-presents the sniffed SNI as the CONNECT
-	// :authority for the next hop. When the client sends no SNI the
-	// hostname is ":443": decision-point normalizes the empty host and
-	// denies (fail closed) — pin the exact spelling.
+	// :authority for the next hop. When the client sends no SNI, Envoy
+	// expands the unset %REQUESTED_SERVER_NAME% to "-" (not an empty
+	// string), so the hostname is "-:443": decision-point strips the port
+	// to "-" and denies it as EGRESS_HOST_INVALID (fail closed) — pin the
+	// exact spelling.
 	if got := tp.GetTunnelingConfig().GetHostname(); got != "%REQUESTED_SERVER_NAME%:443" {
 		t.Errorf("tls_inspect tcp_proxy tunneling_config.hostname = %q, want %%REQUESTED_SERVER_NAME%%:443", got)
 	}

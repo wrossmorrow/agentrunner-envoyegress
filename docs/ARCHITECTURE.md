@@ -97,7 +97,8 @@ system, not a binary.
     upstream dial. This defeats domain fronting (a `CONNECT` to an allowed
     host cannot smuggle a TLS session with a different SNI) and non-TLS
     smuggling (a tunnel that isn't TLS matches no filter chain and is
-    closed); a missing SNI checks the empty host and denies fail-closed.
+    closed); a missing SNI expands to "-" and is denied fail-closed
+    (EGRESS_HOST_INVALID).
     CONNECT target port scoping is subsumed by this re-check — the tunnel
     destination is rewritten to `<SNI>:443`.
   - Upstreams go through `dynamic_forward_proxy`: Envoy resolves the checked

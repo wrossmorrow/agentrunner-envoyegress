@@ -27,8 +27,10 @@
 # chain re-runs the full policy against the real SNI before any upstream
 # dial. Fail-closed corners: non-TLS payloads (SSH/C2 tunnels) match no
 # chain in `tls_inspect` and the connection is closed; a missing/empty SNI
-# makes the tunneling hostname ":443", which decision-point normalizes to
-# an empty host and denies. Because the tunnel destination is rewritten to
+# makes %REQUESTED_SERVER_NAME% expand to "-" (Envoy's unset-substitution),
+# so the tunneling hostname becomes "-:443" — decision-point strips the
+# port to "-" and policy.NormalizeHost rejects it as EGRESS_HOST_INVALID
+# (fail closed). Because the tunnel destination is rewritten to
 # <SNI>:443 and non-TLS tunnels close, the CONNECT target port is
 # effectively unused — CONNECT port scoping is subsumed by this SNI
 # re-check (and connect_matcher cannot match on port anyway).
@@ -126,7 +128,7 @@ data:
         # (issue #76): each endpoint is an envoy_internal_address naming the
         # target internal listener, so no socket is involved and nothing
         # leaves the process. Requires the envoy.bootstrap.internal_listener
-        # bootstrap extension below.
+        # bootstrap extension above (top-level, before static_resources).
         - name: tls_inspect_cluster
           type: STATIC
           connect_timeout: 1s
@@ -298,9 +300,11 @@ data:
                     # The tunneling hostname re-presents the sniffed SNI as
                     # the CONNECT :authority for the next hop. FAIL-CLOSED:
                     # when the client sends no SNI, %REQUESTED_SERVER_NAME%
-                    # is empty, the hostname becomes ":443", decision-point
-                    # normalizes the empty host and denies — do not add a
-                    # fallback hostname here.
+                    # expands to "-" (Envoy's unset-substitution, not an
+                    # empty string), the hostname becomes "-:443",
+                    # decision-point strips the port to "-" and denies it as
+                    # EGRESS_HOST_INVALID — do not add a fallback hostname
+                    # here.
                     tunneling_config:
                       hostname: "%REQUESTED_SERVER_NAME%:443"
         # Internal listener: SNI ext_proc re-check (issue #76). The tcp_proxy
@@ -311,8 +315,8 @@ data:
         # stay > the ~30s escalation hold), then dynamic_forward_proxy, then
         # router — so only a policy-cleared SNI ever reaches an upstream.
         # Zero TLS MITM, zero Go changes: decision-point already derives
-        # the host from :authority (stripPort), and an empty/missing SNI
-        # normalizes to an empty host and is denied.
+        # the host from :authority (stripPort), and a missing SNI expands
+        # to "-", which is rejected as EGRESS_HOST_INVALID (fail closed).
         - name: sni_ext_proc
           internal_listener: {}
           filter_chains:
