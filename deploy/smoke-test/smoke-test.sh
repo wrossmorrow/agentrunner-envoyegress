@@ -134,6 +134,7 @@ echo "==> Checking non-TLS payload tunneled over an allowed CONNECT is closed"
 # /dev/tcp is already the startupProbe idiom).
 # shellcheck disable=SC2016 # single quotes: the script runs in the remote container
 if ! kctl -n egress-smoke-test exec pod/egress-smoke-test -c envoy -- /usr/bin/bash -c '
+  set -o pipefail
   exec 3<>/dev/tcp/127.0.0.1/10000 || exit 1
   printf "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n" >&3 || exit 1
   # Drain the CONNECT response headers through the blank terminating line.
@@ -146,7 +147,7 @@ if ! kctl -n egress-smoke-test exec pod/egress-smoke-test -c envoy -- /usr/bin/b
   [[ "${status}" == *"200"* ]] || exit 1
   printf "SSH-2.0-egress-smoke\r\n" >&3 || true
   # tls_inspect must close the tunnel with zero payload bytes delivered.
-  payload_bytes="$(timeout 30 cat <&3 | wc -c)"
+  payload_bytes="$(timeout 30 cat <&3 | wc -c)" || exit 1
   [ "${payload_bytes}" -eq 0 ] || exit 1
 '; then
   echo "error: non-TLS CONNECT tunnel was not closed by the proxy (fail-closed expected)" >&2
