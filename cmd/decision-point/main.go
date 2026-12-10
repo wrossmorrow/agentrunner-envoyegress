@@ -107,6 +107,13 @@ func run(args []string) error {
 	*serviceAccount = flagOrEnv(*serviceAccount, "EGRESS_SERVICE_ACCOUNT")
 	udsPath := flagOrEnv(*extprocUnixSocket, extprocUnixSocketEnv)
 
+	// An explicitly empty --metrics-bind-address would JoinHostPort to
+	// ":port" (all interfaces) — the exact exposure the loopback default
+	// exists to shrink — so reject it in UDS mode instead of binding wide.
+	if udsPath != "" && *metricsBindAddress == "" {
+		return errors.New("--metrics-bind-address must not be empty (would bind all interfaces); use 127.0.0.1 for loopback")
+	}
+
 	socketMode, err := parseSocketMode(*unixSocketMode)
 	if err != nil {
 		return err
@@ -259,21 +266,28 @@ func serveExtProcUnix(ctx context.Context, ln net.Listener, opts *extproc.Server
 	registry := prometheus.NewRegistry()
 	metrics := extproc.NewEmptyMetrics().Register(registry)
 
-	// A dedicated mux (not http.DefaultServeMux) so this can run more than
-	// once per process without a duplicate-route panic.
-	metricsMux := http.NewServeMux()
-	metricsMux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
-	metricsServer := &http.Server{Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
-	metricsLis, err := net.Listen("tcp", metricsAddr)
-	if err != nil {
-		return fmt.Errorf("failed to bind metrics listener %q: %w", metricsAddr, err)
+	// The metrics listener is best-effort, mirroring the SDK's TCP path
+	// (extproc.Serve logs a metrics ListenAndServe failure and keeps
+	// serving): an in-use or occupied metrics port must not take down the
+	// ext_proc/enforcement surface with it.
+	var metricsServer *http.Server
+	metricsLis, metricsErr := net.Listen("tcp", metricsAddr)
+	if metricsErr != nil {
+		logger.Error("failed to bind metrics listener; serving ext_proc without metrics",
+			"addr", metricsAddr, "error", metricsErr.Error())
+	} else {
+		// A dedicated mux (not http.DefaultServeMux) so this can run more
+		// than once per process without a duplicate-route panic.
+		metricsMux := http.NewServeMux()
+		metricsMux.Handle("/metrics", promhttp.HandlerFor(registry, promhttp.HandlerOpts{EnableOpenMetrics: true}))
+		metricsServer = &http.Server{Handler: metricsMux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			logger.Info("Started metrics HTTP server", "addr", metricsLis.Addr().String())
+			if err := metricsServer.Serve(metricsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("Failed to start metrics HTTP server", "error", err.Error())
+			}
+		}()
 	}
-	go func() {
-		logger.Info("Started metrics HTTP server", "addr", metricsLis.Addr().String())
-		if err := metricsServer.Serve(metricsLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("Failed to start metrics HTTP server", "error", err.Error())
-		}
-	}()
 
 	grpcSrv := grpc.NewServer(grpc.MaxConcurrentStreams(opts.MaxConcurrentStreams))
 	extprocSrv, err := extproc.NewGenericExtProcServer(processor, metrics, logger)
@@ -325,10 +339,12 @@ func serveExtProcUnix(ctx context.Context, ln net.Listener, opts *extproc.Server
 			<-stopped
 		}
 
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := metricsServer.Shutdown(shutdownCtx); err != nil {
-			logger.Error("metrics HTTP server shutdown error", "error", err.Error())
+		if metricsServer != nil {
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := metricsServer.Shutdown(shutdownCtx); err != nil {
+				logger.Error("metrics HTTP server shutdown error", "error", err.Error())
+			}
 		}
 
 		if err := extprocSrv.Close(opts.TerminationGracePeriodSeconds); err != nil {

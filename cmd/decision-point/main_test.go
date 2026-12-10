@@ -338,6 +338,54 @@ func TestUDSExtProcTCPIsolation(t *testing.T) {
 	}
 }
 
+// TestUDSMetricsBindFailureNonFatal: when the metrics port is already
+// occupied (bind failure), serveExtProcUnix logs the failure and keeps
+// serving ext_proc on the Unix socket instead of exiting — mirroring the
+// SDK TCP path where a metrics listener failure is non-fatal.
+func TestUDSMetricsBindFailureNonFatal(t *testing.T) {
+	unixSocketsSupported(t)
+	// Occupy the metrics port so the serveExtProcUnix bind fails.
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy metrics port: %v", err)
+	}
+	defer func() { _ = blocker.Close() }()
+	metricsAddr := blocker.Addr().String()
+
+	socketPath := testSocketPath(t)
+	opts := extproc.NewDefaultServerOptions()
+	opts.UnreadyPropagationDelaySeconds = 0
+	opts.TerminationGracePeriodSeconds = 1
+	// startServeExtProcUnix fails the test if serveExtProcUnix returns an
+	// error and asserts a clean shutdown at test end — i.e. the failed
+	// metrics bind must not have killed the server.
+	startServeExtProcUnix(t, socketPath, opts, metricsAddr)
+
+	// ext_proc is still serving over the Unix socket.
+	conn := dialUDS(t, socketPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := extprocv3.NewExternalProcessorClient(conn).Process(ctx); err != nil {
+		t.Fatalf("ext_proc stream over UDS after metrics bind failure: %v", err)
+	}
+}
+
+// TestRunRejectsEmptyMetricsBindAddress: an explicit empty
+// --metrics-bind-address would JoinHostPort to ":port" (all interfaces) —
+// the exposure the loopback default exists to shrink — so run() rejects it
+// in UDS mode instead of binding wide.
+func TestRunRejectsEmptyMetricsBindAddress(t *testing.T) {
+	unixSocketsSupported(t)
+	err := run([]string{
+		"--extproc-unix-socket=" + testSocketPath(t),
+		"--metrics-bind-address=",
+		"--health-addr=127.0.0.1:0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--metrics-bind-address") {
+		t.Fatalf("run() with empty --metrics-bind-address = %v, want rejection error", err)
+	}
+}
+
 // ---- Subprocess integration tests ---------------------------------------
 //
 // These drive the full run() startup path (flags → listener bind → serve)
