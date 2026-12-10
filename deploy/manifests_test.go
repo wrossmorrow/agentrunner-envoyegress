@@ -29,12 +29,16 @@
 //     TokenReview create (caller identity comes from the pod's own
 //     ServiceAccount),
 //   - the Envoy bootstrap is the explicit forward-proxy topology from
-//     issue #40 (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy):
-//     parsed offline into bootstrapv3.Bootstrap with protojson so `just
-//     check` catches Envoy proto typos without docker, with filter order,
-//     route matchers, and the dns_cache_config shared (full proto equality)
-//     between the dynamic_forward_proxy HTTP filter and its cluster —
-//     `envoy --mode validate` does not catch a cache-config mismatch),
+//     issue #40 with the internal-listener SNI re-check from issue #76
+//     (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy; the outer
+//     CONNECT route hops through the tls_inspect internal listener so
+//     decision-point policy-checks the real TLS SNI, not just the claimed
+//     CONNECT :authority): parsed offline into bootstrapv3.Bootstrap with
+//     protojson so `just check` catches Envoy proto typos without docker,
+//     with filter order, route matchers, and the dns_cache_config shared
+//     (full proto equality) between the dynamic_forward_proxy HTTP filters
+//     and their cluster — `envoy --mode validate` does not catch a
+//     cache-config mismatch),
 //   - the NetworkPolicy admits 8443 ingress to the central proctor (its
 //     escalation gRPC surface, deny-only until mTLS) and restricts egress to
 //     DNS + the Kubernetes API
@@ -64,16 +68,24 @@ package deploy
 import (
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	dfpcluster "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/dynamic_forward_proxy/v3"
 	dfpfilter "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_forward_proxy/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
-	// Blank imports: register the router/listener/tcp_proxy protos so
-	// protojson can resolve their @type URLs inside the bootstrap (the
-	// named imports above already register the ones they import).
+	// Named import: the contract test asserts on the internal-listener
+	// bootstrap extension typed_config (issue #76); it also registers the
+	// proto so protojson resolves its @type URL.
+	internallistenerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/bootstrap/internal_listener/v3"
+	// Blank import: register the router proto so protojson can resolve its
+	// @type URL inside the bootstrap.
 	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
+	// Named imports: the contract test asserts on the listener filter and
+	// the tunneling tcp_proxy config directly (issue #76 SNI re-check).
+	// (The router proto stays registered transitively via the named
+	// imports above.)
+	tlsinspectv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	hcmv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
-	_ "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
+	tcpproxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/tcp_proxy/v3"
 	upstreamhttpv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -995,47 +1007,44 @@ func clusterByName(t *testing.T, bs *bootstrapv3.Bootstrap, name string) *cluste
 	return nil
 }
 
-// TestEnvoyBootstrapForwardProxyContract pins the explicit forward-proxy
-// topology from issue #40: one HttpConnectionManager chain (no
-// tls_inspector/SNI server_names passthrough, no ORIGINAL_DST), CONNECT
-// enabled, ext_proc ordered strictly before dynamic_forward_proxy with
-// router terminal, both routes targeting dynamic_forward_proxy_cluster
-// (connect_matcher first for HTTPS tunnels), and the dns_cache_config
-// identical (full proto equality, not just the name) between the
-// dynamic_forward_proxy HTTP filter and its cluster — same-name caches are
-// shared and Envoy refuses to load the config when their settings differ,
-// and `envoy --mode validate` does not catch it.
-func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
-	bs := loadBootstrap(t)
-
-	// Listener: exactly one, one filter chain (the SNI chain is gone),
-	// whose only network filter is the HTTP connection manager.
-	listeners := bs.StaticResources.Listeners
-	if len(listeners) != 1 {
-		t.Fatalf("bootstrap must define exactly one listener, found %d", len(listeners))
+// requireSingleHCM asserts a listener has exactly one filter chain whose
+// only network filter is the HttpConnectionManager, and returns the decoded
+// HCM.
+func requireSingleHCM(t *testing.T, label string, l *listenerv3.Listener) *hcmv3.HttpConnectionManager {
+	t.Helper()
+	if len(l.GetFilterChains()) != 1 {
+		t.Fatalf("%s: must have exactly one filter chain, found %d", label, len(l.GetFilterChains()))
 	}
-	l := listeners[0]
-	if len(l.ListenerFilters) != 0 {
-		t.Error("bootstrap must not carry listener filters (tls_inspector was removed with the SNI passthrough chain)")
-	}
-	if len(l.FilterChains) != 1 {
-		t.Fatalf("bootstrap listener must have exactly one filter chain, found %d", len(l.FilterChains))
-	}
-	chain := l.FilterChains[0]
-	if len(chain.Filters) != 1 || chain.Filters[0].GetName() != "envoy.filters.network.http_connection_manager" {
-		t.Fatal("the single filter chain must contain exactly one HTTP connection manager")
+	filters := l.GetFilterChains()[0].GetFilters()
+	if len(filters) != 1 || filters[0].GetName() != "envoy.filters.network.http_connection_manager" {
+		t.Fatalf("%s: the single filter chain must contain exactly one HTTP connection manager", label)
 	}
 	hcm := &hcmv3.HttpConnectionManager{}
-	unpackAny(t, "egress HCM", chain.Filters[0].GetTypedConfig(), hcm)
+	unpackAny(t, label+" HCM", filters[0].GetTypedConfig(), hcm)
+	return hcm
+}
 
-	// CONNECT enabled at the HCM (explicit HTTPS_PROXY tunnels).
-	if len(hcm.UpgradeConfigs) != 1 || hcm.UpgradeConfigs[0].GetUpgradeType() != "CONNECT" {
-		t.Errorf("HCM upgrade_configs must enable CONNECT exactly once, got %+v", hcm.UpgradeConfigs)
+// listenerByName returns the named listener from the parsed bootstrap.
+func listenerByName(t *testing.T, bs *bootstrapv3.Bootstrap, name string) *listenerv3.Listener {
+	t.Helper()
+	for _, l := range bs.GetStaticResources().GetListeners() {
+		if l.GetName() == name {
+			return l
+		}
 	}
+	t.Fatalf("bootstrap missing listener %q", name)
+	return nil
+}
 
-	// Filter order: ext_proc (deny before DNS), dynamic_forward_proxy, router.
+// requireExtProcInvariants pins the ext_proc contract on an HCM: filter
+// order ext_proc → dynamic_forward_proxy → router (ext_proc first so a
+// denied host never triggers an upstream DNS lookup, router terminal),
+// fail-closed, 45s timeouts (escalation hold + margin), decision-point gRPC
+// target, `egress` metadata namespace accepted.
+func requireExtProcInvariants(t *testing.T, label string, hcm *hcmv3.HttpConnectionManager) {
+	t.Helper()
 	var names []string
-	for _, f := range hcm.HttpFilters {
+	for _, f := range hcm.GetHttpFilters() {
 		names = append(names, f.GetName())
 	}
 	want := []string{
@@ -1044,28 +1053,25 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 		"envoy.filters.http.router",
 	}
 	if !reflect.DeepEqual(names, want) {
-		t.Errorf("http_filters order = %v, want %v (ext_proc must precede dynamic_forward_proxy so denied hosts never trigger DNS lookups; router must be terminal)", names, want)
+		t.Errorf("%s: http_filters order = %v, want %v (ext_proc must precede dynamic_forward_proxy so denied hosts never trigger DNS lookups; router must be terminal)", label, names, want)
 	}
 
-	// ext_proc settings: fail-closed, 45s timeouts (escalation hold +
-	// margin), decision-point gRPC target, `egress` metadata namespace
-	// accepted.
 	ep := &extprocv3.ExternalProcessor{}
-	unpackAny(t, "ext_proc", httpFilter(t, hcm, "envoy.filters.http.ext_proc").GetTypedConfig(), ep)
+	unpackAny(t, label+" ext_proc", httpFilter(t, hcm, "envoy.filters.http.ext_proc").GetTypedConfig(), ep)
 	if got := ep.GetGrpcService().GetEnvoyGrpc().GetClusterName(); got != "decision-point" {
-		t.Errorf("ext_proc grpc cluster = %q, want decision-point", got)
+		t.Errorf("%s: ext_proc grpc cluster = %q, want decision-point", label, got)
 	}
 	if got := ep.GetGrpcService().GetTimeout().AsDuration(); got != 45*time.Second {
-		t.Errorf("ext_proc grpc_service.timeout = %v, want 45s (escalation hold + margin)", got)
+		t.Errorf("%s: ext_proc grpc_service.timeout = %v, want 45s (escalation hold + margin)", label, got)
 	}
 	if got := ep.GetMessageTimeout().AsDuration(); got != 45*time.Second {
-		t.Errorf("ext_proc message_timeout = %v, want 45s", got)
+		t.Errorf("%s: ext_proc message_timeout = %v, want 45s", label, got)
 	}
 	if ep.GetFailureModeAllow() {
-		t.Error("ext_proc must be fail-closed (failure_mode_allow: false)")
+		t.Errorf("%s: ext_proc must be fail-closed (failure_mode_allow: false)", label)
 	}
 	if got := ep.GetProcessingMode().GetRequestHeaderMode(); got != extprocv3.ProcessingMode_SEND {
-		t.Errorf("ext_proc request_header_mode = %v, want SEND", got)
+		t.Errorf("%s: ext_proc request_header_mode = %v, want SEND", label, got)
 	}
 	foundEgressNS := false
 	for _, ns := range ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped() {
@@ -1074,46 +1080,83 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 		}
 	}
 	if !foundEgressNS {
-		t.Errorf("ext_proc metadata_options.receiving_namespaces.untyped must admit the %q namespace, got %v", "egress", ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped())
+		t.Errorf("%s: ext_proc metadata_options.receiving_namespaces.untyped must admit the %q namespace, got %v", label, "egress", ep.GetMetadataOptions().GetReceivingNamespaces().GetUntyped())
+	}
+}
+
+// TestEnvoyBootstrapForwardProxyContract pins the explicit forward-proxy
+// topology from issue #40 with the internal-listener SNI re-check from
+// issue #76: three listeners — the outer `egress` HCM (CONNECT enabled,
+// ext_proc ordered strictly before dynamic_forward_proxy with router
+// terminal, plain-HTTP route on dynamic_forward_proxy_cluster, CONNECT
+// route on tls_inspect_cluster and NOT on dynamic_forward_proxy_cluster),
+// the `tls_inspect` internal listener (tls_inspector listener filter, a
+// single transport_protocol: "tls" chain, tcp_proxy to sni_ext_proc_cluster
+// with tunneling hostname %REQUESTED_SERVER_NAME%:443 — non-TLS payloads
+// match no chain and are closed, and an empty SNI normalizes to an empty
+// host and is denied), and the `sni_ext_proc` internal listener (same HCM
+// shape as the outer chain, CONNECT route on dynamic_forward_proxy_cluster)
+// so decision-point policy-checks the real TLS SNI, not just the claimed
+// CONNECT :authority. The dns_cache_config must be identical (full proto
+// equality, not just the name) between both dynamic_forward_proxy HTTP
+// filters and the cluster — same-name caches are shared and Envoy refuses
+// to load the config when their settings differ, and `envoy --mode
+// validate` does not catch it.
+func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
+	bs := loadBootstrap(t)
+
+	// Internal listeners are only loadable with the
+	// envoy.bootstrap.internal_listener bootstrap extension (issue #76).
+	foundInternalListenerExt := false
+	for _, be := range bs.GetBootstrapExtensions() {
+		if be.GetName() != "envoy.bootstrap.internal_listener" {
+			continue
+		}
+		foundInternalListenerExt = true
+		cfg := &internallistenerv3.InternalListener{}
+		unpackAny(t, "bootstrap_extensions[envoy.bootstrap.internal_listener]", be.GetTypedConfig(), cfg)
+	}
+	if !foundInternalListenerExt {
+		t.Error("bootstrap_extensions must enable envoy.bootstrap.internal_listener (the tls_inspect/sni_ext_proc internal listeners, issue #76)")
 	}
 
-	// dns_cache_config must be identical between the HTTP filter and the
-	// dynamic_forward_proxy cluster: same-name DnsCacheConfig instances are
-	// shared, and Envoy refuses to load the config if the settings differ
-	// (and `envoy --mode validate` does not catch it). Compare the full
-	// protos, not just the name — a drifted field (e.g. dns_lookup_family
-	// left at its AUTO default on one side) would otherwise slip through.
-	fc := &dfpfilter.FilterConfig{}
-	unpackAny(t, "dynamic_forward_proxy filter", httpFilter(t, hcm, "envoy.filters.http.dynamic_forward_proxy").GetTypedConfig(), fc)
-	dfc := clusterByName(t, bs, "dynamic_forward_proxy_cluster")
-	cc := &dfpcluster.ClusterConfig{}
-	unpackAny(t, "dynamic_forward_proxy cluster", dfc.GetClusterType().GetTypedConfig(), cc)
-	filterCache := fc.GetDnsCacheConfig()
-	clusterCache := cc.GetDnsCacheConfig()
-	if filterCache.GetName() == "" {
-		t.Error("dns_cache_config.name must be non-empty")
-	}
-	if !proto.Equal(filterCache, clusterCache) {
-		t.Errorf("dns_cache_config differs between the filter (%+v) and the cluster (%+v): same-name caches must have identical settings or Envoy fails to load the config", filterCache, clusterCache)
-	}
-	if got := clusterCache.GetDnsLookupFamily(); got != clusterv3.Cluster_V4_ONLY {
-		t.Errorf("dynamic forward proxy dns_lookup_family = %v, want V4_ONLY", got)
+	listeners := bs.GetStaticResources().GetListeners()
+	if len(listeners) != 3 {
+		t.Fatalf("bootstrap must define exactly three listeners (egress, tls_inspect, sni_ext_proc), found %d", len(listeners))
 	}
 
-	// Routes: CONNECT matcher first (HTTPS tunnels), then the catch-all for
-	// plain HTTP; both target dynamic_forward_proxy_cluster, and the CONNECT
-	// route must carry the CONNECT upgrade config with connect_config.
-	vhosts := hcm.GetRouteConfig().GetVirtualHosts()
+	// ---- outer egress listener ----
+	egress := listenerByName(t, bs, "egress")
+	if egress.GetInternalListener() != nil {
+		t.Error("egress must remain the socket listener (127.0.0.1:10000), not an internal listener")
+	}
+	if len(egress.GetListenerFilters()) != 0 {
+		t.Error("the outer egress listener must not carry listener filters (SNI sniffing happens on the tls_inspect internal listener)")
+	}
+	egressHCM := requireSingleHCM(t, "egress", egress)
+	if len(egressHCM.GetUpgradeConfigs()) != 1 || egressHCM.GetUpgradeConfigs()[0].GetUpgradeType() != "CONNECT" {
+		t.Errorf("egress HCM upgrade_configs must enable CONNECT exactly once, got %+v", egressHCM.GetUpgradeConfigs())
+	}
+	requireExtProcInvariants(t, "egress", egressHCM)
+
+	// Routes: CONNECT matcher first (HTTPS tunnels) → tls_inspect_cluster
+	// (the SNI re-check hop, issue #76) — and crucially NOT
+	// dynamic_forward_proxy_cluster; then the plain-HTTP catch-all on
+	// dynamic_forward_proxy_cluster. The CONNECT route keeps the CONNECT
+	// upgrade config with connect_config.
+	vhosts := egressHCM.GetRouteConfig().GetVirtualHosts()
 	if len(vhosts) != 1 || len(vhosts[0].GetRoutes()) != 2 {
-		t.Fatalf("route_config must define one virtual host with exactly 2 routes (connect_matcher + catch-all), got %d vhost(s)", len(vhosts))
+		t.Fatalf("egress route_config must define one virtual host with exactly 2 routes (connect_matcher + catch-all), got %d vhost(s)", len(vhosts))
 	}
 	routes := vhosts[0].GetRoutes()
 	cr := routes[0]
 	if cr.GetMatch().GetConnectMatcher() == nil {
 		t.Error("first route must match connect_matcher (HTTPS CONNECT tunnels)")
 	}
-	if got := cr.GetRoute().GetCluster(); got != "dynamic_forward_proxy_cluster" {
-		t.Errorf("CONNECT route cluster = %q, want dynamic_forward_proxy_cluster", got)
+	if got := cr.GetRoute().GetCluster(); got == "dynamic_forward_proxy_cluster" {
+		t.Error("CONNECT route must NOT target dynamic_forward_proxy_cluster: the tunnel must hop through tls_inspect for the SNI re-check (issue #76)")
+	} else if got != "tls_inspect_cluster" {
+		t.Errorf("CONNECT route cluster = %q, want tls_inspect_cluster", got)
 	}
 	foundConnect := false
 	for _, uc := range cr.GetRoute().GetUpgradeConfigs() {
@@ -1130,6 +1173,119 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 	}
 	if got := pr.GetRoute().GetCluster(); got != "dynamic_forward_proxy_cluster" {
 		t.Errorf("plain-HTTP route cluster = %q, want dynamic_forward_proxy_cluster", got)
+	}
+
+	// ---- tls_inspect internal listener ----
+	tlsInspect := listenerByName(t, bs, "tls_inspect")
+	if tlsInspect.GetInternalListener() == nil {
+		t.Error("tls_inspect must be an internal listener (in-process hop, no socket)")
+	}
+	lfs := tlsInspect.GetListenerFilters()
+	if len(lfs) != 1 || lfs[0].GetName() != "envoy.filters.listener.tls_inspector" {
+		t.Fatalf("tls_inspect must carry exactly the envoy.filters.listener.tls_inspector listener filter, got %+v", lfs)
+	}
+	ti := &tlsinspectv3.TlsInspector{}
+	unpackAny(t, "tls_inspector", lfs[0].GetTypedConfig(), ti)
+	if len(tlsInspect.GetFilterChains()) != 1 {
+		t.Fatalf("tls_inspect must have exactly one filter chain (fail-closed: non-TLS payloads must match no chain and be closed), found %d", len(tlsInspect.GetFilterChains()))
+	}
+	chain := tlsInspect.GetFilterChains()[0]
+	if got := chain.GetFilterChainMatch().GetTransportProtocol(); got != "tls" {
+		t.Errorf("tls_inspect filter_chain_match.transport_protocol = %q, want \"tls\" (non-TLS payloads must not reach an upstream)", got)
+	}
+	cfilters := chain.GetFilters()
+	if len(cfilters) != 1 || cfilters[0].GetName() != "envoy.filters.network.tcp_proxy" {
+		t.Fatalf("the tls_inspect chain must contain exactly one tcp_proxy network filter, got %+v", cfilters)
+	}
+	tp := &tcpproxyv3.TcpProxy{}
+	unpackAny(t, "tls_inspect tcp_proxy", cfilters[0].GetTypedConfig(), tp)
+	if got := tp.GetCluster(); got != "sni_ext_proc_cluster" {
+		t.Errorf("tls_inspect tcp_proxy cluster = %q, want sni_ext_proc_cluster", got)
+	}
+	// The tunneling hostname re-presents the sniffed SNI as the CONNECT
+	// :authority for the next hop. When the client sends no SNI the
+	// hostname is ":443": decision-point normalizes the empty host and
+	// denies (fail closed) — pin the exact spelling.
+	if got := tp.GetTunnelingConfig().GetHostname(); got != "%REQUESTED_SERVER_NAME%:443" {
+		t.Errorf("tls_inspect tcp_proxy tunneling_config.hostname = %q, want %%REQUESTED_SERVER_NAME%%:443", got)
+	}
+
+	// ---- sni_ext_proc internal listener ----
+	sniListener := listenerByName(t, bs, "sni_ext_proc")
+	if sniListener.GetInternalListener() == nil {
+		t.Error("sni_ext_proc must be an internal listener (in-process hop, no socket)")
+	}
+	hcm := requireSingleHCM(t, "sni_ext_proc", sniListener)
+	if len(hcm.GetUpgradeConfigs()) != 1 || hcm.GetUpgradeConfigs()[0].GetUpgradeType() != "CONNECT" {
+		t.Errorf("sni_ext_proc HCM upgrade_configs must enable CONNECT exactly once (the tunneling tcp_proxy speaks CONNECT), got %+v", hcm.GetUpgradeConfigs())
+	}
+	requireExtProcInvariants(t, "sni_ext_proc", hcm)
+	sniVhosts := hcm.GetRouteConfig().GetVirtualHosts()
+	if len(sniVhosts) != 1 || len(sniVhosts[0].GetRoutes()) != 1 {
+		t.Fatalf("sni_ext_proc route_config must define one virtual host with exactly 1 route (connect_matcher), got %d vhost(s)", len(sniVhosts))
+	}
+	sniRoute := sniVhosts[0].GetRoutes()[0]
+	if sniRoute.GetMatch().GetConnectMatcher() == nil {
+		t.Error("sni_ext_proc route must match connect_matcher (the tunneled CONNECT presents :authority = <real SNI>:443)")
+	}
+	if got := sniRoute.GetRoute().GetCluster(); got != "dynamic_forward_proxy_cluster" {
+		t.Errorf("sni_ext_proc CONNECT route cluster = %q, want dynamic_forward_proxy_cluster", got)
+	}
+	foundConnect = false
+	for _, uc := range sniRoute.GetRoute().GetUpgradeConfigs() {
+		if uc.GetUpgradeType() == "CONNECT" && uc.GetConnectConfig() != nil {
+			foundConnect = true
+		}
+	}
+	if !foundConnect {
+		t.Error("sni_ext_proc CONNECT route must carry upgrade_configs [{upgrade_type: CONNECT, connect_config: {}}]")
+	}
+
+	// ---- internal upstream clusters (issue #76) ----
+	for name, wantListener := range map[string]string{
+		"tls_inspect_cluster":  "tls_inspect",
+		"sni_ext_proc_cluster": "sni_ext_proc",
+	} {
+		c := clusterByName(t, bs, name)
+		if c.GetType() != clusterv3.Cluster_STATIC {
+			t.Errorf("cluster %q type = %v, want STATIC (internal listener endpoint)", name, c.GetType())
+		}
+		endpoints := c.GetLoadAssignment().GetEndpoints()
+		if len(endpoints) != 1 || len(endpoints[0].GetLbEndpoints()) != 1 {
+			t.Fatalf("cluster %q must have exactly one lb endpoint", name)
+		}
+		addr := endpoints[0].GetLbEndpoints()[0].GetEndpoint().GetAddress()
+		if addr.GetEnvoyInternalAddress().GetServerListenerName() != wantListener {
+			t.Errorf("cluster %q endpoint = %+v, want envoy_internal_address{server_listener_name: %q}", name, addr, wantListener)
+		}
+	}
+
+	// dns_cache_config must be identical between BOTH dynamic_forward_proxy
+	// HTTP filters and the dynamic_forward_proxy cluster: same-name
+	// DnsCacheConfig instances are shared, and Envoy refuses to load the
+	// config if the settings differ (and `envoy --mode validate` does not
+	// catch it). Compare the full protos, not just the name — a drifted
+	// field (e.g. dns_lookup_family left at its AUTO default on one side)
+	// would otherwise slip through.
+	dfc := clusterByName(t, bs, "dynamic_forward_proxy_cluster")
+	cc := &dfpcluster.ClusterConfig{}
+	unpackAny(t, "dynamic_forward_proxy cluster", dfc.GetClusterType().GetTypedConfig(), cc)
+	clusterCache := cc.GetDnsCacheConfig()
+	if clusterCache.GetName() == "" {
+		t.Error("dns_cache_config.name must be non-empty")
+	}
+	if got := clusterCache.GetDnsLookupFamily(); got != clusterv3.Cluster_V4_ONLY {
+		t.Errorf("dynamic forward proxy dns_lookup_family = %v, want V4_ONLY", got)
+	}
+	for label, h := range map[string]*hcmv3.HttpConnectionManager{"egress": egressHCM, "sni_ext_proc": hcm} {
+		fc := &dfpfilter.FilterConfig{}
+		unpackAny(t, label+" dynamic_forward_proxy filter", httpFilter(t, h, "envoy.filters.http.dynamic_forward_proxy").GetTypedConfig(), fc)
+		if fc.GetDnsCacheConfig().GetName() == "" {
+			t.Errorf("%s: dns_cache_config.name must be non-empty", label)
+		}
+		if !proto.Equal(fc.GetDnsCacheConfig(), clusterCache) {
+			t.Errorf("%s: dns_cache_config differs between the filter (%+v) and the cluster (%+v): same-name caches must have identical settings or Envoy fails to load the config", label, fc.GetDnsCacheConfig(), clusterCache)
+		}
 	}
 }
 

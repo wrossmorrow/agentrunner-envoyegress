@@ -69,7 +69,10 @@ sed -E "s|ghcr\.io/wrossmorrow/agentrunner-envoyegress-decision-point:[A-Za-z0-9
 
 kctl -n egress-smoke-test wait --for=condition=Ready pod/egress-smoke-test --timeout=180s
 
-# 3. Exercise static allow, plain HTTP escalation deny, and HTTPS CONNECT deny.
+# 3. Exercise static allow, plain HTTP escalation deny, HTTPS CONNECT deny,
+#    and the issue #76 fail-closed cases: a domain-fronted SNI over an
+#    allowed CONNECT must be denied, and a non-TLS payload tunneled over an
+#    allowed CONNECT must be closed, not delivered.
 echo "==> Checking static allow (https://pypi.org)"
 kctl -n egress-smoke-test exec pod/egress-smoke-test -c client -- curl -fsS -I https://pypi.org
 
@@ -86,6 +89,47 @@ https_deny="$(kctl -n egress-smoke-test exec pod/egress-smoke-test -c client -- 
 printf '%s\n' "${https_deny}"
 if [[ "${https_deny}" != *"403"* ]]; then
   echo "error: expected 403 on https://example.com CONNECT" >&2
+  exit 1
+fi
+
+echo "==> Checking domain-fronted SNI denial (CONNECT pypi.org allowed, TLS SNI attacker.com)"
+# curl --connect-to maps the URL host (attacker.com, used for TLS SNI) onto
+# the connect target (pypi.org, the CONNECT :authority that passes the
+# static allow). Post-issue-#76 the tunnel hops through the tls_inspect
+# SNI re-check: the inner ext_proc denies attacker.com and closes the
+# tunnel, so curl must fail mid-handshake instead of completing.
+front="$(kctl -n egress-smoke-test exec pod/egress-smoke-test -c client -- sh -c '
+  timeout 90 curl -skv -x http://127.0.0.1:10000 \
+    --connect-to attacker.com:443:pypi.org:443 https://attacker.com/ 2>&1
+  echo "CURL_RC=$?"
+' || true)"
+printf '%s\n' "${front}"
+if [[ "${front}" != *"200 Connection established"* ]]; then
+  echo "error: expected the CONNECT pypi.org:443 tunnel to be established (static allow) before the fronted-SNI check" >&2
+  exit 1
+fi
+if [[ "${front}" == *"CURL_RC=0"* ]]; then
+  echo "error: domain-fronted tunnel (CONNECT pypi.org, SNI attacker.com) was not denied" >&2
+  exit 1
+fi
+
+echo "==> Checking non-TLS payload tunneled over an allowed CONNECT is closed"
+# CONNECT to the allowed pypi.org, then tunnel a raw non-TLS payload:
+# tls_inspect sniffs it as non-tls, matches no filter chain, and the proxy
+# must close the connection. Run from the envoy container (shares the pod
+# network namespace; bash /dev/tcp is already the startupProbe idiom): if
+# the tunnel were still delivered/open, `cat` would block until the
+# timeout instead of reaching EOF.
+# shellcheck disable=SC2016 # single quotes: the script runs in the remote container
+if ! kctl -n egress-smoke-test exec pod/egress-smoke-test -c envoy -- /usr/bin/bash -c '
+  exec 3<>/dev/tcp/127.0.0.1/10000 || exit 1
+  printf "CONNECT pypi.org:443 HTTP/1.1\r\nHost: pypi.org:443\r\n\r\n" >&3 || exit 1
+  read -r -t 10 status <&3 || exit 1
+  [[ "${status}" == *"200"* ]] || exit 1
+  printf "SSH-2.0-egress-smoke\r\n" >&3 || true
+  timeout 30 cat <&3
+'; then
+  echo "error: non-TLS CONNECT tunnel was not closed by the proxy (fail-closed expected)" >&2
   exit 1
 fi
 
