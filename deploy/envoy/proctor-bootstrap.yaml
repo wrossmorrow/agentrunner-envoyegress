@@ -15,6 +15,26 @@
 # holds, and structured 403 bodies apply to both HTTP and HTTPS without
 # terminating TLS.
 #
+# SNI re-check over CONNECT (issue #76): the CONNECT :authority is only
+# what the client *claims* — inside the tunnel a client can negotiate a
+# different TLS SNI (domain fronting) or tunnel non-TLS payloads. So the
+# outer CONNECT route no longer dials the upstream directly: it hops into
+# the `tls_inspect` internal listener (tls_inspector listener filter + a
+# transport_protocol: "tls" chain), whose tcp_proxy re-presents the
+# sniffed SNI as a fresh CONNECT (`:authority` =
+# "%REQUESTED_SERVER_NAME%:443") into the `sni_ext_proc` internal
+# listener, where the identical ext_proc → dynamic_forward_proxy → router
+# chain re-runs the full policy against the real SNI before any upstream
+# dial. Fail-closed corners: non-TLS payloads (SSH/C2 tunnels) match no
+# chain in `tls_inspect` and the connection is closed; a missing/empty SNI
+# makes %REQUESTED_SERVER_NAME% expand to "-" (Envoy's unset-substitution),
+# so the tunneling hostname becomes "-:443" — decision-point strips the
+# port to "-" and policy.NormalizeHost rejects it as EGRESS_HOST_INVALID
+# (fail closed). Because the tunnel destination is rewritten to
+# <SNI>:443 and non-TLS tunnels close, the CONNECT target port is
+# effectively unused — CONNECT port scoping is subsumed by this SNI
+# re-check (and connect_matcher cannot match on port anyway).
+#
 # Host-spoofing elimination: upstreams go through envoy.clusters.
 # dynamic_forward_proxy, which resolves the checked :authority via DNS
 # itself and opens the upstream connection — Envoy never trusts a
@@ -42,6 +62,13 @@ metadata:
 data:
   envoy.yaml: |
     # Static xDS-less bootstrap template rendered by agentrunner.
+    #
+    # Top-level (not inside static_resources): without this extension Envoy
+    # rejects the internal listeners below (issue #76).
+    bootstrap_extensions:
+      - name: envoy.bootstrap.internal_listener
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener
     static_resources:
       clusters:
         # The decision-point runs as a local sidecar in the same runner pod,
@@ -97,14 +124,44 @@ data:
               dns_cache_config:
                 name: egress-dns-cache
                 dns_lookup_family: V4_ONLY
+        # Internal (in-process) upstream clusters for the SNI re-check hop
+        # (issue #76): each endpoint is an envoy_internal_address naming the
+        # target internal listener, so no socket is involved and nothing
+        # leaves the process. Requires the envoy.bootstrap.internal_listener
+        # bootstrap extension above (top-level, before static_resources).
+        - name: tls_inspect_cluster
+          type: STATIC
+          connect_timeout: 1s
+          load_assignment:
+            cluster_name: tls_inspect_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        envoy_internal_address:
+                          server_listener_name: tls_inspect
+        - name: sni_ext_proc_cluster
+          type: STATIC
+          connect_timeout: 1s
+          load_assignment:
+            cluster_name: sni_ext_proc_cluster
+            endpoints:
+              - lb_endpoints:
+                  - endpoint:
+                      address:
+                        envoy_internal_address:
+                          server_listener_name: sni_ext_proc
       listeners:
         - name: egress
           address:
             socket_address: { address: 127.0.0.1, port_value: 10000 }
-          # Single HttpConnectionManager chain — no tls_inspector, no SNI
-          # server_names chain, no ORIGINAL_DST passthrough (all removed by
-          # the explicit-proxy switch in issue #40). Bound to loopback:
-          # the explicit HTTP_PROXY/HTTPS_PROXY contract only ever needs
+          # Outer listener: one HttpConnectionManager chain (no ORIGINAL_DST
+          # passthrough — removed by the explicit-proxy switch in issue
+          # #40). Plain HTTP is forwarded straight to dynamic_forward_proxy;
+          # CONNECT tunnels hop through the tls_inspect internal listener so
+          # the real TLS SNI is policy-checked before any upstream dial
+          # (issue #76, see the header comment). Bound to loopback: the
+          # explicit HTTP_PROXY/HTTPS_PROXY contract only ever needs
           # same-pod clients, and a loopback bind keeps the proxy off the
           # pod's routable interfaces.
           filter_chains:
@@ -197,10 +254,19 @@ data:
                           domains: ["*"]
                           routes:
                             # HTTPS tunnels: CONNECT <host>:443 (and any
-                            # other CONNECT target the client dials).
+                            # other CONNECT target the client dials). The
+                            # route targets the tls_inspect internal
+                            # listener, NOT dynamic_forward_proxy_cluster:
+                            # ext_proc above checks the claimed :authority
+                            # (denied CONNECTs still get the immediate
+                            # structured 403 here), and the tunnel then goes
+                            # through the SNI re-check before any upstream
+                            # dial (issue #76). The CONNECT target port is
+                            # effectively unused — the hop rewrites the
+                            # destination to <sniffed SNI>:443.
                             - match: { connect_matcher: {} }
                               route:
-                                cluster: dynamic_forward_proxy_cluster
+                                cluster: tls_inspect_cluster
                                 upgrade_configs:
                                   - upgrade_type: "CONNECT"
                                     connect_config: {}
@@ -209,3 +275,108 @@ data:
                             - match: { prefix: "/" }
                               route:
                                 cluster: dynamic_forward_proxy_cluster
+        # Internal listener: TLS SNI inspection hop (issue #76). The
+        # tls_inspector listener filter populates the requested server name
+        # and the transport-protocol tag; the single chain matches only
+        # `tls`, so non-TLS payloads (SSH/C2 tunnels) and anything else the
+        # sniffer cannot match reach no upstream and the connection is
+        # closed (fail closed). No address: internal listeners bind no
+        # socket.
+        - name: tls_inspect
+          internal_listener: {}
+          listener_filters:
+            - name: envoy.filters.listener.tls_inspector
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+          filter_chains:
+            - filter_chain_match:
+                transport_protocol: "tls"
+              filters:
+                - name: envoy.filters.network.tcp_proxy
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                    stat_prefix: tls_inspect
+                    cluster: sni_ext_proc_cluster
+                    # The tunneling hostname re-presents the sniffed SNI as
+                    # the CONNECT :authority for the next hop. FAIL-CLOSED:
+                    # when the client sends no SNI, %REQUESTED_SERVER_NAME%
+                    # expands to "-" (Envoy's unset-substitution, not an
+                    # empty string), the hostname becomes "-:443",
+                    # decision-point strips the port to "-" and denies it as
+                    # EGRESS_HOST_INVALID — do not add a fallback hostname
+                    # here.
+                    tunneling_config:
+                      hostname: "%REQUESTED_SERVER_NAME%:443"
+        # Internal listener: SNI ext_proc re-check (issue #76). The tcp_proxy
+        # CONNECT above presents :authority = <real SNI>:443; this HCM runs
+        # the same policy chain as the outer listener — ext_proc first (the
+        # decision-point evaluates the real SNI against the same
+        # allowlist/EgressGrant/escalation policy; the timeouts below must
+        # stay > the ~30s escalation hold), then dynamic_forward_proxy, then
+        # router — so only a policy-cleared SNI ever reaches an upstream.
+        # Zero TLS MITM, zero Go changes: decision-point already derives
+        # the host from :authority (stripPort), and a missing SNI expands
+        # to "-", which is rejected as EGRESS_HOST_INVALID (fail closed).
+        - name: sni_ext_proc
+          internal_listener: {}
+          filter_chains:
+            - filters:
+                - name: envoy.filters.network.http_connection_manager
+                  typed_config:
+                    "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                    stat_prefix: sni_ext_proc
+                    # CONNECT: the tunneling tcp_proxy hop speaks CONNECT
+                    # with :authority = <real SNI>:443.
+                    upgrade_configs:
+                      - upgrade_type: "CONNECT"
+                    http_filters:
+                      - name: envoy.filters.http.ext_proc
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+                          grpc_service:
+                            envoy_grpc:
+                              cluster_name: decision-point
+                            timeout: 45s
+                          message_timeout: 45s
+                          processing_mode:
+                            request_header_mode: SEND
+                            response_header_mode: SKIP
+                            request_body_mode: NONE
+                            response_body_mode: NONE
+                            request_trailer_mode: SKIP
+                            response_trailer_mode: SKIP
+                          failure_mode_allow: false
+                          metadata_options:
+                            receiving_namespaces:
+                              untyped:
+                                - egress
+                      - name: envoy.filters.http.dynamic_forward_proxy
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                          # INVARIANT: identical shared dns_cache_config as
+                          # the outer filter and dynamic_forward_proxy_cluster
+                          # (same-name caches must have identical settings).
+                          dns_cache_config:
+                            name: egress-dns-cache
+                            dns_lookup_family: V4_ONLY
+                      - name: envoy.filters.http.router
+                        typed_config:
+                          "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                    route_config:
+                      name: sni_ext_proc
+                      virtual_hosts:
+                        - name: sni_ext_proc
+                          domains: ["*"]
+                          routes:
+                            # CONNECT <real SNI>:443 → dynamic forward proxy:
+                            # the SNI was just policy-checked by ext_proc, so
+                            # this is the first (and only) upstream hop. A
+                            # request that matches no route (nothing else can
+                            # arrive on an internal tunnel) gets 404 — no
+                            # implicit allow.
+                            - match: { connect_matcher: {} }
+                              route:
+                                cluster: dynamic_forward_proxy_cluster
+                                upgrade_configs:
+                                  - upgrade_type: "CONNECT"
+                                    connect_config: {}

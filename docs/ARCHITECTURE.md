@@ -87,6 +87,20 @@ system, not a binary.
     on the CONNECT request headers (`:authority`), so the static allowlist,
     dynamic EgressGrant CRs, escalation holds, and structured 403 bodies all
     apply to HTTP **and** HTTPS without terminating TLS (no MITM certs).
+  - The CONNECT route never dials the upstream directly (issue #76): the
+    claimed `CONNECT :authority` is only the first hop. The tunnel is routed
+    into a `tls_inspect` internal listener (tls_inspector, single
+    `transport_protocol: "tls"` chain) whose tcp_proxy re-presents the
+    sniffed TLS SNI as a fresh CONNECT `:authority` into a `sni_ext_proc`
+    internal listener, where the *same* ext_proc → dynamic_forward_proxy →
+    router chain re-runs the full policy against the **real** SNI before any
+    upstream dial. This defeats domain fronting (a `CONNECT` to an allowed
+    host cannot smuggle a TLS session with a different SNI) and non-TLS
+    smuggling (a tunnel that isn't TLS matches no filter chain and is
+    closed); a missing SNI expands to "-" and is denied fail-closed
+    (EGRESS_HOST_INVALID).
+    CONNECT target port scoping is subsumed by this re-check — the tunnel
+    destination is rewritten to `<SNI>:443`.
   - Upstreams go through `dynamic_forward_proxy`: Envoy resolves the checked
     `:authority` via DNS itself and dials the resolved address, so a
     client-dialed destination IP is never trusted (`Host`-spoofing eliminated
@@ -272,7 +286,10 @@ Under the explicit-proxy topology (issue #40), a denied HTTPS request fails at
 the `CONNECT` stage, before TLS starts: Envoy's `ext_proc` `ImmediateResponse`
 rejects the tunnel with `403`, and the escalation hold and pending
 `EgressGrant` CR commit execute identically to the HTTP path. What is lost is
-the client-visible payload, not the decision:
+the client-visible payload, not the decision (one exception, issue #76: a
+`CONNECT` whose claimed host is allowed but whose tunneled TLS SNI is *not* is
+denied inside the tunnel — the client sees the CONNECT succeed and then the
+tunnel close or a TLS failure, not a proxy 403):
 
 - Standard HTTPS clients (`curl`, `git`, Go `net/http`, Python
   `urllib3`/`requests`) **discard the HTTP 403 response body** of a failed
@@ -353,8 +370,11 @@ Selected per deployment by `spec.agent.egress.backend: squid | envoy`
 1. **Envoy bootstrap ConfigMap**: the explicit forward-proxy listener/
    filter-chain template — `HTTP_PROXY`/`HTTPS_PROXY` at
    `http://127.0.0.1:10000`, `CONNECT` + `dynamic_forward_proxy`, and the
-   ext_proc filter pointing at the decision-point address. There is **no
-   baked static SNI fallback list** and no `server_names` expansion
+   ext_proc filter pointing at the decision-point address. The CONNECT route
+   must hop through the `tls_inspect`/`sni_ext_proc` internal-listener SNI
+   re-check (enabled by the `envoy.bootstrap.internal_listener` bootstrap
+   extension) rather than dialing the upstream directly (issue #76). There
+   is **no baked static SNI fallback list** and no `server_names` expansion
    requirement: the bootstrap carries no host policy (issue #40).
    **Timeout contract (required shape):** the ext_proc filter's
    `grpc_service.timeout` and `message_timeout` must each be **greater than
