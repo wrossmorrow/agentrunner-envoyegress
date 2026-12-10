@@ -1093,8 +1093,7 @@ func requireExtProcInvariants(t *testing.T, label string, hcm *hcmv3.HttpConnect
 // the `tls_inspect` internal listener (tls_inspector listener filter, a
 // single transport_protocol: "tls" chain, tcp_proxy to sni_ext_proc_cluster
 // with tunneling hostname %REQUESTED_SERVER_NAME%:443 — non-TLS payloads
-// match no chain and are closed, and an empty SNI normalizes to an empty
-// host and is denied), and the `sni_ext_proc` internal listener (same HCM
+// match no chain and are closed), and the `sni_ext_proc` internal listener (same HCM
 // shape as the outer chain, CONNECT route on dynamic_forward_proxy_cluster)
 // so decision-point policy-checks the real TLS SNI, not just the claimed
 // CONNECT :authority. A missing SNI expands Envoy's %REQUESTED_SERVER_NAME%

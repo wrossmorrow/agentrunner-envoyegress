@@ -36,7 +36,7 @@ The system splits responsibilities across two binaries in one Go module:
 
 ## How it works
 
-- **Explicit forward proxy (no `NET_ADMIN`, no TLS MITM):** Runner containers set `HTTP_PROXY` and `HTTPS_PROXY` to `http://127.0.0.1:10000`. HTTPS clients send `CONNECT <host>:443` before the TLS handshake; Envoy invokes `ext_proc` on `:authority` **before** `dynamic_forward_proxy` resolves DNS, eliminating `ORIGINAL_DST` host spoofing and preventing denied hosts from triggering upstream DNS lookups.
+- **Explicit forward proxy (no `NET_ADMIN`, no TLS MITM):** Runner containers set `HTTP_PROXY` and `HTTPS_PROXY` to `http://127.0.0.1:10000`. HTTPS clients send `CONNECT <host>:443` before the TLS handshake; Envoy checks the claimed `:authority` via `ext_proc`, then hops the tunnel through the `tls_inspect` → `sni_ext_proc` internal listeners so `decision-point` re-checks the real TLS SNI **before** `dynamic_forward_proxy` resolves DNS or dials upstream (defeating domain fronting and closing non-TLS or missing-SNI tunnels fail-closed). Plain HTTP requests are similarly checked by `ext_proc` before DNS resolution, eliminating `ORIGINAL_DST` host spoofing and preventing denied hosts from triggering upstream DNS lookups.
 - **Two-tier local policy evaluation:** Requests are checked against the static `--allow` list (`exact` host or `*.wildcard`; an empty list denies all non-granted hosts) and then against `EgressGrant` CRs matching the pod's downward-API identity (`EGRESS_NAMESPACE`, `EGRESS_SERVICE_ACCOUNT`, `EGRESS_INSTANCE_ID`).
 - **Grant lifecycle (`EgressGrant` CRD):** Schema CEL rules enforce a `pending → approved | denied` state machine (transitions only from `pending`). Pending CRs carry an empty `spec.approvedBy` and cannot authorize traffic; `internal/grants.ConvertGrant` fails closed unless `spec.state == "approved"` and `spec.approvedBy` is non-empty. Approved grants anchor TTL at `spec.approvedAt` (`approvedAt + spec.ttl`, mandatory, capped at `168h`), and expiry is re-checked at decision time.
 - **Escalation hold & approve-during-hold:** On `EGRESS_GRANT_REQUIRED` or `EGRESS_GRANT_EXPIRED` (when `--proctor-address` is configured), `decision-point` opens a bounded best-effort hold (default `30s`, `--escalation-hold`) while calling `EgressService/Resolve`. The central proctor commits a deterministic pending `EgressGrant` CR first (*commit-then-notify*) and watches for `pending → approved` clamped to the caller's remaining hold deadline. Any allow hint is locally re-validated by `decision-point` against its own watched CR cache before admitting the request; otherwise the caller receives a structured `403` referencing the escalation CR.
@@ -50,7 +50,7 @@ Denied requests return HTTP `403 Forbidden` with body `policy.Decision.DenyBody(
 - `x-agentrunner-egress-escalation` — recorded escalation / denied CR ref (`namespace/name`), set only when recorded
 - `x-agentrunner-egress-guidance` — single-line actionable guidance (retry with backoff, post an `/egress-request`, or terminal denial)
 
-> **Client note:** On HTTPS `CONNECT` rejections, standard HTTP clients (`curl`, `git`, Go `net/http`, Python `urllib3`/`requests`) discard the `403` body and report only the status line, while response headers remain inspectable via `curl -v` or proxy hooks. Plain HTTP denials preserve both body and headers.
+> **Client note:** On HTTPS `CONNECT` rejections, standard HTTP clients (`curl`, `git`, Go `net/http`, Python `urllib3`/`requests`) discard the `403` body and report only the status line, while response headers remain inspectable via `curl -v` or proxy hooks. If the `CONNECT` target is allowed but the tunneled TLS SNI is denied inside `sni_ext_proc`, the tunnel closes mid-handshake instead of returning a proxy `403`. Plain HTTP denials preserve both body and headers.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) § "Egress denial convention" specifies all **12** ratified reason codes (4 allow codes and 8 deny codes across `internal/policy` and `internal/proctor`), the wire contract, and the `/egress-request` comment format.
 
@@ -86,7 +86,7 @@ Key bootstrap invariants:
 - **`cluster_name: decision-point`:** Targets `127.0.0.1:8443` with `STATIC` load assignment and h2c (`explicit_http_config.http2_protocol_options: {}`).
 - **`timeout: 45s` / `message_timeout: 45s`:** Must exceed `--escalation-hold` (`30s` default) with margin so escalation holds never degrade into `504` gateway timeouts.
 - **Header-only enforcement:** Body modes use `NONE` and header/trailer skip modes use `SKIP`; `failure_mode_allow: false` ensures sidecar errors fail closed.
-- **Filter ordering & DNS cache:** `ext_proc` runs before `dynamic_forward_proxy` (whose `dns_cache_config` must match `dynamic_forward_proxy_cluster` in name and `V4_ONLY` lookup family).
+- **Filter ordering & DNS cache:** `ext_proc` runs before `dynamic_forward_proxy` in both HCMs (`egress` and `sni_ext_proc`), and both `dynamic_forward_proxy` filters share the identical `dns_cache_config` (`egress-dns-cache`, `V4_ONLY`) with `dynamic_forward_proxy_cluster`.
 
 ## Operator CLI & `/egress-request` workflow
 
@@ -144,7 +144,7 @@ bash deploy/install-proctor.sh sha-<commit>
 bash deploy/smoke-test/smoke-test.sh
 ```
 
-[`deploy/smoke-test/smoke-test.sh`](deploy/smoke-test/smoke-test.sh) installs/upgrades the central proctor, launches the smoke-test pod in `egress-smoke-test`, verifies static allow (`https://pypi.org`), plain HTTP and HTTPS `CONNECT` escalation denials (`example.com`), pending `EgressGrant` discovery, `proctor approve`, and post-approval access. See [`deploy/README.md`](deploy/README.md) for full manifest and RBAC details.
+[`deploy/smoke-test/smoke-test.sh`](deploy/smoke-test/smoke-test.sh) installs/upgrades the central proctor, launches the smoke-test pod in `egress-smoke-test`, verifies static allow (`https://pypi.org`), plain HTTP and HTTPS `CONNECT` escalation denials (`example.com`), domain-fronted SNI denial (`CONNECT pypi.org` with mismatched SNI) and non-TLS `CONNECT` tunnel closure, pending `EgressGrant` discovery, `proctor approve`, and post-approval access. See [`deploy/README.md`](deploy/README.md) for full manifest and RBAC details.
 
 ## Repository layout
 
