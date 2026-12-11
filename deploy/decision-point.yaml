@@ -51,21 +51,23 @@
 #     host denies with EGRESS_REQUEST_INVALID.
 #   - Escalation hold targets the central proctor Service via
 #     --proctor-address (agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443).
-#   - Opt-in authenticated proctor dial (issue #89, docs/PROCTOR-AUTH.md §2):
-#     --proctor-ca points at the ca.crt of ConfigMap/proctor-ca (the pinned
-#     trust anchor distributed per caller namespace — deploy/cert-manager.yaml
-#     + deploy/install-proctor.sh TLS_DISTRIBUTION_NAMESPACES) and
+#   - Mandatorily authenticated proctor dial (issue #89, enforced by
+#     issue #93 closing #33; docs/PROCTOR-AUTH.md §2): --proctor-ca
+#     points at the ca.crt of ConfigMap/proctor-ca (the pinned trust anchor
+#     distributed per caller namespace — deploy/cert-manager.yaml +
+#     deploy/install-proctor.sh TLS_DISTRIBUTION_NAMESPACES) and
 #     --proctor-token at a projected serviceAccountToken scoped to audience
 #     agentrunner-egress-proctor (expirationSeconds 3600), kept separate from
 #     kube-api-token so a leaked proctor token cannot authenticate to the
 #     Kubernetes API and vice versa. Both files are mounted ONLY into the
 #     decision-point container — never into envoy or the runner container.
-#     Opt-in prerequisites (docs/PROCTOR-AUTH.md §5 rollout order): the
-#     proctor must serve TLS (--tls-cert/--tls-key, issue #87) and the
-#     proctor-ca ConfigMap must exist in the pod's namespace; unset flags
-#     keep the pre-#89 plaintext dial. Verdict semantics do not change: a
-#     proctor allow answer is still a hint re-validated against the
-#     decision-point's own grant cache.
+#     Both flags are REQUIRED alongside --proctor-address (the plaintext
+#     dial fallback is removed — startup fails without the pair): the
+#     proctor serves TLS with --auth-mode=required, and proctor-ca must
+#     exist in the pod's namespace before this pod rolls (docs/PROCTOR-
+#     AUTH.md §5 rollout order). Verdict semantics do not change: a proctor
+#     allow answer is still a hint re-validated against the decision-point's
+#     own grant cache.
 #   - /healthz on :8080 is served by the binary (internal/healthz).
 #   - ServiceAccount token: projected (not automounted) and kept at the
 #     cluster's default API audience, mirroring proctor-deployment.yaml —
@@ -156,13 +158,14 @@ spec:
         # envoy (uid 101) can reach it without a pod fsGroup.
         - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
-        # Opt-in authenticated TLS to the proctor (issue #89): the CA bundle
-        # from ConfigMap/proctor-ca verifies the proctor's serving leaf
-        # (Service DNS SANs), and the projected proctor-token (audience
-        # agentrunner-egress-proctor) rides as a per-RPC bearer, re-read for
-        # kubelet rotation. Requires the proctor to serve TLS (issue #87)
-        # and proctor-ca to be distributed into this namespace (both-or-
-        # neither; unset flags keep the pre-#89 plaintext dial).
+        # Mandatorily authenticated TLS to the proctor (issue #89, enforced
+        # by issue #93 closing #33): the CA bundle from ConfigMap/proctor-
+        # ca verifies the proctor's serving leaf (Service DNS SANs), and the
+        # projected proctor-token (audience agentrunner-egress-proctor)
+        # rides as a per-RPC bearer, re-read for kubelet rotation. Both are
+        # REQUIRED with --proctor-address (the plaintext dial fallback is
+        # removed — startup fails without the pair), and proctor-ca must be
+        # distributed into this namespace before the pod rolls.
         - --proctor-ca=/etc/envoyegress/proctor-ca/ca.crt
         - --proctor-token=/var/run/secrets/agentrunner/proctor-token/token
         # --namespace / --service-account: the {namespace, serviceAccount}

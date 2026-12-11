@@ -1,11 +1,11 @@
-# Optional opt-in PKI for the central proctor's :8443 escalation listener
-# (issue #87; design: docs/PROCTOR-AUTH.md §3.1). Requires cert-manager
-# installed in the cluster. Merging this file changes nothing by itself:
-# nothing in the default install path applies it — opt in via
-# `deploy/install-proctor.sh` with TLS_ENABLED=true (which applies this
-# manifest, waits for Certificate/proctor-tls to become Ready, and wires
-# --tls-cert/--tls-key + the Secret/proctor-tls mount into the Deployment
-# as opt-in args). Without it the escalation listener stays plaintext h2c.
+# Mandatory PKI for the central proctor's :8443 escalation listener
+# (issue #93, closing #33; design: docs/PROCTOR-AUTH.md §3.1). Requires
+# cert-manager installed in the cluster. deploy/install-proctor.sh applies
+# this manifest on EVERY install (TLS is mandatory there): it waits for
+# Certificate/proctor-tls to become Ready, then applies the
+# proctor-deployment.yaml that carries --tls-cert/--tls-key + the
+# Secret/proctor-tls mount. There is no plaintext path left — the
+# escalation listener refuses non-TLS callers.
 #
 # Chain (all namespace-scoped in agentrunner-egress):
 #

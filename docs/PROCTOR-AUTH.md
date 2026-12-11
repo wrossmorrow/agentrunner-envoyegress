@@ -1,6 +1,8 @@
 # Central Proctor Transport Auth, Approver RPCs & Rollout Plan
 
-> **Status:** Design & rollout plan (closing [#33](https://github.com/wrossmorrow/agentrunner-envoyegress/issues/33) and establishing central `cmd/proctor` as the sole in-cluster CR writer).
+> **Status:** Design & rollout plan landed (issue #93 closed #33: TLS-only
+> `:8443` + `--auth-mode=required` + mandatory authenticated caller dial;
+> central `cmd/proctor` established as the sole in-cluster CR writer).
 
 This document defines how to authenticate and authorize callers to central `cmd/proctor` over TLS using Kubernetes projected ServiceAccount JWTs (`TokenReview`), delegate caller authorization to Kubernetes RBAC (`SubjectAccessReview`), and expose `Approve`/`Deny` RPCs so external control-plane apps (e.g., `session-hub` in `interactive-coding-kubernetes`) no longer write `EgressGrant` CRs directly.
 

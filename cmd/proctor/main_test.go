@@ -23,22 +23,24 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
+	"google.golang.org/grpc"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
 )
 
-// TestDebugMuxHealthAndMetrics verifies the issue #86 listener split at the
-// handler level:
+// TestDebugMuxHealthAndMetrics verifies the listener split at the handler
+// level (issue #86, finalized by issue #93):
 //
-//   - the dedicated health/debug mux (--health-addr) serves GET /healthz and
-//     GET /metrics and nothing else;
-//   - the escalation debug mux (--addr) still serves the same two endpoints
-//     (the migration bridge) plus its "/" gRPC fallback, so image and
-//     manifest can roll out in either order.
+//   - the dedicated health/debug mux (--health-addr) serves GET /healthz
+//     and GET /metrics and nothing else;
+//   - the escalation listener mux (--addr) serves ONLY the gRPC surface:
+//     the /healthz + /metrics migration-bridge copies are gone, so plain
+//     HTTP probes/scrapes 404 there (kubelet and Prometheus must target
+//     :8080).
 //
 // The escalation mux is exercised through h2c.NewHandler exactly as serve()
-// wires it, so the plain HTTP/1.1 probe/scrape paths are covered too.
+// wires it, so the plain HTTP/1.1 paths are covered too.
 func TestDebugMuxHealthAndMetrics(t *testing.T) {
 	metrics := intake.NewMetrics(nil)
 	probe := prometheus.NewCounter(prometheus.CounterOpts{Name: "proctor_probe_counter_total"})
@@ -49,16 +51,21 @@ func TestDebugMuxHealthAndMetrics(t *testing.T) {
 	healthSrv := httptest.NewServer(debugMux(metrics))
 	defer healthSrv.Close()
 
-	// Escalation debug listener: same endpoints plus "/" -> gRPC, wrapped in
-	// h2c exactly like serve() does.
+	// Escalation listener: gRPC surface only, wrapped in h2c exactly like
+	// serve() does. Use a stand-in gRPC handler and the same "/" catch-all
+	// escalationMux wires (the real mux mounts *grpc.Server there).
 	var grpcHits atomic.Int32
-	escMux := debugMux(metrics)
+	escMux := http.NewServeMux()
 	escMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		grpcHits.Add(1)
 		http.NotFound(w, r)
 	}))
 	escSrv := httptest.NewServer(h2c.NewHandler(escMux, &http2.Server{}))
 	defer escSrv.Close()
+
+	// The exact mux serve() wires in production: no /healthz, no /metrics.
+	prodEscSrv := httptest.NewServer(h2c.NewHandler(escalationMux(grpc.NewServer()), &http2.Server{}))
+	defer prodEscSrv.Close()
 
 	getStatus := func(t *testing.T, url string) (int, string) {
 		t.Helper()
@@ -81,12 +88,16 @@ func TestDebugMuxHealthAndMetrics(t *testing.T) {
 		t.Error("health-addr GET /metrics does not serve the proctor's registry")
 	}
 
-	// Migration bridge: both endpoints still on the escalation mux too.
-	if code, _ := getStatus(t, escSrv.URL+"/healthz"); code != http.StatusOK {
-		t.Errorf("addr GET /healthz = %d, want 200 (migration bridge regressed)", code)
+	// Issue #93: the migration bridge is gone — /healthz and /metrics must
+	// NOT be reachable on the escalation listener (production mux included).
+	if code, _ := getStatus(t, escSrv.URL+"/healthz"); code != http.StatusNotFound {
+		t.Errorf("addr GET /healthz = %d, want 404 (the issue #86 migration bridge must stay removed; issue #93)", code)
 	}
-	if code, _ := getStatus(t, escSrv.URL+"/metrics"); code != http.StatusOK {
-		t.Errorf("addr GET /metrics = %d, want 200 (migration bridge regressed)", code)
+	if code, _ := getStatus(t, escSrv.URL+"/metrics"); code != http.StatusNotFound {
+		t.Errorf("addr GET /metrics = %d, want 404 (the issue #86 migration bridge must stay removed; issue #93)", code)
+	}
+	if code, _ := getStatus(t, prodEscSrv.URL+"/healthz"); code == http.StatusOK {
+		t.Errorf("escalationMux GET /healthz = 200 (escalation listener must serve the gRPC surface only)")
 	}
 
 	// The escalation mux still falls through to the gRPC handler for

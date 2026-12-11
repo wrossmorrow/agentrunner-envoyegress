@@ -185,21 +185,21 @@ Constraints and consequences:
   interim mitigation; the escalation machinery already honors ctx
   cancellation end-to-end, so wiring a per-request context later needs no
   further design.
-- **Transport auth is a hard gate before hints become verdicts (issue
-  #33):** the decision-point→proctor Resolve channel is plaintext gRPC
-  (`internal/proctorsrv.DialProctor`), so no caller is authenticated and
-  anyone able to impersonate the ClusterIP path could assert any
-  {namespace, serviceAccount}. That is harmless today: the proctor's
-  `Allowed=true` answers (approve-during-hold hints, issue #57) are
-  advisory — the decision point allows only on its own cache evidence, so
-  an impersonated proctor answering `Allowed=true` denies. Before a hint
-  may ever upgrade to an authoritative verdict, the channel needs mTLS — or
-  at minimum SA-token authn plus a restrictive proctor ingress
-  NetworkPolicy admitting only decision-point identities. Plaintext must
-  never carry live allow verdicts; enforcement never rides on it. See
-  [`docs/PROCTOR-AUTH.md`](PROCTOR-AUTH.md) for the planned `cert-manager` TLS
-  + `TokenReview`/`SubjectAccessReview` authn/authz design and staged
-  rollout to make central `proctor` the sole in-cluster CR writer.
+- **Transport auth: resolved (issue #93, closing #33).** The
+  decision-point→proctor Resolve channel was plaintext gRPC while
+  `Allowed=true` answers were only advisory hints — the decision point
+  allowed only on its own cache evidence, so an impersonated proctor was
+  harmless. As of issue #93 the channel is mandatorily authenticated:
+  `DialProctor` refuses plaintext dials (TLS + projected-SA-token bearer
+  via `--proctor-ca`/`--proctor-token`), and the proctor serves :8443 as
+  TLS gRPC only with `--auth-mode=required` (TokenReview + audience
+  `agentrunner-egress-proctor`). The local re-validation is kept anyway:
+  the decision point's own grant cache remains the only enforcement
+  authority, so a remote `Allowed=true` is still a hint, never a verdict —
+  enforcement never rides on the channel. See
+  [`docs/PROCTOR-AUTH.md`](PROCTOR-AUTH.md) for the `cert-manager` TLS +
+  `TokenReview`/`SubjectAccessReview` design and the staged rollout that
+  landed here.
 
 ## Egress denial convention (ratified)
 

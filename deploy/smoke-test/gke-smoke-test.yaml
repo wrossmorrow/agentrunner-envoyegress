@@ -15,10 +15,11 @@
 #   1. Central proctor deployed in agentrunner-egress (deploy/README.md) with
 #      proctor-deployment.yaml updated to a published tag (e.g. :latest) and
 #      networkpolicy.yaml updated with the cluster's real API server CIDR.
-#      The decision-point dials it with opt-in authenticated TLS (issue #89),
-#      so install the proctor with TLS_ENABLED=true and distribute the
-#      proctor-ca ConfigMap into egress-smoke-test:
-#        TLS_ENABLED=true TLS_DISTRIBUTION_NAMESPACES="egress-smoke-test" \
+#      The decision-point dials it with mandatorily authenticated TLS
+#      (issue #93), so install the proctor with install-proctor.sh (applies
+#      the cert-manager PKI, TLS is mandatory) and distribute the proctor-ca
+#      ConfigMap into egress-smoke-test:
+#        TLS_DISTRIBUTION_NAMESPACES="egress-smoke-test" \
 #          ./deploy/install-proctor.sh <tag>
 #   2. Apply deploy/envoy/proctor-bootstrap.yaml into egress-smoke-test before
 #      or alongside this file:

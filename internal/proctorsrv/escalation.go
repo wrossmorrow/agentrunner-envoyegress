@@ -36,14 +36,21 @@
 // verdict: on Allowed=true it re-runs Decider.Evaluate against its
 // informer-backed cache and allows only when the cache independently
 // contains a valid approved grant for {host, namespace, serviceAccount}
-// (ReasonAllowedEscalationApproved). Opt-in TLS + SA-token auth on the
-// channel (issue #89, DialProctor's ProctorTLS) authenticates the proctor
-// to the caller and the caller to the proctor, but does not change this
-// posture: the default dial stays plaintext while old/new pairs coexist,
-// so the re-validation keeps an impersonated/MITM'd proctor harmless (its
-// Allowed=true is a wake-up-and-revalidate nudge, and a disagreeing cache
-// falls through to the ordinary deny path). The decision point's cache
-// remains the only enforcement authority.
+// (ReasonAllowedEscalationApproved).
+//
+// SECURITY DEBT — RESOLVED (issue #93, closing #33): while the
+// decision-point→proctor channel was plaintext, this re-validation was the
+// hard gate that kept an impersonated/MITM'd proctor harmless: its
+// Allowed=true was (and remains) a wake-up-and-revalidate nudge only, and a
+// disagreeing cache falls through to the ordinary deny path. As of issue
+// #93 the channel is mandatorily authenticated — DialProctor refuses
+// plaintext dials and always dials TLS + projected-SA-token Bearer against
+// a proctor running --auth-mode=required — so remote identity can no longer
+// be forged. The local re-validation is KEPT anyway: the decision-point's
+// cache remains the only enforcement authority, and the hint-not-verdict
+// posture means a misconfigured or downgraded proctor can still never grant
+// egress on its say-so. Do not reintroduce a plaintext dial or promote
+// Allowed=true to an authoritative verdict without an explicit design.
 //
 // KNOWN LIMITATION — hold is not yet tied to the ext_proc stream lifecycle.
 // The hold context should abort when the client disconnects / the Envoy
@@ -117,15 +124,15 @@ type EscalationResolver interface {
 // does not dial eagerly: a proctor that is down surfaces as a Resolve
 // error, which the hold path treats as fail-open (ordinary deny).
 //
-// Opt-in authenticated TLS (issue #89, docs/PROCTOR-AUTH.md §2): when tls
-// carries a CAFile, the dial verifies the proctor's serving certificate
-// over TLS against that CA bundle (re-read on rotation) and, when a
-// TokenFile is configured, attaches the projected ServiceAccount token as a
-// per-RPC Bearer (re-read per RPC for kubelet rotation). No CAFile keeps
-// the pre-#89 plaintext dial, so old/new decision-point↔proctor pairs
-// coexist. The bearer is only ever attached over TLS.
+// The dial is mandatorily authenticated (issue #93, closing #33; docs/
+// PROCTOR-AUTH.md §2): tls.CAFile verifies the proctor's serving
+// certificate over TLS (re-read on rotation) and tls.TokenFile is attached
+// as a per-RPC Bearer (re-read per RPC for kubelet rotation). A CA-less
+// (plaintext) dial is refused — there is no migration-bridge fallback
+// anymore, so cmd/decision-point requires --proctor-ca and --proctor-token
+// whenever --proctor-address is set.
 //
-// Verdict semantics are unchanged by the dial mode: an authenticated
+// Verdict semantics are unchanged by the dial being authenticated: a
 // proctor's Allowed=true is still a hint re-validated against the local
 // grant cache (see escalate), and any dial/Resolve failure fails open to
 // the ordinary structured 403.
@@ -174,8 +181,10 @@ func escalationGuidance(resp *egressv1.ResolveResponse) string {
 //     against the informer-backed cache and allow only when the cache
 //     independently contains a valid approved grant for the tuple
 //     (proctor.ReasonAllowedEscalationApproved). A disagreeing cache falls
-//     through to the ordinary deny path below — an impersonated proctor is
-//     harmless while the channel is unauthenticated (#33).
+//     through to the ordinary deny path below — the channel is
+//     authenticated since issue #93 (closing #33), but the re-validation
+//     stays as defense-in-depth: enforcement is the decision-point's own
+//     cache, never a remote say-so.
 //   - deny answer ⇒ deny (same reason code) with the escalation guidance
 //     (back-off wording; DenyBody renders it unchanged) and the
 //     structured EscalationRef from ResolveResponse.escalation_ref.
@@ -238,13 +247,13 @@ func (e *EgressProcessor) escalate(parent context.Context, dec proctor.Decision,
 		return dec
 	}
 	if resp.GetAllowed() {
-		// Issue #57, half 1: the unauthenticated Resolve channel must never
-		// carry enforcement authority. Treat Allowed=true as a hint and
-		// re-validate locally: allow only when the informer-backed cache
-		// independently contains a valid approved grant for the tuple (an
-		// approval that landed during the hold shows up here). Under an
-		// impersonated/MITM'd proctor the cache disagrees and the hint falls
-		// through to the ordinary deny path below.
+		// Issue #57, half 1: a remote Allowed=true is never enforcement
+		// authority. Treat it as a hint and re-validate locally: allow only
+		// when the informer-backed cache independently contains a valid
+		// approved grant for the tuple (an approval that landed during the
+		// hold shows up here). The channel is authenticated since issue
+		// #93 (closing #33), but this re-validation is deliberately kept:
+		// the decision-point's cache is the only enforcement authority.
 		recheck := e.decider.Evaluate(proctor.Request{
 			Namespace:      caller.Namespace,
 			ServiceAccount: caller.ServiceAccount,
