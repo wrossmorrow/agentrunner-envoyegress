@@ -15,17 +15,18 @@
 #     the proctor can ever allow — see the security gate in
 #     docs/ARCHITECTURE.md.
 #   - Ingress: TCP 8080 (health/debug: GET /healthz + GET /metrics, issue
-#     #86). Admitted from any source because kubelet probes dial the pod IP
-#     from node addresses a NetworkPolicy cannot select on, and the
-#     Prometheus scraping source is not pinned yet (on most CNIs kubelet
-#     probe traffic does not in fact need an ingress rule). OPERATOR DECISION
-#     (documented here, not shipped): once the scrape path is settled, narrow
-#     this rule — either keep pod-annotation scraping (prometheus.io/scrape
-#     + prometheus.io/port: "8080" annotations on the Deployment pod template
-#     and restrict ingress to the monitoring namespace) or expose 8080 as a
-#     named Service port in deploy/proctor-service.yaml and select the
-#     scraper by label instead. TRACKED: issue #95 — do not let this
-#     any-source rule ride indefinitely.
+#     #86) is CLOSED BY DEFAULT — no ingress rule ships. The listener has no
+#     in-cluster consumer yet: kubelet probes ride the :8443 debug listener
+#     (the either-roll-order bridge), and the Prometheus scrape source is not
+#     pinned. An any-source rule would widen the exposure of an
+#     unauthenticated endpoint with no legitimate client, so this policy
+#     fails closed. TRACKED: issue #95 — re-add 8080 ingress narrowed to the
+#     settled scrape source: either keep pod-annotation scraping
+#     (prometheus.io/scrape + prometheus.io/port: "8080" annotations on the
+#     Deployment pod template and restrict ingress to the monitoring
+#     namespace) or expose 8080 as a named Service port in
+#     deploy/proctor-service.yaml and select the scraper by label. Do not
+#     ship an any-source 8080 rule again.
 #   - Decision-point ingress (Envoy -> sidecar) does NOT belong here: it is
 #     emitted by the agentrunner envoyEgress render (session C) in each runner
 #     namespace, and its API egress (grant watch) gets a matching per-namespace
@@ -60,16 +61,13 @@ spec:
     - ports:
         - protocol: TCP
           port: 8443
-    # Dedicated health/debug listener (issue #86): GET /healthz + GET /metrics.
-    # Admitted from any source: kubelet probe traffic does not in fact
-    # require an ingress rule on most CNIs, and the Prometheus scrape source
-    # is not pinned yet. Narrow it (monitoring-namespace selector for
-    # pod-annotation scraping, or a Service-port + scraper selector) once the
-    # scrape path is settled — see the operator note in the header and
-    # tracking issue #95.
-    - ports:
-        - protocol: TCP
-          port: 8080
+    # Deliberately NO ingress rule for the dedicated health/debug listener
+    # (:8080, issue #86): kubelet probes hit the :8443 debug listener (the
+    # either-roll-order bridge) and the Prometheus scrape source is not
+    # pinned yet, so there is no legitimate in-cluster client today.
+    # Fail closed by default; issue #95 tracks re-adding a narrowed rule
+    # (monitoring-namespace selector or Service-port scraper) once the
+    # scrape path is settled — see the header note.
   egress:
     # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:

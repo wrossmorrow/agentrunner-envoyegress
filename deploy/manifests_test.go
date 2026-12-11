@@ -43,8 +43,9 @@
 //     and their cluster — `envoy --mode validate` does not catch a
 //     cache-config mismatch),
 //   - the NetworkPolicy admits 8443 ingress to the central proctor (its
-//     escalation gRPC surface, deny-only until mTLS) and restricts egress to
-//     DNS + the Kubernetes API
+//     escalation gRPC surface, deny-only until mTLS), ships no any-source
+//     8080 health/debug ingress until issue #95 settles the scrape path,
+//     and restricts egress to DNS + the Kubernetes API
 //     server, with the API server CIDR shipping as a fail-closed unroutable
 //     placeholder that must be edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
@@ -402,12 +403,16 @@ func TestNetworkPolicy(t *testing.T) {
 	if !strings.Contains(np, "port: 8443") {
 		t.Error("NetworkPolicy must admit 8443 ingress for the escalation gRPC surface")
 	}
-	// Issue #86: the dedicated health/debug listener (:8080) must be
-	// reachable for kubelet probes and Prometheus scraping; the policy
-	// documents the operator decision (pod-annotation vs Service-port
-	// scraping) that narrows it once the scrape path is settled.
-	if !strings.Contains(np, "port: 8080") {
-		t.Error("NetworkPolicy must admit 8080 ingress for the health/debug listener (kubelet probes + scraping)")
+	// Issue #86 / PR #94 review round 2: the dedicated health/debug listener
+	// (:8080) has no in-cluster consumer yet (kubelet probes ride the :8443
+	// debug listener; the Prometheus scrape source is not pinned), so the
+	// policy must NOT ship an any-source 8080 ingress rule — fail closed
+	// until issue #95 settles the scrape path and narrows the rule.
+	if ingress := np[:strings.Index(np, "  egress:")]; strings.Contains(ingress, "port: 8080") {
+		t.Error("NetworkPolicy must not admit any-source 8080 ingress until issue #95 settles the scrape path")
+	}
+	if !strings.Contains(np, "#95") {
+		t.Error("NetworkPolicy must document the :8080 ingress narrowing as tracked by issue #95")
 	}
 	if !strings.Contains(np, "deny-only") && !strings.Contains(np, "DENY-ONLY") {
 		t.Error("NetworkPolicy 8443 ingress must be documented as safe only while the surface is deny-only")

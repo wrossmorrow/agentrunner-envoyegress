@@ -23,7 +23,7 @@ alongside the escalation gRPC surface).
 | --- | --- |
 | `../config/crd/egress.agentrunner.dev_egressgrants.yaml` | `EgressGrant` CRD (`egress.agentrunner.dev/v1alpha1`) |
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (decision-point read-only, proctor grant writer, admin write path) |
-| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS) + 8080 (health/debug listener, issue #86), egress DNS + API server |
+| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS); :8080 health/debug ingress closed by default until the scrape path is settled (issue #95), egress DNS + API server |
 | `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC on `:8443` + dedicated `:8080` health/debug listener; projected SA token, hardened securityContext) |
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
