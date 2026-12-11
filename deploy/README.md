@@ -167,14 +167,17 @@ kubectl apply -f proctor-service.yaml -f proctor-deployment.yaml
 
 ## Opt-in TLS on the escalation listener (issue #87)
 
-> **WARNING — not yet caller-ready.** Every decision-point in this repo
-> still dials the proctor with plaintext credentials (no `--proctor-ca`
-> flag exists yet; that lands in a later PROCTOR-AUTH caller stage).
-> Enabling `TLS_ENABLED=true` today therefore **cuts off all in-cluster
-> Resolve traffic** — decision points fail closed, so this is a full
-> escalation outage (not a security bypass), and distributing the
-> `proctor-ca` ConfigMap alone does not fix it. Do not enable TLS on the
-> escalation listener until the caller-side TLS stage has landed.
+> **Caller side is ready (issue #89).** `cmd/decision-point` grew opt-in
+> `--proctor-ca`/`--proctor-token` flags (projected token, audience
+> `agentrunner-egress-proctor`, bearer over TLS only), and the reference
+> renders (`deploy/decision-point.yaml`,
+> `deploy/smoke-test/gke-smoke-test.yaml`) wire them with the projected
+> mounts. Still follow the rollout order (`../docs/PROCTOR-AUTH.md` §5):
+> distribute the `proctor-ca` ConfigMap to every caller namespace and move
+> decision-point pods onto an image with the flags **before** enabling
+> `TLS_ENABLED=true` — otherwise those plaintext dials fail the TLS
+> handshake and degrade to fail-closed denials (an escalation outage, not a
+> security bypass).
 
 The `:8443` escalation listener serves plaintext h2c by default. To serve
 TLS on it (design: `../docs/PROCTOR-AUTH.md` §3.1), opt in through the

@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -28,6 +35,145 @@ import (
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctorsrv"
 )
+
+// TestValidateProctorTLSPairing pins the both-or-neither rule on the opt-in
+// authenticated proctor dial (issue #89): empty-empty is the documented
+// plaintext default; a half-configured --proctor-ca/--proctor-token pair is
+// a startup error (a bearer must never ride plaintext, and a CA without a
+// token leaves the caller unverifiable).
+func TestValidateProctorTLSPairing(t *testing.T) {
+	cases := []struct {
+		name    string
+		ca      string
+		token   string
+		wantErr bool
+	}{
+		{name: "both unset is the plaintext default", wantErr: false},
+		{name: "both set enables the TLS dial", ca: "/etc/envoyegress/proctor-ca/ca.crt", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: false},
+		{name: "CA without token rejected", ca: "/etc/envoyegress/proctor-ca/ca.crt", wantErr: true},
+		{name: "token without CA rejected", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProctorTLS(tc.ca, tc.token)
+			if tc.wantErr && err == nil {
+				t.Error("validateProctorTLS accepted a half-configured pair, want an error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("validateProctorTLS(%q, %q) = %v, want nil", tc.ca, tc.token, err)
+			}
+		})
+	}
+}
+
+// TestRunRejectsUnpairedProctorTLSFlags drives run() with a half-configured
+// --proctor-ca/--proctor-token pair: the pairing check must fire at startup
+// (fail fast, before any listener binds) rather than silently downgrading
+// the escalation dial to plaintext.
+func TestRunRejectsUnpairedProctorTLSFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt"},
+		{"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token"},
+	} {
+		err := run(append(args, "--health-addr=127.0.0.1:0"))
+		if err == nil || !strings.Contains(err.Error(), "--proctor-ca") || !strings.Contains(err.Error(), "--proctor-token") {
+			t.Fatalf("run(%v) = %v, want the both-or-neither --proctor-ca/--proctor-token rejection", args, err)
+		}
+	}
+}
+
+// TestRunFailsFastOnUnusableProctorCA: with the TLS opt-in (--proctor-ca
+// set), a deterministic DialProctor startup failure (unreadable/malformed
+// CA bundle; grpc.NewClient never dials eagerly, so a down proctor cannot
+// fail here) must fail startup like the pairing check, rather than serving
+// with escalation silently disabled behind a green /healthz.
+func TestRunFailsFastOnUnusableProctorCA(t *testing.T) {
+	garbage := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(garbage, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatalf("write garbage CA: %v", err)
+	}
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("tok"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	for name, caFile := range map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "missing.crt"),
+		"malformed": garbage,
+	} {
+		err := run([]string{
+			"--proctor-address=proctor.egress.svc:8443",
+			"--proctor-ca=" + caFile,
+			"--proctor-token=" + token,
+			"--health-addr=127.0.0.1:0",
+		})
+		if err == nil {
+			t.Fatalf("%s CA: run() succeeded, want a fail-fast startup error", name)
+		}
+		if !strings.Contains(err.Error(), "--proctor-ca") {
+			t.Errorf("%s CA: run() error %v does not mention --proctor-ca", name, err)
+		}
+	}
+}
+
+// writeSelfSignedCA writes a throwaway self-signed CA bundle and returns
+// its path (valid enough for the eager CA validation; no handshake happens
+// in these startup tests).
+func writeSelfSignedCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-ca"},
+		IsCA:         true,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write CA: %v", err)
+	}
+	return path
+}
+
+// TestRunFailsFastOnUnusableProctorToken: with a valid CA and a
+// missing/empty --proctor-token path, the startup token validation in
+// DialProctor (symmetric with the eager CA read) must fail run() before any
+// listener binds, instead of serving green with the escalation path silently
+// dead behind per-RPC token-read errors.
+func TestRunFailsFastOnUnusableProctorToken(t *testing.T) {
+	caFile := writeSelfSignedCA(t)
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty-token")
+	if err := os.WriteFile(empty, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write empty token: %v", err)
+	}
+
+	for name, tokenFile := range map[string]string{
+		"missing": filepath.Join(dir, "does-not-exist"),
+		"empty":   empty,
+	} {
+		err := run([]string{
+			"--proctor-address=proctor.egress.svc:8443",
+			"--proctor-ca=" + caFile,
+			"--proctor-token=" + tokenFile,
+			"--health-addr=127.0.0.1:0",
+		})
+		if err == nil {
+			t.Fatalf("%s token: run() succeeded, want a fail-fast startup error", name)
+		}
+		if !strings.Contains(err.Error(), "--proctor-token") {
+			t.Errorf("%s token: run() error %v does not mention --proctor-token", name, err)
+		}
+	}
+}
 
 // TestFlagOrEnvPrecedence pins the identity env fallback precedence
 // (flag > env > empty) shared by --namespace, --service-account, and
