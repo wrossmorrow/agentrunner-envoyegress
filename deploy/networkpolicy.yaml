@@ -14,6 +14,13 @@
 #     (namespaceSelector/podSelector, or mTLS + audience verification) before
 #     the proctor can ever allow — see the security gate in
 #     docs/ARCHITECTURE.md.
+#     Approver-namespace ingress (issue #91): the Approve/Deny RPCs ride the
+#     same :8443 listener, so in-cluster approver apps (e.g. session-hub)
+#     need no extra rule today — but they must NEVER reach a plaintext
+#     listener in production: the RPCs hard-gate on TLS + --auth-mode=
+#     required (FailedPrecondition otherwise), and once that mode is on this
+#     any-source rule must be narrowed to the approver/runner namespaces
+#     (namespaceSelector) so bearer tokens only ride TLS-verified clients.
 #   - Ingress: TCP 8080 (health/debug: GET /healthz + GET /metrics, issue
 #     #86) is CLOSED BY DEFAULT — no ingress rule ships. The listener has no
 #     in-cluster consumer yet: kubelet probes ride the :8443 debug listener

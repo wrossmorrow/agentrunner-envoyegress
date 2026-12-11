@@ -29,11 +29,12 @@
 //     cluster-scoped, because a grant only authorizes the namespace its
 //     object lives in and runner namespaces are unknown at manifest time —
 //     a namespaced admin Role could never serve them; the only
-//     caller-auth grant is proctor-side TokenReview create for the opt-in
-//     --auth-mode interceptor (issue #88) — decision-point and admin never
-//     carry it, and nothing requests SubjectAccessReview create until the
-//     Approve/Deny RPCs that consume it land (every granted verb needs a
-//     live in-tree consumer),
+//     caller-auth grants are proctor-side TokenReview create for the opt-in
+//     --auth-mode interceptor (issue #88) and proctor-side SubjectAccessReview
+//     create for the Approve/Deny RPCs (issue #91) — decision-point and admin
+//     never carry either, and the only rule granting the custom approve/deny
+//     verbs is the unbound approver ClusterRole (every granted verb needs a
+//     live in-tree consumer)
 //   - the Envoy bootstrap is the explicit forward-proxy topology from
 //     issue #40 with the internal-listener SNI re-check from issue #76
 //     (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy; the outer
@@ -263,13 +264,15 @@ func TestRBACTrustDomains(t *testing.T) {
 	rbac := mustRead(t, "deploy/rbac.yaml")
 	docs := strings.Split(rbac, "\n---\n")
 
-	var proctorClusterRole, adminClusterRole, adminBinding, decisionPointRole, decisionPointBinding string
+	var proctorClusterRole, adminClusterRole, adminBinding, decisionPointRole, decisionPointBinding, approverClusterRole string
 	for _, d := range docs {
 		switch {
-		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-proctor"):
+		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "name: agentrunner-envoyegress-proctor\n"):
 			proctorClusterRole = d
-		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
+		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "name: agentrunner-envoyegress-admin\n"):
 			adminClusterRole = d
+		case strings.Contains(d, "kind: ClusterRole\nmetadata:") && strings.Contains(d, "name: agentrunner-envoyegress-approver\n"):
+			approverClusterRole = d
 		case strings.Contains(d, "kind: ClusterRoleBinding\nmetadata:") && strings.Contains(d, "agentrunner-envoyegress-admin"):
 			adminBinding = d
 		case strings.Contains(d, "kind: Role\nmetadata:"):
@@ -361,15 +364,44 @@ func TestRBACTrustDomains(t *testing.T) {
 			t.Errorf("%s must not carry tokenreviews: auth TokenReview belongs to the proctor ClusterRole only", doc.name)
 		}
 	}
-	// SubjectAccessReview create must NOT be pre-granted: internal/auth's
-	// Authorizer/CheckVerb have no call sites yet (the Approve/Deny RPCs
-	// that consume them do not exist), and the repo's discipline is that
-	// every granted verb has a live in-tree consumer. That rule ships with
-	// the PR that wires CheckVerb (and this test with it). The match is on
-	// the rule shape so explanatory comments may still mention the resource.
-	for _, doc := range docs {
-		if strings.Contains(doc, `resources: ["subjectaccessreviews"]`) {
-			t.Error("no role may grant subjectaccessreviews until the Approve/Deny RPCs consume it (PR #97 review): every granted verb needs a live consumer")
+	// SubjectAccessReview create (issue #91): the Approve/Deny RPC handlers
+	// run a per-RPC SAR for the approve/deny verbs — this is the live
+	// in-tree consumer of auth.Authorizer/CheckVerb, so the rule ships now
+	// on the proctor ClusterRole only (create: the resource is never
+	// readable/listable). Every other role stays without it.
+	wantSAR := "apiGroups: [\"authorization.k8s.io\"]\n    resources: [\"subjectaccessreviews\"]\n    verbs: [\"create\"]"
+	if !strings.Contains(proctorClusterRole, wantSAR) {
+		t.Error("proctor ClusterRole must grant create on authorization.k8s.io subjectaccessreviews for the Approve/Deny RPCs, create-only")
+	}
+	for _, doc := range []struct{ name, body string }{
+		{"decision-point Role", decisionPointRole},
+		{"admin ClusterRole", adminClusterRole},
+	} {
+		if strings.Contains(doc.body, "subjectaccessreviews") {
+			t.Errorf("%s must not carry subjectaccessreviews: the Approve/Deny RPC gate belongs to the proctor ClusterRole only", doc.name)
+		}
+	}
+
+	// Approver ClusterRole (issue #91): the custom approve/deny verbs the
+	// proctor's Approve/Deny RPCs check via SubjectAccessReview. Exactly
+	// those verbs on egressgrants, and UNBOUND by default: no
+	// ClusterRoleBinding or Role in this file may reference it (approver
+	// membership is opt-in RBAC data the operator binds explicitly; the
+	// custom verbs never authorize direct CR writes at the API server).
+	if approverClusterRole == "" {
+		t.Fatal("rbac.yaml must define ClusterRole/agentrunner-envoyegress-approver (custom approve/deny verbs for the Approve/Deny RPCs)")
+	}
+	approverVerbs := verbsForGrants(t, approverClusterRole)
+	if len(approverVerbs) != 2 || approverVerbs[0] != "approve" || approverVerbs[1] != "deny" {
+		t.Errorf("approver ClusterRole must grant exactly [approve deny] on egressgrants, got %v", approverVerbs)
+	}
+	if strings.Count(approverClusterRole, "apiGroups:") != 1 {
+		t.Error("approver ClusterRole must touch egressgrants only")
+	}
+	for _, d := range docs {
+		if (strings.Contains(d, "kind: ClusterRoleBinding\nmetadata:") || strings.Contains(d, "kind: RoleBinding\nmetadata:")) &&
+			strings.Contains(d, "agentrunner-envoyegress-approver") {
+			t.Error("approver ClusterRole must be unbound by default: no binding in rbac.yaml may reference it")
 		}
 	}
 

@@ -176,14 +176,20 @@ func serve(args []string, logger *slog.Logger) error {
 	metrics := intake.NewMetrics(nil)
 	notifier := &intake.LogNotifier{Logger: logger, Metrics: metrics}
 	store := intake.NewStore(dyn)
-	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL), intake.WithMaxConcurrentResolves(*resolveConcurrency), intake.WithApprovalWait(*approvalWait))
+	// Admin write path shared by the `proctor approve` CLI and the gated
+	// Approve/Deny RPCs (issue #91): the RPC handlers hard-gate on TLS +
+	// --auth-mode=required and delegate here (Approver: covering-denial
+	// scan, proctor.NewGrant invariants, commit-then-notify).
+	approver := intake.NewApprover(store, notifier, logger)
+	writeGate := intake.WriteGate{TLSConfigured: *tlsCert != "", AuthMode: auth.Mode(*authMode)}
+	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL), intake.WithMaxConcurrentResolves(*resolveConcurrency), intake.WithApprovalWait(*approvalWait), intake.WithWriteRPCs(approver, writeGate))
 	srv.SetMetrics(metrics)
 
 	// Opt-in caller authentication (issue #88): the TokenReview interceptor
 	// is installed only when --auth-mode is not off, so the default server
 	// is bit-for-bit the pre-auth server. The reviewer is the proctor's own
-	// ServiceAccount calling the Kubernetes API (tokenreviews/subjectaccessreviews
-	// create RBAC, deploy/rbac.yaml).
+	// ServiceAccount calling the Kubernetes API (tokenreviews/
+	// subjectaccessreviews create RBAC, deploy/rbac.yaml).
 	var grpcOpts []grpc.ServerOption
 	if *authMode != string(auth.ModeOff) {
 		clientset, err := kubernetes.NewForConfig(cfg)
@@ -192,6 +198,15 @@ func serve(args []string, logger *slog.Logger) error {
 		}
 		authn := auth.NewAuthenticator(clientset.AuthenticationV1().TokenReviews(), *authAudience, auth.DefaultCacheTTL)
 		grpcOpts = append(grpcOpts, grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, auth.Mode(*authMode))))
+		// Approve/Deny RPC authorization (issue #91): per-RPC
+		// SubjectAccessReview for the `approve`/`deny` verbs — the rule
+		// ships here because this is the PR that wires CheckVerb's only
+		// consumer (deploy/rbac.yaml: subjectaccessreviews create on the
+		// proctor ClusterRole). Only reachable with --auth-mode=required +
+		// TLS (the handlers refuse anything else), and a nil authorizer
+		// fails closed even then.
+		writeGate.Authorizer = auth.NewAuthorizer(clientset.AuthorizationV1().SubjectAccessReviews(), auth.DefaultCacheTTL)
+		srv.SetWriteGate(writeGate)
 	}
 
 	grpcServer := grpc.NewServer(grpcOpts...)

@@ -36,6 +36,30 @@ type ApproveRequest struct {
 	// spec.source / proctor ApprovalRef. Empty defaults to the escalation
 	// CR's own reference.
 	Source string
+	// CallerSA is the TokenReview-verified calling ServiceAccount
+	// ("system:serviceaccount:<ns>:<sa>"), empty for the break-glass CLI.
+	// Audit-only (approval log + metric, chain-of-custody): the CR schema
+	// carries no caller field, and adding one would need a config/crd
+	// change (issue #91).
+	CallerSA string
+}
+
+// DenyRequest is one admin denial of a pending escalation (issue #91).
+type DenyRequest struct {
+	// Namespace and Name identify the pending escalation CR.
+	Namespace string
+	Name      string
+	// DeniedBy is the operator identity; mandatory (recorded in the denial
+	// audit trail — log + metric).
+	DeniedBy string
+	// Reason is an optional denial note / source reference. Audit-only:
+	// the EgressGrant CR schema carries no denial fields (denied_by/reason
+	// live in the audit trail only — recording them on the CR would need a
+	// config/crd change, which is automerge-blocked; issue #91).
+	Reason string
+	// CallerSA is the TokenReview-verified calling ServiceAccount, empty
+	// for out-of-band callers; audit-only, like DeniedBy/Reason.
+	CallerSA string
 }
 
 // Approver transitions a pending escalation CR to an approved grant through
@@ -97,6 +121,12 @@ var ErrDeniedByCovering = fmt.Errorf("%w (covering denial under another name)", 
 // lapsed escalation must be re-escalated, not approved retroactively.
 var ErrLapsed = errors.New("intake: escalation has lapsed; re-escalate instead of approving")
 
+// ErrInvalidRequest marks a request-shaped rejection (missing identity,
+// bad TTL, empty host list, ...): the Approve/Deny RPC handlers map it to
+// codes.InvalidArgument, distinct from the state-machine refusals below
+// (FailedPrecondition) and store failures (Internal).
+var ErrInvalidRequest = errors.New("intake: invalid request")
+
 // ErrDeadGrant is retired (issue #47): enforcement now anchors the expiry
 // on spec.approvedAt (set in this same update), so an approved grant always
 // expires at approvalTime + TTL — a late approval of a short-TTL escalation
@@ -143,13 +173,13 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		return "", errors.New("intake: approver not wired")
 	}
 	if req.ApprovedBy == "" {
-		return "", errors.New("intake: ApprovedBy (operator identity) is mandatory")
+		return "", fmt.Errorf("%w: ApprovedBy (operator identity) is mandatory", ErrInvalidRequest)
 	}
 	if req.TTL <= 0 {
-		return "", errors.New("intake: TTL is mandatory and must be positive")
+		return "", fmt.Errorf("%w: TTL is mandatory and must be positive", ErrInvalidRequest)
 	}
 	if req.TTL > maxTTL {
-		return "", fmt.Errorf("intake: TTL %v exceeds the %v cap", req.TTL, maxTTL)
+		return "", fmt.Errorf("%w: TTL %v exceeds the %v cap", ErrInvalidRequest, req.TTL, maxTTL)
 	}
 
 	obj, err := a.store.Get(ctx, req.Namespace, req.Name)
@@ -190,7 +220,7 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		adminOnly = req.AdminHosts
 	}
 	if len(agentJustifiable)+len(adminOnly) == 0 {
-		return "", errors.New("intake: approved grant must list at least one host (CRD invariant)")
+		return "", fmt.Errorf("%w: approved grant must list at least one host (CRD invariant)", ErrInvalidRequest)
 	}
 
 	// Validate through the same constructor the decision core uses.
@@ -276,10 +306,96 @@ func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, err
 		Hosts:       append(append([]string{}, agentJustifiable...), adminOnly...),
 		ApprovedBy:  req.ApprovedBy,
 		TTL:         req.TTL,
-		RequestedBy: requestedBy, // unverified: caller-asserted at intake
+		RequestedBy: requestedBy,  // unverified: caller-asserted at intake
+		CallerSA:    req.CallerSA, // TokenReview-verified, when the RPC path set it
 	})
 	if nerr != nil {
 		a.logger.Warn("approval notification failed (fail-open; commit stands)",
+			slog.String("ref", Ref(updated)), slog.String("error", nerr.Error()))
+	}
+	return Ref(updated), nil
+}
+
+// Deny transitions the pending escalation CR to the terminal denied state
+// (spec.state=denied; CRD state machine issue #46 already allows
+// pending -> denied — no CRD change). Same write discipline as Approve:
+//
+//  1. Validate up front: mandatory operator identity (DeniedBy), the CR
+//     exists, and it is a pending escalation.
+//  2. Commit: a single resourceVersion-guarded update flips spec.state to
+//     "denied". denied_by/reason are NOT written to the CR — the EgressGrant
+//     schema carries no denial fields, and adding one would require a
+//     config/crd change (automerge-blocked); they are recorded in the audit
+//     trail (log + metric) only. Commit failure returns an error and emits
+//     NO notification.
+//  3. Notify (fail-open): NotifyDenial records the denial outcome; failure
+//     never rolls the commit back and never fails the denial.
+//
+// Terminality/idempotency: denied is terminal (the only way out is deleting
+// the CR). A repeat Deny on an already-denied CR is an idempotent success —
+// it commits nothing and emits no notification (commit-then-notify requires
+// a commit). Denying an already-approved CR is refused with
+// ErrAlreadyApproved: approvals are terminal in the other direction (no
+// un-approve), and denial is not a rewrite of history.
+//
+// Unlike Approve, Deny does not check the escalation's expiry: closing a
+// lapsed pending escalation is a legitimate operator action (the covering
+// denial scan downstream of it is what matters). It returns the CR's
+// reference ("namespace/name").
+func (a *Approver) Deny(ctx context.Context, req DenyRequest) (string, error) {
+	if a == nil || a.store == nil || a.notifier == nil {
+		return "", errors.New("intake: approver not wired")
+	}
+	if req.DeniedBy == "" {
+		return "", fmt.Errorf("%w: DeniedBy (operator identity) is mandatory", ErrInvalidRequest)
+	}
+
+	obj, err := a.store.Get(ctx, req.Namespace, req.Name)
+	if err != nil {
+		return "", fmt.Errorf("intake: fetch escalation %s/%s: %w", req.Namespace, req.Name, err)
+	}
+	if IsDenied(obj) {
+		// Repeat Deny: the tuple is already closed. Idempotent success,
+		// no commit, no notification (nothing was committed).
+		return Ref(obj), nil
+	}
+	if !IsPending(obj) {
+		// The CR is approved: approvals are terminal — a denial cannot
+		// rewrite an approved grant into a denial (and the CRD forbids
+		// approved -> denied anyway).
+		return "", fmt.Errorf("%w: %s (denial refused; approvals are terminal)", ErrAlreadyApproved, Ref(obj))
+	}
+	if !IsEscalation(obj) {
+		return "", fmt.Errorf("%w (not labeled as an escalation)", ErrNotPending)
+	}
+
+	// Commit: flip spec.state to "denied" in one RV-guarded update — the
+	// update carries the resourceVersion read above, so a concurrent
+	// mutation (e.g. an approval committing between the read and this
+	// write) makes the commit conflict instead of clobbering it. Denied CRs
+	// must not carry approvedBy/approvedAt (CRD CEL rules), and this update
+	// writes neither.
+	if err := unstructured.SetNestedField(obj.Object, "denied", "spec", "state"); err != nil {
+		return "", err
+	}
+	updated, err := a.store.Update(ctx, obj)
+	if err != nil {
+		return "", fmt.Errorf("intake: commit denial for %s failed (no notification emitted): %w", Ref(obj), err)
+	}
+	if updated == nil {
+		updated = obj
+	}
+
+	// Notify (fail-open): audit-only provenance — denied_by/reason/caller_sa
+	// land in the log + metric, never the CR (see DenyRequest.Reason).
+	nerr := a.notifier.NotifyDenial(ctx, DenyEvent{
+		Ref:      Ref(updated),
+		DeniedBy: req.DeniedBy,
+		Reason:   req.Reason,
+		CallerSA: req.CallerSA,
+	})
+	if nerr != nil {
+		a.logger.Warn("denial notification failed (fail-open; commit stands)",
 			slog.String("ref", Ref(updated)), slog.String("error", nerr.Error()))
 	}
 	return Ref(updated), nil

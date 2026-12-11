@@ -17,6 +17,28 @@ service EgressService {
   // not decide on. Always returns a response (never an error-only failure):
   // transport errors at the call site mean "deny", fail closed.
   rpc Resolve(ResolveRequest) returns (ResolveResponse);
+
+  // Approve transitions a pending escalation to an approved grant through
+  // the proctor's validated admin write path (docs/PROCTOR-AUTH.md §3.5):
+  // covering-denial scan, proctor.NewGrant invariants, mandatory TTL
+  // capped at 168h, commit-then-notify. HARD-GATED (issue #91): the RPC
+  // answers FailedPrecondition unless the proctor serves the escalation
+  // listener over TLS AND runs --auth-mode=required, and the TokenReview-
+  // verified caller must hold the `approve` verb on
+  // egress.agentrunner.dev/egressgrants for the target namespace/CR
+  // (SubjectAccessReview, otherwise PermissionDenied). Denials are
+  // terminal: approved is terminal too — a repeat Approve on an approved
+  // escalation answers OK with already_approved=true (idempotent).
+  rpc Approve(ApproveRequest) returns (ApproveResponse);
+
+  // Deny transitions a pending escalation to the terminal denied state
+  // (spec.state=denied). denied_by/reason are audit-only (log + metric):
+  // the CR carries no deniedBy field, and recording one would require a
+  // config/crd change (denials are closed per-tuple: the record stands
+  // until an operator deletes the CR). Same hard gate as Approve, with
+  // the `deny` verb; repeat Deny on an already-denied escalation is
+  // idempotent (OK, no new commit).
+  rpc Deny(DenyRequest) returns (DenyResponse);
 }
 
 message ResolveRequest {
@@ -33,6 +55,58 @@ message ResolveRequest {
   // Opaque identifier of the decision point instance (pod name or similar),
   // for escalation provenance.
   string decision_point_id = 5;
+}
+
+// ApproveRequest approves one pending escalation CR (docs/PROCTOR-AUTH.md
+// §3.5). escalation_ref is "<namespace>/<name>" of the pending escalation.
+// The proctor records the TokenReview-verified caller ServiceAccount
+// alongside approved_by for chain-of-custody; approved_by itself is the
+// human/operator identity surfaced by the approving app.
+message ApproveRequest {
+  // "<namespace>/<name>" of the pending escalation CR (required).
+  string escalation_ref = 1;
+  // Human operator identity (required; provenance: every approved grant
+  // is attributable).
+  string approved_by = 2;
+  // Granted duration in seconds: positive, capped at 168h (the CRD's CEL
+  // maximum, re-validated server-side).
+  int64 ttl_seconds = 3;
+  // Optional override for the agent-justifiable host list; empty carries
+  // the escalation's hosts through.
+  repeated string hosts = 4;
+  // Optional override for the admin-only host list; empty carries the
+  // escalation's list through.
+  repeated string admin_hosts = 5;
+  // Optional approval reference (ticket/comment URL) recorded as the
+  // grant's provenance; empty defaults to the escalation CR's own ref.
+  string source = 6;
+}
+
+message ApproveResponse {
+  // "<namespace>/<name>" of the (now approved) escalation CR.
+  string escalation_ref = 1;
+  // Set when the target was already approved: a repeat Approve is
+  // refused as a state change but answers OK with this signal
+  // (idempotent/diagnostic), never an error.
+  bool already_approved = 2;
+}
+
+// DenyRequest denies one pending escalation CR. Denial is terminal per
+// tuple (spec.state=denied; the record stands until deleted).
+message DenyRequest {
+  // "<namespace>/<name>" of the pending escalation CR (required).
+  string escalation_ref = 1;
+  // Human operator identity (required; recorded in the denial audit
+  // trail — log + metric).
+  string denied_by = 2;
+  // Optional denial note / source reference; audit-only (the CR schema
+  // carries no denial fields — adding one needs a config/crd change).
+  string reason = 3;
+}
+
+message DenyResponse {
+  // "<namespace>/<name>" of the denied escalation CR.
+  string escalation_ref = 1;
 }
 
 message ResolveResponse {

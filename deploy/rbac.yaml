@@ -23,6 +23,14 @@
 #     without them the shipped admin credential 403s before any approval write
 #     happens. This ClusterRoleBinding is explicitly NOT granted to the
 #     proctor or decision-point SAs.
+#   - In-cluster approvers (issue #91, ClusterRole
+#     agentrunner-envoyegress-approver): the custom `approve`/`deny` verbs
+#     the proctor's Approve/Deny RPCs check via SubjectAccessReview.
+#     UNBOUND BY DEFAULT — no binding ships; approver apps (e.g.
+#     session-hub) are bound explicitly, cluster-wide or per runner
+#     namespace. The verbs are custom, so the Kubernetes API server never
+#     honors them for direct CR writes: holding this role grants RPC
+#     approval authority ONLY through the proctor's validated write path.
 #
 # Why the admin write path is cluster-scoped: an EgressGrant authorizes the
 # namespace its object lives in (spec has no namespace field; the core
@@ -80,13 +88,21 @@ rules:
   # Caller authentication (issue #88, docs/PROCTOR-AUTH.md §3.3): the opt-in
   # --auth-mode interceptor verifies Bearer tokens via TokenReview. Create
   # only — the resource is not readable, listable, or writable, and no role
-  # binding shape changes. Note for the human reviewer: this verb is
-  # pre-granted by the auth-stage issue itself, while the future Approve/Deny
-  # RPCs (which would use SubjectAccessReview) deliberately get NO
-  # subjectaccessreviews grant here yet — every granted verb needs a live
-  # in-tree consumer, so that rule ships with the PR that wires CheckVerb.
+  # binding shape changes.
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]
+    verbs: ["create"]
+  # Approve/Deny RPC authorization (issue #91, docs/PROCTOR-AUTH.md §3.3):
+  # the handlers run a per-RPC SubjectAccessReview for the `approve`/`deny`
+  # verbs on egress.agentrunner.dev/egressgrants, scoped to the target
+  # namespace/CR. Create only — the resource is not readable/listable,
+  # which is why approver membership stays pure RBAC data (bind
+  # agentrunner-envoyegress-approver below) with zero hardcoded SA names in
+  # the proctor. This rule ships with the PR that wires the first in-tree
+  # consumer of SubjectAccessReview (repo discipline: every granted verb
+  # needs a live consumer) — issue #91.
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
     verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -202,6 +218,35 @@ subjects:
   - kind: ServiceAccount
     name: egress-admin
     namespace: agentrunner-egress
+---
+# In-cluster approver verbs (issue #91, docs/PROCTOR-AUTH.md §3.3): the
+# proctor's Approve/Deny RPCs check these custom verbs via
+# SubjectAccessReview for approver apps (e.g. session-hub) that route
+# approvals through the proctor's validated write path instead of writing
+# EgressGrant CRs directly.
+#
+# UNBOUND BY DEFAULT: no ClusterRoleBinding/RoleBinding ships here. Bind
+# this ClusterRole (cluster-wide) or a copy as a per-namespace Role to the
+# approver app's ServiceAccount when you want in-cluster approvals —
+# approver membership is standard RBAC data, and the proctor carries zero
+# hardcoded SA names.
+#
+# Why the custom verbs cannot bypass the proctor: the Kubernetes API server
+# ignores RBAC rules carrying custom verbs when authorizing real API
+# writes, so a SA holding only approve/deny here cannot mutate EgressGrant
+# CRs directly against the API — its only path to approve is the proctor's
+# gRPC surface (TLS + TokenReview + this SubjectAccessReview check).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agentrunner-envoyegress-approver
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: approver
+rules:
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["approve", "deny"]
 ---
 # Decision-point grant watch (namespaced, per runner namespace) — documented
 # here per docs/ARCHITECTURE.md § Config delivery ("RBAC to document").
