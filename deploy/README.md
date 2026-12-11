@@ -203,6 +203,17 @@ plain-HTTP `:8080` health port (`docs/PROCTOR-AUTH.md` §3.2): kubelet
 `:8443`. Point Prometheus scrapes at `:8080/metrics` in TLS mode for the
 same reason.
 
+> **Network-policy caveat (issue #95).** `networkpolicy.yaml`
+> deliberately ships **no** ingress rule for the `:8080` health listener
+> (see the file header). In TLS mode the kubelet probes — and any
+> Prometheus scrapes — therefore target a port with no ingress rule: that
+> only works if your CNI exempts host-originated (kubelet) probe traffic
+> from pod ingress policies (CNIs differ here). Before enabling
+> `TLS_ENABLED=true`, either verify the CNI exemption or apply a narrowed
+> `:8080` ingress rule (e.g. the monitoring namespace, per issue #95) —
+> otherwise liveness/readiness will fail and stall the rollout, and
+> scrapes will not land. The installer prints a warning about this.
+
 ## Smoke tests
 
 A valid grant (expect accepted):

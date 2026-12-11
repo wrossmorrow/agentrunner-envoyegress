@@ -696,6 +696,22 @@ func TestInstallerTLSInjection(t *testing.T) {
 	if !strings.Contains(dep, "containerPort: 8443") {
 		t.Error("TLS-injected Deployment must still declare the :8443 escalation containerPort")
 	}
+
+	// PR #96 review: in TLS mode the probes (and the documented Prometheus
+	// scrape path) move to :8080, but the shipped NetworkPolicy deliberately
+	// has NO :8080 ingress rule (issue #95). The installer must warn that
+	// :8080 ingress must be allowed (or the CNI verified to exempt kubelet
+	// probe traffic), or probes/scrapes silently depend on CNI behavior and
+	// liveness/readiness failures stall the rollout.
+	for _, want := range []string{
+		"NO :8080 ingress rule",
+		"issue #95",
+		"stall the rollout",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install-proctor.sh TLS warning must mention the :8080 ingress gap (issue #95); missing %q", want)
+		}
+	}
 }
 
 func TestDecisionPointManifest(t *testing.T) {

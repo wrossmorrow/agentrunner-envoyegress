@@ -29,6 +29,14 @@
 #                     would fail against the now TLS-only :8443). Default:
 #                     unset — plaintext h2c.
 #
+#                     NOTE: deploy/networkpolicy.yaml deliberately ships NO
+#                     :8080 ingress rule (issue #95), so in TLS mode kubelet
+#                     probes (and Prometheus scrapes) on :8080 only work if
+#                     your CNI exempts host-originated (kubelet) traffic from
+#                     pod ingress policies — verify that, or add a narrowed
+#                     :8080 ingress rule, or liveness/readiness will fail and
+#                     stall the rollout (the installer warns about this).
+#
 #                     WARNING: do NOT enable until caller-side TLS support
 #                     lands (docs/PROCTOR-AUTH.md caller stage): the in-tree
 #                     decision-point still dials the proctor with plaintext
@@ -121,6 +129,7 @@ if [ "${TLS_ENABLED:-false}" = "true" ]; then
   # the cluster; nothing here runs unless TLS_ENABLED=true, so default
   # installs stay on plaintext h2c.
   echo "WARNING: TLS_ENABLED=true cuts off all in-cluster Resolve traffic until caller-side TLS support lands: the in-tree decision-point dials the proctor with plaintext credentials (no --proctor-ca yet, docs/PROCTOR-AUTH.md). Expect a fail-closed escalation outage, not a security bypass." >&2
+  echo "WARNING: TLS_ENABLED=true moves the kubelet probes (and the documented Prometheus scrape path) onto :8080, but deploy/networkpolicy.yaml deliberately ships NO :8080 ingress rule (issue #95). Verify your CNI exempts host-originated (kubelet) probe traffic from pod ingress policies, or apply a narrowed :8080 ingress rule (e.g. the monitoring namespace per issue #95) — otherwise liveness/readiness will fail and stall the rollout, and scrapes will not land." >&2
   echo "==> TLS_ENABLED: applying cert-manager PKI (deploy/cert-manager.yaml)"
   kctl apply -f deploy/cert-manager.yaml
   kctl -n agentrunner-egress wait \
