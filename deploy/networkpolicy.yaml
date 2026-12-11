@@ -1,7 +1,9 @@
 # NetworkPolicy for the central proctor (cmd/proctor). The proctor serves the
 # escalation intake gRPC surface (EgressService/Resolve) on 8443 plus the
-# /healthz and /metrics debug endpoints on the same listener. It serves no
-# ext_proc port (that is the per-runner decision-point sidecar).
+# /healthz and /metrics debug endpoints on that same listener (migration
+# bridge) and, since issue #86, on a dedicated plain-HTTP health/debug
+# listener on 8080. It serves no ext_proc port (that is the per-runner
+# decision-point sidecar).
 #
 #   - Ingress: TCP 8443 (escalation gRPC) from decision points. The
 #     decision-point sidecar runs inside runner pods, whose namespaces carry
@@ -12,6 +14,16 @@
 #     (namespaceSelector/podSelector, or mTLS + audience verification) before
 #     the proctor can ever allow — see the security gate in
 #     docs/ARCHITECTURE.md.
+#   - Ingress: TCP 8080 (health/debug: GET /healthz + GET /metrics, issue
+#     #86). Admitted from any source because kubelet probes dial the pod IP
+#     from node addresses a NetworkPolicy cannot select on, and the
+#     Prometheus scraping source is not pinned yet. OPERATOR DECISION
+#     (documented here, not shipped): once the scrape path is settled, narrow
+#     this rule — either keep pod-annotation scraping (prometheus.io/scrape
+#     + prometheus.io/port: "8080" annotations on the Deployment pod template
+#     and restrict ingress to the monitoring namespace) or expose 8080 as a
+#     named Service port in deploy/proctor-service.yaml and select the
+#     scraper by label instead.
 #   - Decision-point ingress (Envoy -> sidecar) does NOT belong here: it is
 #     emitted by the agentrunner envoyEgress render (session C) in each runner
 #     namespace, and its API egress (grant watch) gets a matching per-namespace
@@ -46,6 +58,15 @@ spec:
     - ports:
         - protocol: TCP
           port: 8443
+    # Dedicated health/debug listener (issue #86): GET /healthz + GET /metrics.
+    # Admitted from any source: kubelet probes dial the pod IP from node
+    # addresses that cannot be selected on, and the Prometheus scrape source
+    # is not pinned yet. Narrow it (monitoring-namespace selector for
+    # pod-annotation scraping, or a Service-port + scraper selector) once the
+    # scrape path is settled — see the operator note in the header.
+    - ports:
+        - protocol: TCP
+          port: 8080
   egress:
     # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:

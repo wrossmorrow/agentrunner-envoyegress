@@ -1,9 +1,11 @@
 # Central proctor Deployment (cmd/proctor). Per docs/ARCHITECTURE.md the
 # proctor is the source of truth: EgressGrant CR writes (grant writer, see
 # rbac.yaml) and escalation intake from decision points. The image serves the
-# escalation intake gRPC server (EgressService/Resolve) plus GET /healthz and
-# GET /metrics on a single debug listener (default :8443, the settled
-# escalation/ext_proc port). It serves no ext_proc port — that is the
+# escalation intake gRPC server (EgressService/Resolve) on the :8443 debug
+# listener (the settled escalation/ext_proc port; /healthz + /metrics ride it
+# too during the issue #86 migration bridge) plus a dedicated plain-HTTP
+# health/debug listener on --health-addr=:8080 serving GET /healthz +
+# GET /metrics. It serves no ext_proc port — that is the
 # decision-point role (deploy/decision-point.yaml).
 #
 # Service account token: projected (not automounted) and kept at the
@@ -16,6 +18,14 @@
 # and no TokenReview on this path: decision points derive caller identity from
 # the pod's own ServiceAccount (in the runner pod), not from a
 # sidecar-audience TokenReview.
+#
+# Health/debug listener (issue #86): the binary also serves GET /healthz +
+# GET /metrics on a dedicated plain-HTTP --health-addr=:8080 listener (the
+# container port below, matching cmd/decision-point). During the migration
+# bridge the :8443 listener serves the same two endpoints as well, so the
+# probes (still on :8443 here) keep working in either image/manifest roll
+# order; probes and Prometheus scraping may move to :8080 once every rollout
+# has landed (see deploy/networkpolicy.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -48,13 +58,19 @@ spec:
           image: ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0
           imagePullPolicy: IfNotPresent
           # Debug listener: escalation intake gRPC (h2c) + GET /healthz +
-          # GET /metrics, all on :8443 (the settled escalation port). The
-          # binary defaults to this; stated explicitly for operators.
+          # GET /metrics, all on :8443 (the settled escalation port; the
+          # /healthz + /metrics copies are the issue #86 migration bridge).
+          # Dedicated plain-HTTP health/debug listener on :8080 (issue #86).
+          # The binary defaults to both; stated explicitly for operators.
           args:
             - --addr=:8443
+            - --health-addr=:8080
           ports:
             - name: escalation
               containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8080
               protocol: TCP
           securityContext:
             allowPrivilegeEscalation: false
@@ -68,6 +84,10 @@ spec:
             limits:
               cpu: 500m
               memory: 128Mi
+          # Probes stay on :8443 during the issue #86 migration bridge so
+          # they keep passing in either roll order (old and new images both
+          # serve /healthz there); they can move to the health port once
+          # every rollout has landed.
           readinessProbe:
             httpGet:
               path: /healthz

@@ -12,8 +12,9 @@
 //     served by the decision-point on a pod-private Unix domain socket
 //     (no TCP ext_proc listener), no sidecar-audience
 //     flag anywhere, /healthz served by both binaries (decision-point on
-//     :8080; central proctor on its :8443 debug listener alongside the
-//     escalation gRPC surface) — and none
+//     :8080; central proctor on a dedicated :8080 --health-addr listener and,
+//     during the issue #86 migration bridge, on its :8443 debug listener
+//     alongside the escalation gRPC surface) — and none
 //     of the drifted spellings (the old cross-pod ext_proc port, the
 //     sidecar-audience flag) may reappear, see TestSettledContractNoDrift
 //     (which walks deploy/ and images/, including this file, so its
@@ -401,6 +402,13 @@ func TestNetworkPolicy(t *testing.T) {
 	if !strings.Contains(np, "port: 8443") {
 		t.Error("NetworkPolicy must admit 8443 ingress for the escalation gRPC surface")
 	}
+	// Issue #86: the dedicated health/debug listener (:8080) must be
+	// reachable for kubelet probes and Prometheus scraping; the policy
+	// documents the operator decision (pod-annotation vs Service-port
+	// scraping) that narrows it once the scrape path is settled.
+	if !strings.Contains(np, "port: 8080") {
+		t.Error("NetworkPolicy must admit 8080 ingress for the health/debug listener (kubelet probes + scraping)")
+	}
 	if !strings.Contains(np, "deny-only") && !strings.Contains(np, "DENY-ONLY") {
 		t.Error("NetworkPolicy 8443 ingress must be documented as safe only while the surface is deny-only")
 	}
@@ -434,10 +442,14 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"livenessProbe:",
 		"requests:",
 		"limits:",
-		// The proctor serves the escalation gRPC surface + /healthz + /metrics
-		// on the single debug listener :8443 (the settled escalation port).
+		// The proctor serves the escalation gRPC surface on the debug
+		// listener :8443 (the settled escalation port; /healthz + /metrics
+		// ride it too during the issue #86 migration bridge) plus a
+		// dedicated plain-HTTP health/debug listener on :8080.
 		"containerPort: 8443",
 		"--addr=:8443",
+		"containerPort: 8080",
+		"--health-addr=:8080",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
