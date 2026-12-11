@@ -125,6 +125,13 @@ timeouts must exceed the escalation hold duration (see
   invalid policy/grant state; never silently allow on parse or lookup error.
   Audit log shipping stays fail-open so sink outages do not stall or bypass
   enforcement.
+- **Health probes are plain HTTP for kubelet by design.** kubelet probes are
+  `httpGet /healthz` on the `--health-addr :8080` listener (`internal/healthz`);
+  the standard `grpc.health.v1.Health` service exists for gRPC clients (Envoy
+  drain, protocol-level convenience), not kubelet. kubelet's gRPC probe is
+  insecure-only, so TLS adoption makes it a dead end — do not "fix" probes by
+  switching them to `grpc:`. Rationale: `docs/ARCHITECTURE.md` § "Health
+  probes".
 - **Authz/infra-sensitive files are automerge-blocked** (`.github/automerge-policy.json`
   `blockedPaths`): `.github/**`, `**/CODEOWNERS`, `config/crd/**`, `charts/**`,
   `deploy/**`, `images/**`, `go.mod`, `go.sum`. Prefer changes that avoid these;

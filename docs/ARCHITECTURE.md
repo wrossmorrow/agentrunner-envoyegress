@@ -47,8 +47,10 @@ system, not a binary.
 > `/var/run/decision-point/extproc.sock` on a pod-private emptyDir — no TCP
 > ext_proc listener) — one contract: escalation port **8443**, ext_proc on the
 > pod-private UDS, no
-> `--audience` flag, `/healthz` served by both binaries (decision-point on
-> `:8080`; proctor on its `:8443` debug listener).
+> `--audience` flag, `/healthz` served by both binaries on their dedicated
+> `--health-addr :8080` listener (the proctor's earlier `:8443` probe/metrics
+> copies were an issue #86 migration bridge, removed in issue #93 — see
+> [Health probes](#health-probes-http-for-kubelet-grpc-health-for-clients)).
 
 ## Config delivery
 
@@ -368,6 +370,59 @@ posted as an issue or PR comment on the repo that owns the agent workflow.
   dropped per their fail-open shipping rule.
 - ext_proc failure (`failure_mode_allow: false` / `AbortOnProcessorFailure`)
   ⇒ Envoy fails the stream closed.
+
+## Health probes: HTTP for kubelet, gRPC health for clients
+
+Health status is served through two deliberately different mechanisms. The
+split is design, not accident — do not "unify" them or switch kubelet probes
+to `grpc:`.
+
+**The two-mechanism split.**
+
+- **kubelet → plain HTTP `GET /healthz`** (stdlib-only contract,
+  `internal/healthz`: `GET /healthz` → 200 "ok", everything else 404s). Both
+  binaries serve it on their dedicated `--health-addr` listener (default
+  `:8080`) and both manifests probe with `httpGet /healthz`. In UDS mode
+  (issue #78) the decision-point binds the ext_proc Unix socket **before**
+  `/healthz` goes green, so a green `/healthz` gates envoy's startup ordering
+  on an actually-bound ext_proc listener (`deploy/decision-point.yaml`).
+- **gRPC clients → standard `grpc.health.v1.Health`**, not kubelet. The
+  decision-point registers it on its ext_proc gRPC server
+  (`extproc.NewReadyHealthServer`): on shutdown `MarkUnready()` flips it to
+  not-serving, waits out the unready-propagation delay, then GOAWAYs — Envoy
+  observes the drain before streams end. The proctor registers the stock
+  health service on its escalation listener (`:8443`, issue #102) as a
+  protocol-level convenience for gRPC clients, and marks it not-serving
+  before its bounded drain on SIGTERM. In TLS mode
+  (`--tls-cert`/`--tls-key`, issue #87) it stays reachable by TLS-capable
+  gRPC clients on the escalation port.
+
+**Why kubelet does not use gRPC probes.**
+
+- The issue #86 rollout bridge originally served `/healthz` + `/metrics` from
+  the proctor's `:8443` debug listener so old and new images passed probes in
+  either roll order; issue #93 removed that bridge, and probes and scraping
+  now ride the dedicated `:8080` health listener exclusively
+  (`deploy/proctor-deployment.yaml`). Either way the probes were plain HTTP —
+  no rollout ever depended on gRPC probes.
+- Kubelet's `grpc:` probe is **insecure-only** (kubelet cannot speak TLS to a
+  probe target), so once the proctor adopts `--tls-cert`/`--tls-key` a gRPC
+  probe on the escalation port is a dead end *regardless of probe protocol*:
+  TLS adoption forces the probes onto the plain-HTTP `:8080` health
+  listener.
+- Proctor health is a convenience signal, not an enforcement input: its
+  fail-closed clients (decision-points) already treat transport errors on
+  Resolve as deny, so nothing should key enforcement on the proctor's health
+  status.
+
+**Auth interaction (proctor escalation listener).** `--auth-mode`
+`optional|required` forces TLS on the escalation listener, and the
+server-wide `internal/auth` interceptor covers every RPC — unary *and*
+streaming — with **no health-service exemption**: under `required` a tokenless
+`Health/Check` or `Health/Watch` is rejected `Unauthenticated`. That is
+deliberate — the interceptor's stream coverage exists precisely to close
+that hole — and it costs nothing with kubelet, which cannot consume the TLS
+gRPC health endpoint anyway.
 
 ## What the agentrunner render must emit (contract for session C)
 
