@@ -20,6 +20,8 @@ const _ = grpc.SupportPackageIsVersion9
 
 const (
 	EgressService_Resolve_FullMethodName = "/egress.v1.EgressService/Resolve"
+	EgressService_Approve_FullMethodName = "/egress.v1.EgressService/Approve"
+	EgressService_Deny_FullMethodName    = "/egress.v1.EgressService/Deny"
 )
 
 // EgressServiceClient is the client API for EgressService service.
@@ -39,6 +41,26 @@ type EgressServiceClient interface {
 	// not decide on. Always returns a response (never an error-only failure):
 	// transport errors at the call site mean "deny", fail closed.
 	Resolve(ctx context.Context, in *ResolveRequest, opts ...grpc.CallOption) (*ResolveResponse, error)
+	// Approve transitions a pending escalation to an approved grant through
+	// the proctor's validated admin write path (docs/PROCTOR-AUTH.md §3.5):
+	// covering-denial scan, proctor.NewGrant invariants, mandatory TTL
+	// capped at 168h, commit-then-notify. HARD-GATED (issue #91): the RPC
+	// answers FailedPrecondition unless the proctor serves the escalation
+	// listener over TLS AND runs --auth-mode=required, and the TokenReview-
+	// verified caller must hold the `approve` verb on
+	// egress.agentrunner.dev/egressgrants for the target namespace/CR
+	// (SubjectAccessReview, otherwise PermissionDenied). Denials are
+	// terminal: approved is terminal too — a repeat Approve on an approved
+	// escalation answers OK with already_approved=true (idempotent).
+	Approve(ctx context.Context, in *ApproveRequest, opts ...grpc.CallOption) (*ApproveResponse, error)
+	// Deny transitions a pending escalation to the terminal denied state
+	// (spec.state=denied). denied_by/reason are audit-only (log + metric):
+	// the CR carries no deniedBy field, and recording one would require a
+	// config/crd change (denials are closed per-tuple: the record stands
+	// until an operator deletes the CR). Same hard gate as Approve, with
+	// the `deny` verb; repeat Deny on an already-denied escalation is
+	// idempotent (OK, no new commit).
+	Deny(ctx context.Context, in *DenyRequest, opts ...grpc.CallOption) (*DenyResponse, error)
 }
 
 type egressServiceClient struct {
@@ -53,6 +75,26 @@ func (c *egressServiceClient) Resolve(ctx context.Context, in *ResolveRequest, o
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ResolveResponse)
 	err := c.cc.Invoke(ctx, EgressService_Resolve_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *egressServiceClient) Approve(ctx context.Context, in *ApproveRequest, opts ...grpc.CallOption) (*ApproveResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ApproveResponse)
+	err := c.cc.Invoke(ctx, EgressService_Approve_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *egressServiceClient) Deny(ctx context.Context, in *DenyRequest, opts ...grpc.CallOption) (*DenyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(DenyResponse)
+	err := c.cc.Invoke(ctx, EgressService_Deny_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -76,6 +118,26 @@ type EgressServiceServer interface {
 	// not decide on. Always returns a response (never an error-only failure):
 	// transport errors at the call site mean "deny", fail closed.
 	Resolve(context.Context, *ResolveRequest) (*ResolveResponse, error)
+	// Approve transitions a pending escalation to an approved grant through
+	// the proctor's validated admin write path (docs/PROCTOR-AUTH.md §3.5):
+	// covering-denial scan, proctor.NewGrant invariants, mandatory TTL
+	// capped at 168h, commit-then-notify. HARD-GATED (issue #91): the RPC
+	// answers FailedPrecondition unless the proctor serves the escalation
+	// listener over TLS AND runs --auth-mode=required, and the TokenReview-
+	// verified caller must hold the `approve` verb on
+	// egress.agentrunner.dev/egressgrants for the target namespace/CR
+	// (SubjectAccessReview, otherwise PermissionDenied). Denials are
+	// terminal: approved is terminal too — a repeat Approve on an approved
+	// escalation answers OK with already_approved=true (idempotent).
+	Approve(context.Context, *ApproveRequest) (*ApproveResponse, error)
+	// Deny transitions a pending escalation to the terminal denied state
+	// (spec.state=denied). denied_by/reason are audit-only (log + metric):
+	// the CR carries no deniedBy field, and recording one would require a
+	// config/crd change (denials are closed per-tuple: the record stands
+	// until an operator deletes the CR). Same hard gate as Approve, with
+	// the `deny` verb; repeat Deny on an already-denied escalation is
+	// idempotent (OK, no new commit).
+	Deny(context.Context, *DenyRequest) (*DenyResponse, error)
 	mustEmbedUnimplementedEgressServiceServer()
 }
 
@@ -88,6 +150,12 @@ type UnimplementedEgressServiceServer struct{}
 
 func (UnimplementedEgressServiceServer) Resolve(context.Context, *ResolveRequest) (*ResolveResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Resolve not implemented")
+}
+func (UnimplementedEgressServiceServer) Approve(context.Context, *ApproveRequest) (*ApproveResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Approve not implemented")
+}
+func (UnimplementedEgressServiceServer) Deny(context.Context, *DenyRequest) (*DenyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Deny not implemented")
 }
 func (UnimplementedEgressServiceServer) mustEmbedUnimplementedEgressServiceServer() {}
 func (UnimplementedEgressServiceServer) testEmbeddedByValue()                       {}
@@ -128,6 +196,42 @@ func _EgressService_Resolve_Handler(srv interface{}, ctx context.Context, dec fu
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EgressService_Approve_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApproveRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EgressServiceServer).Approve(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EgressService_Approve_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EgressServiceServer).Approve(ctx, req.(*ApproveRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _EgressService_Deny_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DenyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EgressServiceServer).Deny(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EgressService_Deny_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EgressServiceServer).Deny(ctx, req.(*DenyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // EgressService_ServiceDesc is the grpc.ServiceDesc for EgressService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -138,6 +242,14 @@ var EgressService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Resolve",
 			Handler:    _EgressService_Resolve_Handler,
+		},
+		{
+			MethodName: "Approve",
+			Handler:    _EgressService_Approve_Handler,
+		},
+		{
+			MethodName: "Deny",
+			Handler:    _EgressService_Deny_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

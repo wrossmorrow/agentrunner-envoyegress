@@ -105,6 +105,274 @@ func (x *ResolveRequest) GetDecisionPointId() string {
 	return ""
 }
 
+// ApproveRequest approves one pending escalation CR (docs/PROCTOR-AUTH.md
+// §3.5). escalation_ref is "<namespace>/<name>" of the pending escalation.
+// The proctor records the TokenReview-verified caller ServiceAccount
+// alongside approved_by for chain-of-custody; approved_by itself is the
+// human/operator identity surfaced by the approving app.
+type ApproveRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "<namespace>/<name>" of the pending escalation CR (required).
+	EscalationRef string `protobuf:"bytes,1,opt,name=escalation_ref,json=escalationRef,proto3" json:"escalation_ref,omitempty"`
+	// Human operator identity (required; provenance: every approved grant
+	// is attributable).
+	ApprovedBy string `protobuf:"bytes,2,opt,name=approved_by,json=approvedBy,proto3" json:"approved_by,omitempty"`
+	// Granted duration in seconds: positive, capped at 168h (the CRD's CEL
+	// maximum, re-validated server-side).
+	TtlSeconds int64 `protobuf:"varint,3,opt,name=ttl_seconds,json=ttlSeconds,proto3" json:"ttl_seconds,omitempty"`
+	// Optional override for the agent-justifiable host list; empty carries
+	// the escalation's hosts through.
+	Hosts []string `protobuf:"bytes,4,rep,name=hosts,proto3" json:"hosts,omitempty"`
+	// Optional override for the admin-only host list; empty carries the
+	// escalation's list through.
+	AdminHosts []string `protobuf:"bytes,5,rep,name=admin_hosts,json=adminHosts,proto3" json:"admin_hosts,omitempty"`
+	// Optional approval reference (ticket/comment URL) recorded as the
+	// grant's provenance; empty defaults to the escalation CR's own ref.
+	Source        string `protobuf:"bytes,6,opt,name=source,proto3" json:"source,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApproveRequest) Reset() {
+	*x = ApproveRequest{}
+	mi := &file_egress_v1_egress_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveRequest) ProtoMessage() {}
+
+func (x *ApproveRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_egress_v1_egress_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveRequest.ProtoReflect.Descriptor instead.
+func (*ApproveRequest) Descriptor() ([]byte, []int) {
+	return file_egress_v1_egress_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ApproveRequest) GetEscalationRef() string {
+	if x != nil {
+		return x.EscalationRef
+	}
+	return ""
+}
+
+func (x *ApproveRequest) GetApprovedBy() string {
+	if x != nil {
+		return x.ApprovedBy
+	}
+	return ""
+}
+
+func (x *ApproveRequest) GetTtlSeconds() int64 {
+	if x != nil {
+		return x.TtlSeconds
+	}
+	return 0
+}
+
+func (x *ApproveRequest) GetHosts() []string {
+	if x != nil {
+		return x.Hosts
+	}
+	return nil
+}
+
+func (x *ApproveRequest) GetAdminHosts() []string {
+	if x != nil {
+		return x.AdminHosts
+	}
+	return nil
+}
+
+func (x *ApproveRequest) GetSource() string {
+	if x != nil {
+		return x.Source
+	}
+	return ""
+}
+
+type ApproveResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "<namespace>/<name>" of the (now approved) escalation CR.
+	EscalationRef string `protobuf:"bytes,1,opt,name=escalation_ref,json=escalationRef,proto3" json:"escalation_ref,omitempty"`
+	// Set when the target was already approved: a repeat Approve is
+	// refused as a state change but answers OK with this signal
+	// (idempotent/diagnostic), never an error.
+	AlreadyApproved bool `protobuf:"varint,2,opt,name=already_approved,json=alreadyApproved,proto3" json:"already_approved,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ApproveResponse) Reset() {
+	*x = ApproveResponse{}
+	mi := &file_egress_v1_egress_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApproveResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApproveResponse) ProtoMessage() {}
+
+func (x *ApproveResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_egress_v1_egress_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApproveResponse.ProtoReflect.Descriptor instead.
+func (*ApproveResponse) Descriptor() ([]byte, []int) {
+	return file_egress_v1_egress_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ApproveResponse) GetEscalationRef() string {
+	if x != nil {
+		return x.EscalationRef
+	}
+	return ""
+}
+
+func (x *ApproveResponse) GetAlreadyApproved() bool {
+	if x != nil {
+		return x.AlreadyApproved
+	}
+	return false
+}
+
+// DenyRequest denies one pending escalation CR. Denial is terminal per
+// tuple (spec.state=denied; the record stands until deleted).
+type DenyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "<namespace>/<name>" of the pending escalation CR (required).
+	EscalationRef string `protobuf:"bytes,1,opt,name=escalation_ref,json=escalationRef,proto3" json:"escalation_ref,omitempty"`
+	// Human operator identity (required; recorded in the denial audit
+	// trail — log + metric).
+	DeniedBy string `protobuf:"bytes,2,opt,name=denied_by,json=deniedBy,proto3" json:"denied_by,omitempty"`
+	// Optional denial note / source reference; audit-only (the CR schema
+	// carries no denial fields — adding one needs a config/crd change).
+	Reason        string `protobuf:"bytes,3,opt,name=reason,proto3" json:"reason,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DenyRequest) Reset() {
+	*x = DenyRequest{}
+	mi := &file_egress_v1_egress_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DenyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DenyRequest) ProtoMessage() {}
+
+func (x *DenyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_egress_v1_egress_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DenyRequest.ProtoReflect.Descriptor instead.
+func (*DenyRequest) Descriptor() ([]byte, []int) {
+	return file_egress_v1_egress_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *DenyRequest) GetEscalationRef() string {
+	if x != nil {
+		return x.EscalationRef
+	}
+	return ""
+}
+
+func (x *DenyRequest) GetDeniedBy() string {
+	if x != nil {
+		return x.DeniedBy
+	}
+	return ""
+}
+
+func (x *DenyRequest) GetReason() string {
+	if x != nil {
+		return x.Reason
+	}
+	return ""
+}
+
+type DenyResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "<namespace>/<name>" of the denied escalation CR.
+	EscalationRef string `protobuf:"bytes,1,opt,name=escalation_ref,json=escalationRef,proto3" json:"escalation_ref,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DenyResponse) Reset() {
+	*x = DenyResponse{}
+	mi := &file_egress_v1_egress_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DenyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DenyResponse) ProtoMessage() {}
+
+func (x *DenyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_egress_v1_egress_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DenyResponse.ProtoReflect.Descriptor instead.
+func (*DenyResponse) Descriptor() ([]byte, []int) {
+	return file_egress_v1_egress_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *DenyResponse) GetEscalationRef() string {
+	if x != nil {
+		return x.EscalationRef
+	}
+	return ""
+}
+
 type ResolveResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Decision: true allows, false denies. Initial proctor policy is always
@@ -124,7 +392,7 @@ type ResolveResponse struct {
 
 func (x *ResolveResponse) Reset() {
 	*x = ResolveResponse{}
-	mi := &file_egress_v1_egress_proto_msgTypes[1]
+	mi := &file_egress_v1_egress_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -136,7 +404,7 @@ func (x *ResolveResponse) String() string {
 func (*ResolveResponse) ProtoMessage() {}
 
 func (x *ResolveResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_egress_v1_egress_proto_msgTypes[1]
+	mi := &file_egress_v1_egress_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -149,7 +417,7 @@ func (x *ResolveResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResolveResponse.ProtoReflect.Descriptor instead.
 func (*ResolveResponse) Descriptor() ([]byte, []int) {
-	return file_egress_v1_egress_proto_rawDescGZIP(), []int{1}
+	return file_egress_v1_egress_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ResolveResponse) GetAllowed() bool {
@@ -190,14 +458,35 @@ const file_egress_v1_egress_proto_rawDesc = "" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12'\n" +
 	"\x0fservice_account\x18\x03 \x01(\tR\x0eserviceAccount\x12\x16\n" +
 	"\x06reason\x18\x04 \x01(\tR\x06reason\x12*\n" +
-	"\x11decision_point_id\x18\x05 \x01(\tR\x0fdecisionPointId\"\x86\x01\n" +
+	"\x11decision_point_id\x18\x05 \x01(\tR\x0fdecisionPointId\"\xc8\x01\n" +
+	"\x0eApproveRequest\x12%\n" +
+	"\x0eescalation_ref\x18\x01 \x01(\tR\rescalationRef\x12\x1f\n" +
+	"\vapproved_by\x18\x02 \x01(\tR\n" +
+	"approvedBy\x12\x1f\n" +
+	"\vttl_seconds\x18\x03 \x01(\x03R\n" +
+	"ttlSeconds\x12\x14\n" +
+	"\x05hosts\x18\x04 \x03(\tR\x05hosts\x12\x1f\n" +
+	"\vadmin_hosts\x18\x05 \x03(\tR\n" +
+	"adminHosts\x12\x16\n" +
+	"\x06source\x18\x06 \x01(\tR\x06source\"c\n" +
+	"\x0fApproveResponse\x12%\n" +
+	"\x0eescalation_ref\x18\x01 \x01(\tR\rescalationRef\x12)\n" +
+	"\x10already_approved\x18\x02 \x01(\bR\x0falreadyApproved\"i\n" +
+	"\vDenyRequest\x12%\n" +
+	"\x0eescalation_ref\x18\x01 \x01(\tR\rescalationRef\x12\x1b\n" +
+	"\tdenied_by\x18\x02 \x01(\tR\bdeniedBy\x12\x16\n" +
+	"\x06reason\x18\x03 \x01(\tR\x06reason\"5\n" +
+	"\fDenyResponse\x12%\n" +
+	"\x0eescalation_ref\x18\x01 \x01(\tR\rescalationRef\"\x86\x01\n" +
 	"\x0fResolveResponse\x12\x18\n" +
 	"\aallowed\x18\x01 \x01(\bR\aallowed\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x1a\n" +
 	"\bguidance\x18\x03 \x01(\tR\bguidance\x12%\n" +
-	"\x0eescalation_ref\x18\x04 \x01(\tR\rescalationRef2Q\n" +
+	"\x0eescalation_ref\x18\x04 \x01(\tR\rescalationRef2\xcc\x01\n" +
 	"\rEgressService\x12@\n" +
-	"\aResolve\x12\x19.egress.v1.ResolveRequest\x1a\x1a.egress.v1.ResolveResponseBGZEgithub.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1;egressv1b\x06proto3"
+	"\aResolve\x12\x19.egress.v1.ResolveRequest\x1a\x1a.egress.v1.ResolveResponse\x12@\n" +
+	"\aApprove\x12\x19.egress.v1.ApproveRequest\x1a\x1a.egress.v1.ApproveResponse\x127\n" +
+	"\x04Deny\x12\x16.egress.v1.DenyRequest\x1a\x17.egress.v1.DenyResponseBGZEgithub.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1;egressv1b\x06proto3"
 
 var (
 	file_egress_v1_egress_proto_rawDescOnce sync.Once
@@ -211,16 +500,24 @@ func file_egress_v1_egress_proto_rawDescGZIP() []byte {
 	return file_egress_v1_egress_proto_rawDescData
 }
 
-var file_egress_v1_egress_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_egress_v1_egress_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
 var file_egress_v1_egress_proto_goTypes = []any{
 	(*ResolveRequest)(nil),  // 0: egress.v1.ResolveRequest
-	(*ResolveResponse)(nil), // 1: egress.v1.ResolveResponse
+	(*ApproveRequest)(nil),  // 1: egress.v1.ApproveRequest
+	(*ApproveResponse)(nil), // 2: egress.v1.ApproveResponse
+	(*DenyRequest)(nil),     // 3: egress.v1.DenyRequest
+	(*DenyResponse)(nil),    // 4: egress.v1.DenyResponse
+	(*ResolveResponse)(nil), // 5: egress.v1.ResolveResponse
 }
 var file_egress_v1_egress_proto_depIdxs = []int32{
 	0, // 0: egress.v1.EgressService.Resolve:input_type -> egress.v1.ResolveRequest
-	1, // 1: egress.v1.EgressService.Resolve:output_type -> egress.v1.ResolveResponse
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	1, // 1: egress.v1.EgressService.Approve:input_type -> egress.v1.ApproveRequest
+	3, // 2: egress.v1.EgressService.Deny:input_type -> egress.v1.DenyRequest
+	5, // 3: egress.v1.EgressService.Resolve:output_type -> egress.v1.ResolveResponse
+	2, // 4: egress.v1.EgressService.Approve:output_type -> egress.v1.ApproveResponse
+	4, // 5: egress.v1.EgressService.Deny:output_type -> egress.v1.DenyResponse
+	3, // [3:6] is the sub-list for method output_type
+	0, // [0:3] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -237,7 +534,7 @@ func file_egress_v1_egress_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_egress_v1_egress_proto_rawDesc), len(file_egress_v1_egress_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   6,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

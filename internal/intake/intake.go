@@ -221,6 +221,27 @@ type ApprovalEvent struct {
 	// the mTLS/audience gate lands), surfaced here so operators see at
 	// approval time what attribution they are approving.
 	RequestedBy string
+	// CallerSA is the TokenReview-verified calling ServiceAccount for the
+	// Approve RPC path (empty for the break-glass CLI): chain-of-custody
+	// provenance recorded in the audit trail alongside ApprovedBy
+	// (issue #91). Audit-only — the CR schema carries no caller field.
+	CallerSA string
+}
+
+// DenyEvent is the recorded outcome of one admin denial, emitted only after
+// the CR commit succeeded (commit-then-notify). DeniedBy/Reason/CallerSA are
+// audit-only provenance (issue #91): the EgressGrant CR carries no denial
+// fields, so the audit trail is the only denial record.
+type DenyEvent struct {
+	// Ref is the denied escalation CR reference "namespace/name".
+	Ref string
+	// DeniedBy is the operator identity.
+	DeniedBy string
+	// Reason is the optional denial note / source reference.
+	Reason string
+	// CallerSA is the TokenReview-verified calling ServiceAccount (chain of
+	// custody; empty when the caller did not come through the RPC path).
+	CallerSA string
 }
 
 // Notifier records the separately-recorded outcome of a commit (log line +
@@ -231,6 +252,7 @@ type ApprovalEvent struct {
 type Notifier interface {
 	NotifyEscalation(ctx context.Context, ev EscalationEvent) error
 	NotifyApproval(ctx context.Context, ev ApprovalEvent) error
+	NotifyDenial(ctx context.Context, ev DenyEvent) error
 }
 
 // Metrics holds the intake/approval counters on a private registry so the
@@ -240,6 +262,7 @@ type Metrics struct {
 	registry    *prometheus.Registry
 	escalations *prometheus.CounterVec
 	approvals   *prometheus.CounterVec
+	denials     *prometheus.CounterVec
 }
 
 // NewMetrics builds the counters on a fresh registry (nil registry => new).
@@ -257,8 +280,12 @@ func NewMetrics(registry *prometheus.Registry) *Metrics {
 			Name: "agentrunner_egress_approvals_total",
 			Help: "Admin approvals of pending escalations, by outcome.",
 		}, []string{"outcome"}),
+		denials: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "agentrunner_egress_denials_total",
+			Help: "Admin denials of pending escalations, by outcome (audit-only: the CR carries no denial fields).",
+		}, []string{"outcome"}),
 	}
-	registry.MustRegister(m.escalations, m.approvals)
+	registry.MustRegister(m.escalations, m.approvals, m.denials)
 	return m
 }
 
@@ -291,18 +318,37 @@ func (n *LogNotifier) NotifyEscalation(_ context.Context, ev EscalationEvent) er
 	return nil
 }
 
-// NotifyApproval records an admin approval outcome.
+// NotifyApproval records an admin approval outcome. CallerSA (when set) is
+// the TokenReview-verified calling ServiceAccount — chain-of-custody
+// provenance next to approved_by (issue #91).
 func (n *LogNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error {
 	if n.Logger != nil {
 		n.Logger.Info("escalation approved",
 			slog.String("ref", ev.Ref),
 			slog.String("approved_by", ev.ApprovedBy),
+			slog.String("caller_sa", ev.CallerSA),
 			slog.String("requested_by_unverified", ev.RequestedBy),
 			slog.Any("hosts", ev.Hosts),
 			slog.Duration("ttl", ev.TTL))
 	}
 	if n.Metrics != nil {
 		n.Metrics.approvals.WithLabelValues(OutcomeApproved).Inc()
+	}
+	return nil
+}
+
+// NotifyDenial records an admin denial outcome (audit-only provenance: the
+// CR carries no denied_by/reason fields — issue #91).
+func (n *LogNotifier) NotifyDenial(_ context.Context, ev DenyEvent) error {
+	if n.Logger != nil {
+		n.Logger.Info("escalation denied",
+			slog.String("ref", ev.Ref),
+			slog.String("denied_by", ev.DeniedBy),
+			slog.String("reason", ev.Reason),
+			slog.String("caller_sa", ev.CallerSA))
+	}
+	if n.Metrics != nil {
+		n.Metrics.denials.WithLabelValues(OutcomeCommitted).Inc()
 	}
 	return nil
 }
@@ -325,6 +371,8 @@ type Server struct {
 	// resolveAllowlist holds non-ServiceAccount caller usernames explicitly
 	// allowed through Resolve identity binding (issue #90); none by default.
 	resolveAllowlist map[string]struct{}
+	approver         *Approver // admin Approve/Deny RPC path (issue #91)
+	writeGate        WriteGate // hard gate for the Approve/Deny RPCs (issue #91)
 }
 
 // ServerOption customizes a Server.
@@ -427,6 +475,11 @@ func NewServer(store Store, notifier Notifier, logger *slog.Logger, opts ...Serv
 
 // SetMetrics wires the counters (nil-safe; used by the binary's wiring).
 func (s *Server) SetMetrics(m *Metrics) { s.metrics = m }
+
+// SetWriteGate wires the Approve/Deny RPC gate's SubjectAccessReview
+// authorizer after construction (nil-safe; used by the binary's wiring:
+// the kubernetes clientset only exists when --auth-mode is not off).
+func (s *Server) SetWriteGate(g WriteGate) { s.writeGate = g }
 
 // Resolve answers a decision point's "can't decide" call.
 //

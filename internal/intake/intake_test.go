@@ -19,6 +19,7 @@ import (
 type fakeNotifier struct {
 	escalations []EscalationEvent
 	approvals   []ApprovalEvent
+	denials     []DenyEvent
 	fail        error
 }
 
@@ -35,6 +36,14 @@ func (f *fakeNotifier) NotifyApproval(_ context.Context, ev ApprovalEvent) error
 		return f.fail
 	}
 	f.approvals = append(f.approvals, ev)
+	return nil
+}
+
+func (f *fakeNotifier) NotifyDenial(_ context.Context, ev DenyEvent) error {
+	if f.fail != nil {
+		return f.fail
+	}
+	f.denials = append(f.denials, ev)
 	return nil
 }
 
