@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -291,6 +292,40 @@ func TestVerifyCacheTTLExpiry(t *testing.T) {
 	}
 	if len(r.requests) != 2 {
 		t.Fatalf("expired entry must re-review, got %d reviews", len(r.requests))
+	}
+}
+
+func TestCacheSetSweepsExpiredEntries(t *testing.T) {
+	// Projected SA tokens rotate, so every refresh yields a fresh cache
+	// key. set() must sweep expired entries on write, or dead entries
+	// accumulate for the lifetime of the process.
+	c := newTTLCache(time.Minute)
+	clock := time.Unix(1700000000, 0)
+	c.now = func() time.Time { return clock }
+
+	for i := range 10 {
+		c.set(fmt.Sprintf("key-%d", i), "v")
+	}
+	if len(c.entries) != 10 {
+		t.Fatalf("entries = %d, want 10 before expiry", len(c.entries))
+	}
+
+	// A new (rotated) key is written after the TTL elapsed: all the old
+	// entries must be swept, leaving only the new one.
+	clock = clock.Add(time.Minute + time.Second)
+	c.set("rotated-token", "v")
+	if len(c.entries) != 1 {
+		t.Fatalf("entries = %d after sweep, want 1 (only the fresh key)", len(c.entries))
+	}
+	if v, ok := c.get("rotated-token"); !ok || v != "v" {
+		t.Fatalf("fresh entry must survive the sweep, got (%v, %v)", v, ok)
+	}
+
+	// Entries still within the TTL must not be swept.
+	clock = clock.Add(30 * time.Second)
+	c.set("key-b", "v")
+	if len(c.entries) != 2 {
+		t.Fatalf("entries = %d, want 2 (unexpired entries must survive)", len(c.entries))
 	}
 }
 

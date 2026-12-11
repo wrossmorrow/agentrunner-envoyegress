@@ -372,5 +372,15 @@ func (c *ttlCache) get(key string) (any, bool) {
 func (c *ttlCache) set(key string, value any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.entries[key] = cacheEntry{value: value, expires: c.now().Add(c.ttl)}
+	now := c.now()
+	// Sweep expired entries on write: projected SA tokens rotate, so each
+	// refresh yields a fresh cache key. Without the sweep, dead entries
+	// would accumulate for the lifetime of the process (the TTL bounds
+	// staleness, not memory).
+	for k, e := range c.entries {
+		if !now.Before(e.expires) {
+			delete(c.entries, k)
+		}
+	}
+	c.entries[key] = cacheEntry{value: value, expires: now.Add(c.ttl)}
 }
