@@ -196,7 +196,10 @@ Constraints and consequences:
   may ever upgrade to an authoritative verdict, the channel needs mTLS — or
   at minimum SA-token authn plus a restrictive proctor ingress
   NetworkPolicy admitting only decision-point identities. Plaintext must
-  never carry live allow verdicts; enforcement never rides on it.
+  never carry live allow verdicts; enforcement never rides on it. See
+  [`docs/PROCTOR-AUTH.md`](PROCTOR-AUTH.md) for the planned `cert-manager` TLS
+  + `TokenReview`/`SubjectAccessReview` authn/authz design and staged
+  rollout to make central `proctor` the sole in-cluster CR writer.
 
 ## Egress denial convention (ratified)
 
