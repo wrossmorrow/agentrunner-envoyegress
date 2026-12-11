@@ -98,13 +98,15 @@ timeouts must exceed the escalation hold duration (see
 - **Fail-closed enforcement, fail-open recording.** A CR-write failure still
   answers **deny** (fail closed) with no notification; audit/notification
   sink outages never stall or bypass enforcement.
-- **Plaintext-channel limitation (issue #33).** The decision-point→proctor
-  Resolve channel is plaintext gRPC (`internal/proctorsrv.DialProctor`), so
-  callers are unauthenticated. That is safe only because the proctor is
-  **deny-only**: it records escalations but never answers `Allowed=true`.
-  Before any allow answer can be honored, the channel needs mTLS (or SA-token
-  authn plus a restrictive proctor ingress NetworkPolicy). Plaintext must
-  never carry live allow decisions.
+- **Authenticated escalation channel (issue #33, closed by #93).** The
+  decision-point→proctor Resolve channel is mandatorily authenticated:
+  `internal/proctorsrv.DialProctor` refuses plaintext dials — TLS (pinned
+  CA via `--proctor-ca`) plus a projected-SA-token bearer
+  (`--proctor-token`, audience `agentrunner-egress-proctor`) on every RPC —
+  and the proctor serves `:8443` as TLS gRPC only with
+  `--auth-mode=required` (TokenReview). Enforcement still never rides the
+  channel: a remote `Allowed=true` is a hint re-validated against the
+  decision-point's own grant cache. Plaintext must never come back.
 
 ## Verification
 

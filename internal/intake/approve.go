@@ -157,15 +157,16 @@ var ErrInvalidRequest = errors.New("intake: invalid request")
 // becomes the operator, and spec.source (ApprovalRef) records the approval
 // reference (default: the escalation CR's own reference).
 //
-// Trust caveat: spec.requestedBy is caller-asserted. Until the intake
-// surface is authenticated (mTLS + audience gate), the recorded requester is
-// unverified input: anyone who can reach the intake port can file a pending
+// Trust caveat: spec.requestedBy is caller-asserted. The Resolve intake
+// surface is authenticated transport-wise (TLS + --auth-mode=required, issue
+// #93 closing #33), but the RPC still carries no per-caller identity beyond
+// the decision-point's own SA: the recorded requester remains attributed
+// input — a compromised or misconfigured decision-point can file a pending
 // escalation attributed to an arbitrary namespace/SA, and the deterministic
 // name only dedups identical (host, ns, sa) tuples. Operators approving from
-// the pending list are approving unverified attribution — treat RequestedBy
-// as a hint, not an identity, and do not relax the deny-only network policy
-// before the authentication gate lands. The recorded (unverified) requester
-// is surfaced in the approval notification for operator visibility.
+// the pending list are approving caller-asserted attribution — treat
+// RequestedBy as a hint, not a verified identity. The recorded requester is
+// surfaced in the approval notification for operator visibility.
 //
 // It returns the approved CR's reference ("namespace/name").
 func (a *Approver) Approve(ctx context.Context, req ApproveRequest) (string, error) {

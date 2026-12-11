@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,10 +25,10 @@ import (
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 )
 
-// Issue #89 dial tests: the opt-in authenticated TLS escalation dial verifies
-// against a test CA (documented SANs), the per-RPC bearer only ever rides
-// TLS, token rotation is picked up per RPC, and the plaintext path is
-// unchanged when no CA is configured.
+// Issue #89/#93 dial tests: the authenticated TLS escalation dial verifies
+// against a test CA (documented SANs) and the per-RPC bearer only ever
+// rides TLS; the plaintext path is REFUSED when no CA is configured (issue
+// #93 closing #33 — no migration-bridge fallback).
 
 // resolveRecorder is an EgressService test server that records the
 // authorization metadata of every Resolve it receives.
@@ -173,27 +174,24 @@ var proctorServiceDNSNames = []string{
 	"agentrunner-envoyegress.agentrunner-egress.svc.cluster.local",
 }
 
-// TestDialProctorPlaintextUnchangedWhenUnset: no CA configured is the
-// pre-#89 plaintext dial — unchanged, and no bearer rides it.
-func TestDialProctorPlaintextUnchangedWhenUnset(t *testing.T) {
+// TestDialProctorRejectsPlaintextDialWhenCAUnset: issue #93 (closing #33)
+// — the plaintext dial fallback is gone. An unset ProctorTLS (or a
+// token-only config without a CA) is a dial-time error, never a plaintext
+// connection: no bearer can ride plaintext, and the proctor serves TLS with
+// --auth-mode=required, so a plaintext dial would authenticate nobody.
+func TestDialProctorRejectsPlaintextDialWhenCAUnset(t *testing.T) {
 	addr, rec := startProctor(t, nil)
-	resolver, closeProctor, err := DialProctor(context.Background(), addr, ProctorTLS{})
-	if err != nil {
-		t.Fatalf("DialProctor: %v", err)
-	}
-	defer closeProctor() //nolint:errcheck
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	resp, err := resolver.Resolve(ctx, &egressv1.ResolveRequest{Host: "pypi.org"})
-	if err != nil {
-		t.Fatalf("plaintext Resolve over unset ProctorTLS: %v", err)
+	if _, _, err := DialProctor(context.Background(), addr, ProctorTLS{}); err == nil {
+		t.Fatal("DialProctor accepted a plaintext dial (no CA), want the issue #93 refusal")
+	} else if !strings.Contains(err.Error(), "--proctor-ca") {
+		t.Errorf("plaintext dial error %v does not mention --proctor-ca", err)
 	}
-	if !resp.GetAllowed() {
-		t.Error("plaintext Resolve response missing allowed=true")
-	}
-	if got := rec.authed; len(got) != 0 {
-		t.Errorf("plaintext dial attached auth metadata %v, want none (bearer is TLS-only)", got)
+
+	// Nothing reached the (plaintext) server: the refusal happens at dial
+	// setup, before any RPC.
+	if got := len(rec.authed); got != 0 {
+		t.Errorf("refused plaintext dial delivered %d request(s), want 0", got)
 	}
 }
 
@@ -400,30 +398,19 @@ func TestDialProctorMissingTokenFileFailsFastAtStartup(t *testing.T) {
 	}
 }
 
-// TestDialProctorTokenWithoutCAStaysPlaintextNoBearer: a token configured
-// without a CA never rides the dial (cmd/decision-point rejects the pair at
-// startup; this pins the library-level guarantee that the bearer is only
-// ever attached over TLS).
-func TestDialProctorTokenWithoutCAStaysPlaintextNoBearer(t *testing.T) {
+// TestDialProctorTokenWithoutCARejected: a token configured without a CA
+// is refused outright (issue #93): the bearer must only ever ride TLS, so
+// DialProctor will not build a plaintext transport to smuggle it toward
+// (cmd/decision-point also rejects the pair at startup).
+func TestDialProctorTokenWithoutCARejected(t *testing.T) {
 	addr, rec := startProctor(t, nil)
 	tokenFile := writeTokenFile(t, t.TempDir(), "never-attached")
 
-	resolver, closeProctor, err := DialProctor(context.Background(), addr, ProctorTLS{TokenFile: tokenFile})
-	if err != nil {
-		t.Fatalf("DialProctor: %v", err)
+	if _, _, err := DialProctor(context.Background(), addr, ProctorTLS{TokenFile: tokenFile}); err == nil {
+		t.Fatal("DialProctor accepted a token-without-CA dial, want the issue #93 refusal")
 	}
-	defer closeProctor() //nolint:errcheck
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := resolver.Resolve(ctx, &egressv1.ResolveRequest{Host: "pypi.org"}); err != nil {
-		t.Fatalf("plaintext dial with a token configured: %v", err)
-	}
-	rec.mu.Lock()
-	got := append([]string(nil), rec.authed...)
-	rec.mu.Unlock()
-	if len(got) != 0 {
-		t.Errorf("plaintext dial attached bearer %v, want none", got)
+	if got := len(rec.authed); got != 0 {
+		t.Errorf("refused dial delivered %d request(s), want 0", got)
 	}
 }
 

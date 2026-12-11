@@ -1,17 +1,19 @@
-// Opt-in authenticated TLS for the decision-point → proctor escalation
-// dial (issue #89, docs/PROCTOR-AUTH.md §2): a CA-file root pool verifying
-// the proctor's serving certificate (re-read on rotation), and an audience
-// -scoped projected ServiceAccount token attached as a per-RPC Bearer that
-// re-reads the mounted token file per RPC (kubelet rotates projected tokens
-// hourly). No CA supplied keeps today's plaintext dial, so old/new
-// decision-point↔proctor pairs coexist while operators opt in.
+// Authenticated TLS for the decision-point → proctor escalation dial
+// (issue #89, enforced by issue #93 closing #33; docs/PROCTOR-AUTH.md §2):
+// a CA-file root pool verifying the proctor's serving certificate
+// (re-read on rotation), and an audience-scoped projected ServiceAccount
+// token attached as a per-RPC Bearer that re-reads the mounted token file
+// per RPC (kubelet rotates projected tokens hourly). The dial is
+// MANDATORILY authenticated: with no CA configured DialProctor fails
+// instead of falling back to plaintext (the plaintext-Resolve channel of
+// issue #33 is closed).
 //
 // The bearer is NEVER attached over plaintext: RequireTransportSecurity is
-// true and DialProctor only wires it when the CA file (and therefore TLS) is
-// configured. Verdict semantics do not change — a proctor Allowed=true
-// answer remains a hint re-validated against the decision-point's own grant
-// cache (escalation.go), so an authentication failure only degrades the hold
-// to the ordinary structured 403 (fail-open shipping, fail-closed verdicts).
+// true, and the TLS transport is the only dial mode. Verdict semantics do
+// not change — a proctor Allowed=true answer remains a hint re-validated
+// against the decision-point's own grant cache (escalation.go), so an
+// authentication failure only degrades the hold to the ordinary structured
+// 403 (fail-open shipping, fail-closed verdicts).
 package proctorsrv
 
 import (
@@ -26,32 +28,36 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
-// ProctorTLS configures the opt-in authenticated TLS escalation dial.
+// ProctorTLS configures the authenticated TLS escalation dial.
 //
 // Both fields are paths into files mounted into the pod (a ConfigMap
-// ca.crt and a projected ServiceAccount token). Zero value (both empty) is
-// the pre-#89 plaintext dial. cmd/decision-point enforces both-or-neither at
-// startup so a bearer never rides plaintext; DialProctor itself still refuses
-// to attach the bearer unless CAFile is set (TLS).
+// ca.crt and a projected ServiceAccount token). Both are required whenever
+// a proctor address is configured (issue #93): cmd/decision-point enforces
+// it at startup, and DialProctor itself refuses a CA-less (plaintext) dial.
+// The bearer is only ever attached over the TLS transport.
 type ProctorTLS struct {
 	// CAFile is the PEM CA bundle verifying the proctor's serving leaf
 	// (the DNS SANs documented in docs/PROCTOR-AUTH.md §3.1:
 	// agentrunner-envoyegress.agentrunner-egress.svc[.cluster.local]).
 	// The file is re-read when it changes on disk (trust-anchor rotation
 	// without a pod restart); the previous pool keeps serving if a
-	// rotation-in-flight read fails (stale CAs only fail closed).
+	// rotation-in-flight read fails (stale CAs only fail closed). Required.
 	CAFile string
 	// TokenFile is the projected ServiceAccount token (audience
 	// agentrunner-egress-proctor) attached as a per-RPC Bearer. It is
 	// re-read per RPC, so kubelet's periodic token rotation is picked up
-	// without reconnecting. Ignored (never attached) without CAFile.
+	// without reconnecting. Optional at the library level (the token only
+	// ever rides TLS), but REQUIRED in practice: cmd/decision-point refuses
+	// --proctor-address without both files, and a tokenless caller is
+	// rejected by the proctor's --auth-mode=required.
 	TokenFile string
 }
 
-// Enabled reports whether the authenticated TLS dial is configured.
+// Enabled reports whether the authenticated TLS dial is configured (a CA
+// file is present). DialProctor no longer offers a plaintext mode, so a
+// false result is a dial-time error, not a fallback.
 func (c ProctorTLS) Enabled() bool { return c.CAFile != "" }
 
 // caPoolProvider serves a *x509.CertPool loaded from a CA file, re-reading
@@ -265,13 +271,15 @@ func (b *fileBearer) GetRequestMetadata(context.Context, ...string) (map[string]
 // there by mistake.
 func (b *fileBearer) RequireTransportSecurity() bool { return true }
 
-// dialOptions returns the gRPC dial options for the opt-in authenticated
-// TLS dial. CAFile unset is the pre-#89 plaintext dial (insecure
-// credentials, no bearer). With a CA file the dial verifies the leaf over
-// TLS and, when a token file is configured, attaches the per-RPC bearer.
+// dialOptions returns the gRPC dial options for the authenticated TLS dial.
+// The dial is mandatorily authenticated (issue #93 closing #33): with no
+// CA file there is no fallback — the plaintext dial the pre-#89 code kept
+// for the migration bridge is refused, because the proctor now serves TLS
+// with --auth-mode=required and a plaintext caller is unauthenticated. A
+// configured token file attaches the per-RPC bearer (still TLS-only).
 func (cfg ProctorTLS) dialOptions() ([]grpc.DialOption, error) {
 	if !cfg.Enabled() {
-		return []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())}, nil
+		return nil, fmt.Errorf("proctor dial requires a CA bundle (--proctor-ca): the plaintext dial fallback is removed (issue #93 closing #33)")
 	}
 	provider, err := newCAPoolProvider(cfg.CAFile)
 	if err != nil {

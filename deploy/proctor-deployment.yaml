@@ -1,43 +1,37 @@
 # Central proctor Deployment (cmd/proctor). Per docs/ARCHITECTURE.md the
 # proctor is the source of truth: EgressGrant CR writes (grant writer, see
 # rbac.yaml) and escalation intake from decision points. The image serves the
-# escalation intake gRPC server (EgressService/Resolve) on the :8443 debug
-# listener (the settled escalation/ext_proc port; /healthz + /metrics ride it
-# too during the issue #86 migration bridge) plus a dedicated plain-HTTP
-# health/debug listener on --health-addr=:8080 serving GET /healthz +
-# GET /metrics. It serves no ext_proc port — that is the
-# decision-point role (deploy/decision-point.yaml).
+# escalation intake gRPC server (EgressService/Resolve) on the :8443 listener
+# as TLS gRPC ONLY (issue #93, the transport-auth cutover closing #33), plus
+# a dedicated plain-HTTP health/debug listener on --health-addr=:8080 serving
+# GET /healthz + GET /metrics. The /healthz + /metrics copies that shared
+# :8443 during the issue #86 migration bridge are removed from the binary;
+# kubelet probes and Prometheus scraping target :8080. It serves no ext_proc
+# port — that is the decision-point role (deploy/decision-point.yaml).
+#
+# TLS + auth is mandatory here (docs/PROCTOR-AUTH.md §4 Stage 6): the
+# --tls-cert/--tls-key pair comes from Secret/proctor-tls, issued by the
+# cert-manager PKI in deploy/cert-manager.yaml (bootstrap Issuer -> proctor-ca
+# -> proctor-ca-issuer -> proctor-tls; install-proctor.sh applies it and
+# waits for Certificate/proctor-tls Ready before this Deployment). cmd/proctor
+# reloads the pair live via tls.Config.GetCertificate, so cert-manager's 90-
+# day leaf rotation needs no restarts. --auth-mode=required verifies every
+# caller's projected ServiceAccount token (audience
+# agentrunner-egress-proctor) via TokenReview and rejects unauthenticated
+# calls — the plaintext h2c fallback and the unauthenticated Resolve channel
+# of issue #33 are closed. decision-point dials mandatorily with
+# --proctor-ca + --proctor-token (issue #93).
 #
 # Service account token: projected (not automounted) and kept at the
 # cluster's default API audience so the proctor can reach the Kubernetes API
-# for grant writes. The projection carries the full client-go InClusterConfig
-# trio — token, ca.crt (from the auto-provisioned kube-root-ca.crt ConfigMap)
-# and namespace (downwardAPI): InClusterConfig() fails before any request when
-# ca.crt or namespace is missing, so a token-only projection would leave the
-# grant-write path unable to reach the API at all. There is no audience flag
-# and no TokenReview on this path: decision points derive caller identity from
-# the pod's own ServiceAccount (in the runner pod), not from a
-# sidecar-audience TokenReview.
-#
-# Health/debug listener (issue #86): the binary also serves GET /healthz +
-# GET /metrics on a dedicated plain-HTTP listener on :8080 (the container
-# port below, matching cmd/decision-point), taken from the --health-addr
-# binary default — this Deployment intentionally does NOT pass the flag:
-# the image tag below is mutable with IfNotPresent, and a node with the
-# pre-#86 binary cached would exit 1 on the unknown flag, defeating the
-# either-roll-order migration bridge (new binary defaults to :8080; old
-# binary ignores it entirely). During the migration bridge the :8443
-# listener serves the same two endpoints as well, so the probes (still on
-# :8443 here) keep working in either image/manifest roll order; probes and
-# Prometheus scraping may move to :8080 once every rollout has landed (see
-# deploy/networkpolicy.yaml).
-#
-# Opt-in TLS (issue #87): the binary accepts --tls-cert/--tls-key to serve
-# the :8443 escalation listener over TLS (live-reloaded via
-# tls.Config.GetCertificate) instead of plaintext h2c. This reference
-# manifest deliberately stays on the h2c default; the TLS flags and the
-# Secret/proctor-tls mount are wired in only by `deploy/install-proctor.sh`
-# with TLS_ENABLED=true (opt-in cert-manager PKI, deploy/cert-manager.yaml).
+# for grant writes, TokenReviews, and SubjectAccessReviews. The projection
+# carries the full client-go InClusterConfig trio — token, ca.crt (from the
+# auto-provisioned kube-root-ca.crt ConfigMap) and namespace (downwardAPI):
+# InClusterConfig() fails before any request when ca.crt or namespace is
+# missing, so a token-only projection would leave the grant-write path unable
+# to reach the API at all. There is no audience flag on this projection: it
+# is the proctor's own API credential, distinct from the caller-facing
+# agentrunner-egress-proctor-audience tokens decision-points present.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,15 +63,16 @@ spec:
         - name: proctor
           image: ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0
           imagePullPolicy: IfNotPresent
-          # Debug listener: escalation intake gRPC (h2c) + GET /healthz +
-          # GET /metrics, all on :8443 (the settled escalation port; the
-          # /healthz + /metrics copies are the issue #86 migration bridge).
-          # The dedicated plain-HTTP health/debug listener on :8080
-          # (issue #86) runs on the --health-addr binary default; do NOT
-          # pass the flag here (pre-#86 cached images would reject it and
-          # CrashLoopBackOff — see the header comment).
+          # :8443 is a TLS gRPC-only escalation listener (EgressService);
+          # probes and scraping ride the plain-HTTP :8080 health listener
+          # (explicit --health-addr since issue #93; the pre-#93 migration
+          # bridge that also served /healthz + /metrics on :8443 is gone).
           args:
             - --addr=:8443
+            - --tls-cert=/etc/proctor/tls/tls.crt
+            - --tls-key=/etc/proctor/tls/tls.key
+            - --auth-mode=required
+            - --health-addr=:8080
           ports:
             - name: escalation
               containerPort: 8443
@@ -97,25 +92,27 @@ spec:
             limits:
               cpu: 500m
               memory: 128Mi
-          # Probes stay on :8443 during the issue #86 migration bridge so
-          # they keep passing in either roll order (old and new images both
-          # serve /healthz there); they can move to the health port once
-          # every rollout has landed.
+          # Probes ride the plain-HTTP health listener: kubelet httpGet is
+          # plain HTTP and fails against the TLS-only :8443 listener
+          # (docs/PROCTOR-AUTH.md §3.2).
           readinessProbe:
             httpGet:
               path: /healthz
-              port: escalation
+              port: health
             initialDelaySeconds: 2
             periodSeconds: 10
           livenessProbe:
             httpGet:
               path: /healthz
-              port: escalation
+              port: health
             initialDelaySeconds: 10
             periodSeconds: 20
           volumeMounts:
             - name: kube-api-token
               mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: proctor-tls
+              mountPath: /etc/proctor/tls
               readOnly: true
       volumes:
         - name: kube-api-token
@@ -136,3 +133,6 @@ spec:
                     - path: namespace
                       fieldRef:
                         fieldPath: metadata.namespace
+        - name: proctor-tls
+          secret:
+            secretName: proctor-tls

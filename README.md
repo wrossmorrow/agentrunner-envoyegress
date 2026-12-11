@@ -12,15 +12,16 @@ Fail-closed, two-role network egress controls for Kubernetes agent pods (Go 1.26
 Runner Pod                                     Central Control Plane (agentrunner-egress)
 +-----------------------------------------+    +------------------------------------------+
 | agent container                         |    | proctor (cmd/proctor)                    |
-|   HTTP_PROXY / HTTPS_PROXY              |    |   :8443 h2c EgressService/Resolve        |
-|   -> http://127.0.0.1:10000             |    |   :8080 /healthz, /metrics               |
+|   HTTP_PROXY / HTTPS_PROXY              |    |   :8443 TLS gRPC EgressService           |
+|   -> http://127.0.0.1:10000             |    |   (auth-mode=required)                    |
+|         |                               |    |   :8080 /healthz, /metrics               |
 |         |                               |    |   pending-CR reaper                      |
 |         v                               |    |   proctor approve / watch-comments       |
 | envoy sidecar                           |    +------------------------------------------+
 |   127.0.0.1:10000                       |          ^                       |
-|   CONNECT + dynamic_forward_proxy       |          | gRPC Resolve          | CR writes
-|         | ext_proc (gRPC/h2c) via UDS   |          | (deny-only /          | (single source
-|         v                               |          |  escalation intake)   |  of truth)
+|   CONNECT + dynamic_forward_proxy       |          | TLS gRPC Resolve  | CR writes
+|         | ext_proc (gRPC/h2c) via UDS   |          | (escalation      | (single source
+|         v                               |          |  intake)          |  of truth)
 | decision-point sidecar                  |          |                       v
 |   (cmd/decision-point)                  |    +------------------------------------------+
 |   /var/run/decision-point/extproc.sock  |    | Kubernetes API                           |
@@ -31,7 +32,7 @@ Runner Pod                                     Central Control Plane (agentrunne
 
 The system splits responsibilities across two binaries in one Go module:
 
-- **`cmd/proctor` (central control plane):** Runs the `EgressService/Resolve` gRPC intake server on `:8443`, `/healthz` + `/metrics` on the dedicated `:8080` health listener (issue #86; mirrored on `:8443` during the migration bridge), the pending-escalation reaper, the `proctor approve` CLI write path, and `proctor watch-comments` for `/egress-request` PR/issue comments. The Kubernetes API is the single source of truth — there is no private proctor-side grant store.
+- **`cmd/proctor` (central control plane):** Runs the `EgressService/Resolve` gRPC intake server on `:8443` as a TLS-only listener with `--auth-mode=required` caller authentication (issue #93, closing #33), `/healthz` + `/metrics` on the dedicated `:8080` health listener (issue #86; the pre-#93 `:8443` migration-bridge copies are removed), the pending-escalation reaper, the `proctor approve` CLI write path, and `proctor watch-comments` for `/egress-request` PR/issue comments. The Kubernetes API is the single source of truth — there is no private proctor-side grant store.
 - **`cmd/decision-point` (per-runner sidecar):** Built on `wrossmorrow/envoy-extproc-sdk-go`. Makes **local** allow/deny decisions from static `--allow` rules plus a namespaced `EgressGrant` informer cache — ext_proc is served on the pod-private Unix domain socket `/var/run/decision-point/extproc.sock` (issue #78), with `/healthz` on `:8080` — with a bounded best-effort escalation hold and no per-request dependency on the central proctor for normal allows or denials.
 
 ## How it works
@@ -167,7 +168,7 @@ bash deploy/smoke-test/smoke-test.sh
 ## Security posture & current limitations
 
 - **Fail-closed enforcement, fail-open recording:** Missing or invalid hosts, unsynced or unreachable grant caches, pending/denied/expired CRs, and sidecar failures (`failure_mode_allow: false` / `AbortOnProcessorFailure: true`) always deny. Audit logging and intake notifications fail open so sink outages never stall or bypass enforcement.
-- **Plaintext `Resolve` channel ([#33](https://github.com/wrossmorrow/agentrunner-envoyegress/issues/33)):** `decision-point → proctor` `EgressService/Resolve` currently runs over plaintext h2c gRPC. This remains safe because `decision-point` treats any `Allowed=true` response as an advisory hint only and re-validates locally against its own Kubernetes `EgressGrant` informer cache before admitting traffic. Transport authentication (mTLS or ServiceAccount-token authn plus restrictive ingress `NetworkPolicy`) is required before trusting remote allow answers directly.
+- **Authenticated `Resolve` channel ([#33](https://github.com/wrossmorrow/agentrunner-envoyegress/issues/33), closed by [#93](https://github.com/wrossmorrow/agentrunner-envoyegress/issues/93)):** the `decision-point → proctor` `EgressService/Resolve` channel is mandatorily authenticated: `DialProctor` refuses plaintext dials and always dials TLS (pinned CA via `--proctor-ca`) with a projected ServiceAccount bearer (`--proctor-token`, audience `agentrunner-egress-proctor`), and the proctor serves `:8443` as TLS gRPC only with `--auth-mode=required` (TokenReview). Enforcement still never rides the channel: `decision-point` treats any `Allowed=true` response as an advisory hint only and re-validates locally against its own Kubernetes `EgressGrant` informer cache before admitting traffic.
 - **Packaging ([#45](https://github.com/wrossmorrow/agentrunner-envoyegress/issues/45)):** Deployment uses raw Kubernetes manifests and `deploy/install-proctor.sh`; Helm chart packaging is tracked separately.
 
 ## Development & verification

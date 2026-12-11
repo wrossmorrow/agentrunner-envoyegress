@@ -8,10 +8,10 @@ Envoy bootstrap template, and the decision-point reference manifest. See
 per-runner `cmd/decision-point` sidecar) and the settled contract: escalation
 port **8443**, ext_proc on a pod-private Unix domain socket (issue #78), no
 sidecar-audience flag (identity comes from the
-pod's own ServiceAccount), `/healthz` served by both binaries (decision-point
-on `:8080`; central proctor on a dedicated `:8080` `--health-addr` listener
-and, during the issue #86 migration bridge, on its `:8443` debug listener
-alongside the escalation gRPC surface).
+pod's own ServiceAccount), `/healthz` served by both binaries on a dedicated
+`:8080` `--health-addr` listener. The `:8443` escalation listener is TLS
+gRPC only with `--auth-mode=required` caller auth (issue #93, closing #33 —
+the issue #86 `:8443` `/healthz` + `/metrics` migration bridge is removed).
 
 > These paths (`config/crd/**`, `deploy/**`, `images/**`) are
 > automerge-blocked per `.github/automerge-policy.json`; changes here require
@@ -23,9 +23,9 @@ alongside the escalation gRPC surface).
 | --- | --- |
 | `../config/crd/egress.agentrunner.dev_egressgrants.yaml` | `EgressGrant` CRD (`egress.agentrunner.dev/v1alpha1`) |
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (decision-point read-only, proctor grant writer, admin write path) |
-| `cert-manager.yaml` | **Opt-in, not applied by default**: cert-manager PKI for the `:8443` escalation listener (issue #87) — bootstrap `Issuer` → `proctor-ca` CA → serving `Certificate/proctor-tls` (90d leaf, live-reloaded by `cmd/proctor`). Enabled via `install-proctor.sh` with `TLS_ENABLED=true` |
-| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS); :8080 health/debug ingress closed by default until the scrape path is settled (issue #95), egress DNS + API server |
-| `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC on `:8443` + dedicated `:8080` health/debug listener; projected SA token, hardened securityContext) |
+| `cert-manager.yaml` | **Required since issue #93** (applied by `install-proctor.sh` on every install): cert-manager PKI for the `:8443` escalation listener — bootstrap `Issuer` → `proctor-ca` CA → serving `Certificate/proctor-tls` (90d leaf, live-reloaded by `cmd/proctor`) |
+| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, gated by TLS + `--auth-mode=required` + TokenReview — issue #93, closing #33); :8080 health/debug ingress closed by default until the scrape path is settled (issue #95), egress DNS + API server |
+| `proctor-deployment.yaml` | Central proctor Deployment (TLS escalation intake gRPC + `--auth-mode=required` on `:8443` + dedicated `:8080` health/debug listener; `Secret/proctor-tls` mount; projected SA token, hardened securityContext) |
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
 | `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar over the pod-private Unix domain socket `/var/run/decision-point/extproc.sock`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
@@ -102,11 +102,12 @@ doc comments on the admin service package):
 ## Escalation intake and admin approval (issue #16)
 
 The central proctor hosts the `EgressService/Resolve` gRPC server on its
-`:8443` debug listener (h2c; the same listener serves `GET /healthz` and
-`GET /metrics` during the issue #86 migration bridge — the dedicated
-`--health-addr=:8080` listener serves them too). Its initial answer policy is **always DENY**: a decision
-point that cannot decide escalates, and the proctor's job is to record the
-escalation, not to allow it.
+`:8443` listener — TLS-only with `--auth-mode=required` caller auth since
+issue #93 — and serves `GET /healthz` + `GET /metrics` on the dedicated
+`--health-addr=:8080` listener (the pre-#93 `:8443` copies from the issue
+#86 migration bridge are removed from the binary). Its initial answer policy
+is **always DENY**: a decision point that cannot decide escalates, and the
+proctor's job is to record the escalation, not to allow it.
 
 The escalation record is a **pending `EgressGrant` CR** — there is no private
 proctor-side record store and no second CRD (the Kubernetes API is the single
@@ -165,57 +166,77 @@ kubectl apply -f proctor-service.yaml -f proctor-deployment.yaml
 # namespaces get their own SA/Role/RoleBinding replicas + the sidecar.
 ```
 
-## Opt-in TLS on the escalation listener (issue #87)
+## Mandatory TLS + `--auth-mode=required` on the escalation listener (issue #93, closing #33)
 
-> **Caller side is ready (issue #89).** `cmd/decision-point` grew opt-in
-> `--proctor-ca`/`--proctor-token` flags (projected token, audience
-> `agentrunner-egress-proctor`, bearer over TLS only), and the reference
-> renders (`deploy/decision-point.yaml`,
-> `deploy/smoke-test/gke-smoke-test.yaml`) wire them with the projected
-> mounts. Still follow the rollout order (`../docs/PROCTOR-AUTH.md` §5):
-> distribute the `proctor-ca` ConfigMap to every caller namespace and move
-> decision-point pods onto an image with the flags **before** enabling
-> `TLS_ENABLED=true` — otherwise those plaintext dials fail the TLS
-> handshake and degrade to fail-closed denials (an escalation outage, not a
-> security bypass).
+The `:8443` escalation listener serves TLS-only with
+`--auth-mode=required` (TokenReview, audience `agentrunner-egress-proctor`),
+and the `decision-point → proctor` dial is mandatorily authenticated
+(`--proctor-ca` + `--proctor-token` are required alongside
+`--proctor-address`; plaintext dials are refused). The reference
+`proctor-deployment.yaml` carries the TLS args, the `Secret/proctor-tls`
+mount, and probes on the `:8080` health port; `install-proctor.sh` always
+applies the PKI and waits for the certificate before the Deployment.
 
-The `:8443` escalation listener serves plaintext h2c by default. To serve
-TLS on it (design: `../docs/PROCTOR-AUTH.md` §3.1), opt in through the
-installer — `cert-manager.yaml` is never applied unless you do:
+### Operator runbook (rollout order, `../docs/PROCTOR-AUTH.md` §5)
 
-```sh
-TLS_ENABLED=true ./deploy/install-proctor.sh <tag>
-# optionally distribute the CA to caller namespaces:
-TLS_ENABLED=true TLS_DISTRIBUTION_NAMESPACES="<runner-ns> ..." \
-  ./deploy/install-proctor.sh <tag>
-```
+Upgrading an existing install across the #93 cutover (PKI → brief
+`optional` bridge → runner templates → `required` → approver migration):
 
-That applies `cert-manager.yaml` (requires cert-manager installed), waits
-for `Certificate/proctor-tls` to reach `Ready=True`, and wires
-`--tls-cert`/`--tls-key` + the `Secret/proctor-tls` mount into the
-Deployment as opt-in args. `cmd/proctor` loads the pair through
-`tls.Config.GetCertificate` with live reload, so cert-manager's 90-day leaf
-rotation needs no restarts. Callers verify the leaf against the `proctor-ca`
-CA: either via a trust-manager `Bundle` (ships commented out in
-`cert-manager.yaml` — this repo does not assume trust-manager is installed)
-or by copying `Secret/proctor-ca`'s `ca.crt` into a `proctor-ca` ConfigMap
-in each caller namespace (what `TLS_DISTRIBUTION_NAMESPACES` automates).
-The installer also moves both kubelet probes off `:8443` onto the
-plain-HTTP `:8080` health port (`docs/PROCTOR-AUTH.md` §3.2): kubelet
-`httpGet` probes are plain HTTP and would fail against the now TLS-only
-`:8443`. Point Prometheus scrapes at `:8080/metrics` in TLS mode for the
-same reason.
+1. **Install cert-manager in the cluster**, then install/upgrade the proctor
+   with the reference installer. It applies `cert-manager.yaml` (requires
+   cert-manager CRDs), waits for `Certificate/proctor-tls` `Ready=True`,
+   and applies the TLS-enabled Deployment — no separate opt-in:
+
+   ```sh
+   # distribute the CA to every caller (runner) namespace as part of this step:
+   TLS_DISTRIBUTION_NAMESPACES="<runner-ns> ..." ./deploy/install-proctor.sh <tag>
+   ```
+
+   During the first cutover roll, run the proctor with `--auth-mode=optional`
+   (override the arg for one roll) so already-rolling plaintext callers
+   keep serving escalations: they fail the TLS handshake against the new
+   listener and degrade to fail-closed denials (an escalation outage, not a
+   security bypass) until their templates catch up. With every caller
+   already on TLS dials, install straight at `--auth-mode=required`.
+2. **Distribute the trust anchor** before rolling caller namespaces:
+   `TLS_DISTRIBUTION_NAMESPACES` copies `Secret/proctor-ca`'s `ca.crt` into
+   a `proctor-ca` ConfigMap in each listed namespace (what step 1 does), or
+   a trust-manager `Bundle` (ships commented out in `cert-manager.yaml` —
+   this repo does not assume trust-manager is installed) can replace the
+   per-namespace copies.
+3. **Roll the runner/decision-point templates** onto an image + manifest
+   that pass `--proctor-ca`/`--proctor-token` (the reference shape is
+   `decision-point.yaml`; the agentrunner envoyEgress render emits it).
+   A decision-point pod missing the pair while `--proctor-address` is set
+   fails at startup (fail loud, by design — do not "fix" it by dropping
+   `--proctor-address`).
+4. **Verify, then confirm `--auth-mode=required`.** Check a decision-point
+   logs `escalation hold enabled` and that escalations reach the proctor;
+   then make sure the proctor Deployment is at
+   `--auth-mode=required` (the reference manifest default) and NOT an
+   `optional` override — required rejects unauthenticated calls, which is
+   the point of the #33 cutover.
+5. **Approver migration.** `Approve`/`Deny` RPCs hard-gate on a TLS
+   transport + `--auth-mode=required` (otherwise `FailedPrecondition`):
+   approver tooling must dial with the TLS pair and the
+   `agentrunner-egress-proctor` audience token, and the approver's RBAC
+   verbs (`patch`/`update` on `egressgrants` + `create` on `tokenreviews`)
+   must be granted to its ServiceAccount (`../docs/PROCTOR-AUTH.md` §4).
+
+`cmd/proctor` loads the cert pair through `tls.Config.GetCertificate`
+with live reload, so cert-manager's 90-day leaf rotation needs no restarts.
+Callers verify the leaf against the `proctor-ca` CA (the Service DNS SANs
+in `cert-manager.yaml` are the contract).
 
 > **Network-policy caveat (issue #95).** `networkpolicy.yaml`
 > deliberately ships **no** ingress rule for the `:8080` health listener
-> (see the file header). In TLS mode the kubelet probes — and any
-> Prometheus scrapes — therefore target a port with no ingress rule: that
-> only works if your CNI exempts host-originated (kubelet) probe traffic
-> from pod ingress policies (CNIs differ here). Before enabling
-> `TLS_ENABLED=true`, either verify the CNI exemption or apply a narrowed
-> `:8080` ingress rule (e.g. the monitoring namespace, per issue #95) —
-> otherwise liveness/readiness will fail and stall the rollout, and
-> scrapes will not land. The installer prints a warning about this.
+> (see the file header). The kubelet probes — and any Prometheus scrapes —
+> therefore target a port with no ingress rule: that only works if your
+> CNI exempts host-originated (kubelet) probe traffic from pod ingress
+> policies (CNIs differ here). Verify the CNI exemption or apply a
+> narrowed `:8080` ingress rule (e.g. the monitoring namespace, per issue
+> #95) — otherwise liveness/readiness will fail and stall the rollout, and
+> scrapes will not land. The installer prints a note about this.
 
 ## Smoke tests
 
@@ -315,9 +336,9 @@ denies (fail closed).
   without a custom audience so the kube-apiserver accepts it; there is no
   sidecar-audience token story on the deployment side. See comments in
   `proctor-deployment.yaml`.
-- `deploy/proctor-deployment.yaml` runs `./cmd/proctor` (escalation intake
-  gRPC on `:8443` + `/healthz` + `/metrics` on the dedicated `:8080`
-  health/debug listener) as
+- `deploy/proctor-deployment.yaml` runs `./cmd/proctor` (TLS escalation
+  intake gRPC + `--auth-mode=required` on `:8443` + `/healthz` +
+  `/metrics` on the dedicated `:8080` health/debug listener) as
   `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0`; grant writes
   and escalation intake are wired (issue #16). `images/proctor/Dockerfile`
   builds `./cmd/proctor`; the ext_proc server is

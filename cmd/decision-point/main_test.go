@@ -37,32 +37,53 @@ import (
 )
 
 // TestValidateProctorTLSPairing pins the both-or-neither rule on the opt-in
-// authenticated proctor dial (issue #89): empty-empty is the documented
-// plaintext default; a half-configured --proctor-ca/--proctor-token pair is
-// a startup error (a bearer must never ride plaintext, and a CA without a
-// token leaves the caller unverifiable).
+// validateProctorTLS contract (issue #89, enforced by issue #93 closing
+// #33): the --proctor-ca/--proctor-token pair is both-or-neither, and both
+// are REQUIRED whenever --proctor-address is set (the plaintext dial
+// fallback is gone). A half-configured pair is a startup error (a bearer
+// must never ride plaintext, and a CA without a token leaves the caller
+// unverifiable).
 func TestValidateProctorTLSPairing(t *testing.T) {
+	const addr = "proctor.egress.svc:8443"
 	cases := []struct {
 		name    string
+		addr    string
 		ca      string
 		token   string
 		wantErr bool
 	}{
-		{name: "both unset is the plaintext default", wantErr: false},
-		{name: "both set enables the TLS dial", ca: "/etc/envoyegress/proctor-ca/ca.crt", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: false},
+		{name: "address unset: both unset disables escalation", wantErr: false},
+		{name: "address unset: both set is accepted", addr: "", ca: "/etc/envoyegress/proctor-ca/ca.crt", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: false},
+		{name: "address set: both set enables the TLS dial", addr: addr, ca: "/etc/envoyegress/proctor-ca/ca.crt", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: false},
+		{name: "address set: neither set is rejected (no plaintext fallback)", addr: addr, wantErr: true},
 		{name: "CA without token rejected", ca: "/etc/envoyegress/proctor-ca/ca.crt", wantErr: true},
 		{name: "token without CA rejected", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateProctorTLS(tc.ca, tc.token)
+			err := validateProctorTLS(tc.addr, tc.ca, tc.token)
 			if tc.wantErr && err == nil {
-				t.Error("validateProctorTLS accepted a half-configured pair, want an error")
+				t.Error("validateProctorTLS accepted an invalid flag set, want an error")
 			}
 			if !tc.wantErr && err != nil {
-				t.Errorf("validateProctorTLS(%q, %q) = %v, want nil", tc.ca, tc.token, err)
+				t.Errorf("validateProctorTLS(%q, %q, %q) = %v, want nil", tc.addr, tc.ca, tc.token, err)
 			}
 		})
+	}
+}
+
+// TestRunRejectsProctorAddressWithoutTLSFlags: issue #93 — a
+// --proctor-address with no --proctor-ca/--proctor-token must fail startup
+// (fail fast, before any listener binds): the plaintext dial fallback is
+// removed, so the proctor (TLS + --auth-mode=required) would reject every
+// plaintext handshake.
+func TestRunRejectsProctorAddressWithoutTLSFlags(t *testing.T) {
+	err := run([]string{
+		"--proctor-address=proctor.egress.svc:8443",
+		"--health-addr=127.0.0.1:0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "--proctor-ca") || !strings.Contains(err.Error(), "--proctor-token") {
+		t.Fatalf("run(--proctor-address without TLS flags) = %v, want the --proctor-ca/--proctor-token requirement", err)
 	}
 }
 
@@ -82,11 +103,11 @@ func TestRunRejectsUnpairedProctorTLSFlags(t *testing.T) {
 	}
 }
 
-// TestRunFailsFastOnUnusableProctorCA: with the TLS opt-in (--proctor-ca
-// set), a deterministic DialProctor startup failure (unreadable/malformed
-// CA bundle; grpc.NewClient never dials eagerly, so a down proctor cannot
-// fail here) must fail startup like the pairing check, rather than serving
-// with escalation silently disabled behind a green /healthz.
+// TestRunFailsFastOnUnusableProctorCA: a deterministic DialProctor startup
+// failure (unreadable/malformed CA bundle; grpc.NewClient never dials
+// eagerly, so a down proctor cannot fail here) must fail startup like the
+// flag validation, rather than serving with escalation silently disabled
+// behind a green /healthz.
 func TestRunFailsFastOnUnusableProctorCA(t *testing.T) {
 	garbage := filepath.Join(t.TempDir(), "ca.crt")
 	if err := os.WriteFile(garbage, []byte("not a certificate"), 0o600); err != nil {

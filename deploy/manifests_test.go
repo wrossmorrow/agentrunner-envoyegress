@@ -452,27 +452,36 @@ func TestNetworkPolicy(t *testing.T) {
 		}
 	}
 	// The central proctor now serves the escalation intake gRPC surface on
-	// 8443 (plus /healthz + /metrics on the same debug listener), so an
-	// explicit 8443 ingress rule is required. It is admitted from any source
-	// because the surface is deny-only until mTLS/audience verification
-	// lands (see the policy header); ext_proc itself still lives in the
+	// 8443 as TLS gRPC with --auth-mode=required (issue #93), so an explicit
+	// 8443 ingress rule is required. It is admitted from any source because
+	// decision-point runner namespaces carry no stable label to select on;
+	// the rule is gated by AUTH (TLS + TokenReview), not by this policy —
+	// see the policy header. ext_proc itself still lives in the
 	// runner-pod decision-point, not here.
 	if !strings.Contains(np, "port: 8443") {
 		t.Error("NetworkPolicy must admit 8443 ingress for the escalation gRPC surface")
 	}
 	// Issue #86 / PR #94 review round 2: the dedicated health/debug listener
-	// (:8080) has no in-cluster consumer yet (kubelet probes ride the :8443
-	// debug listener; the Prometheus scrape source is not pinned), so the
-	// policy must NOT ship an any-source 8080 ingress rule — fail closed
-	// until issue #95 settles the scrape path and narrows the rule.
+	// (:8080) has no in-cluster consumer yet (the Prometheus scrape source
+	// is not pinned), so the policy must NOT ship an any-source 8080
+	// ingress rule — fail closed until issue #95 settles the scrape path and
+	// narrows the rule.
 	if ingress := np[:strings.Index(np, "  egress:")]; strings.Contains(ingress, "port: 8080") {
 		t.Error("NetworkPolicy must not admit any-source 8080 ingress until issue #95 settles the scrape path")
 	}
 	if !strings.Contains(np, "#95") {
 		t.Error("NetworkPolicy must document the :8080 ingress narrowing as tracked by issue #95")
 	}
-	if !strings.Contains(np, "deny-only") && !strings.Contains(np, "DENY-ONLY") {
-		t.Error("NetworkPolicy 8443 ingress must be documented as safe only while the surface is deny-only")
+	// Issue #93 (closing #33): the pre-#93 posture note ("safe only while
+	// deny-only") is obsolete — :8443 is now TLS gRPC gated by
+	// --auth-mode=required + TokenReview, and the policy must say exactly
+	// that so the any-source 8443 rule is not read as an unauthenticated
+	// surface anymore.
+	if strings.Contains(strings.ToLower(np), "deny-only") {
+		t.Error("NetworkPolicy still carries the pre-#93 deny-only posture note; :8443 is now auth-gated TLS gRPC (issue #93)")
+	}
+	if !strings.Contains(np, "auth-mode=required") {
+		t.Error("NetworkPolicy must document that the :8443 surface is gated by auth (--auth-mode=required + TokenReview), not by this rule (issue #93)")
 	}
 	// Egress must be limited: only DNS + API server ports, nothing broader.
 	egress := np[strings.Index(np, "  egress:"):]
@@ -504,10 +513,8 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"livenessProbe:",
 		"requests:",
 		"limits:",
-		// The proctor serves the escalation gRPC surface on the debug
-		// listener :8443 (the settled escalation port; /healthz + /metrics
-		// ride it too during the issue #86 migration bridge) plus a
-		// dedicated plain-HTTP health/debug listener on :8080.
+		// The proctor serves TLS escalation gRPC on :8443 (issue #93)
+		// plus a dedicated plain-HTTP health/debug listener on :8080.
 		"containerPort: 8443",
 		"--addr=:8443",
 		"containerPort: 8080",
@@ -516,14 +523,33 @@ func TestProctorDeploymentHardening(t *testing.T) {
 			t.Errorf("Deployment missing %q", want)
 		}
 	}
-	// The :8080 health listener must come from the --health-addr binary
-	// default, NOT an explicit flag: the image tag is mutable and pulled
-	// with IfNotPresent, so a node with the pre-#86 binary cached would
-	// exit 1 on the unknown flag, defeating the either-roll-order
-	// migration bridge. (decision-point has passed the flag since #80 and
-	// keeps its explicit expectation in TestDecisionPointManifest.)
-	if strings.Contains(dep, "- --health-addr") {
-		t.Error("proctor Deployment must rely on the --health-addr binary default: passing it explicitly breaks pre-#86 cached images (CrashLoopBackOff on old image + new manifest)")
+	// Issue #93: the escalation listener is TLS gRPC-only with
+	// --auth-mode=required, and the serving pair rides Secret/proctor-tls
+	// (cert-manager PKI, deploy/cert-manager.yaml). All mandatory.
+	for _, want := range []string{
+		"- --tls-cert=/etc/proctor/tls/tls.crt",
+		"- --tls-key=/etc/proctor/tls/tls.key",
+		"- --auth-mode=required",
+		// The plain-HTTP health listener is now passed EXPLICITLY: the
+		// pre-#93 either-roll-order bridge that relied on the binary
+		// default is gone — :8443 no longer serves /healthz + /metrics, and
+		// probes/scrapes must target :8080 in either roll order.
+		"- --health-addr=:8080",
+		"secretName: proctor-tls",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("Deployment missing %q (issue #93 TLS + auth cutover)", want)
+		}
+	}
+	// Kubelet probes ride the plain-HTTP :8080 health listener: both
+	// probes must name the `health` port (kubelet httpGet is plain HTTP
+	// and fails against the TLS-only :8443 listener). The `escalation`
+	// containerPort stays, but no probe may reference it.
+	if strings.Contains(dep, "port: escalation") {
+		t.Error("prober probe must not target port: escalation (TLS-only :8443): kubelet httpGet is plain HTTP (issue #93)")
+	}
+	if got := strings.Count(dep, "port: health"); got != 2 {
+		t.Errorf("proctor Deployment must reference the health port in both probes, got %d references", got)
 	}
 	if !strings.Contains(dep, "namespace: agentrunner-egress") {
 		t.Error("Deployment must run in the agentrunner-egress namespace")
@@ -544,15 +570,6 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	}
 	if !strings.Contains(svc, "escalation") {
 		t.Error("Service must be documented as the future escalation-gRPC surface")
-	}
-
-	// Opt-in TLS (issue #87): the reference Deployment must NOT pass the
-	// TLS flags — :8443 stays plaintext h2c here; the flags + the
-	// Secret/proctor-tls mount are wired only by install-proctor.sh with
-	// TLS_ENABLED=true. (Comment prose mentioning the flags is fine; the
-	// pin is on actual container args.)
-	if re := regexp.MustCompile(`(?m)^\s*-\s*--tls-(cert|key)=`); re.MatchString(dep) {
-		t.Error("proctor Deployment must stay TLS-flag-free: :8443 TLS is opt-in (issue #87) and wired only by install-proctor.sh TLS_ENABLED=true")
 	}
 }
 
@@ -683,90 +700,56 @@ func TestCertManagerManifest(t *testing.T) {
 	}
 }
 
-// TestInstallerTLSInjection pins the TLS_ENABLED=true branch of
-// install-proctor.sh (issue #87, PR #96 review): it must inject the
-// --tls-cert/--tls-key args, the Secret/proctor-tls mount and volume, and
-// MUST move both kubelet probes off the (now TLS-only) :8443 escalation
-// port onto the plain-HTTP :8080 health port — kubelet httpGet probes are
-// plain HTTP and would fail against a TLS listener, stalling the rollout
-// (docs/PROCTOR-AUTH.md §3.2 / Stage 1). The test extracts the real
-// transform from the installer script and runs it against the reference
-// Deployment, so a drift in either file fails here rather than in a live
-// rollout.
-func TestInstallerTLSInjection(t *testing.T) {
+// TestInstallerMandatoryTLS pins the mandatory TLS install flow of
+// install-proctor.sh (issue #93, superseding the issue #87 TLS_ENABLED
+// opt-in branch): the installer must ALWAYS apply the cert-manager PKI,
+// wait for Certificate/proctor-tls Ready, distribute proctor-ca into the
+// TLS_DISTRIBUTION_NAMESPACES caller namespaces, and apply the reference
+// Deployment as-is (image tag injected only) — the TLS args, the
+// Secret/proctor-tls mount and the :8080 health probes live in the
+// reference manifest now. No plaintext (TLS_ENABLED) path may remain.
+func TestInstallerMandatoryTLS(t *testing.T) {
 	script := mustRead(t, "deploy/install-proctor.sh")
 
-	// Extract the TLS-branch python heredoc that transforms the Deployment.
-	const startMarker = "python3 - deploy/proctor-deployment.yaml <<'PY'"
-	start := strings.Index(script, startMarker)
-	if start < 0 {
-		t.Fatal("install-proctor.sh must contain the TLS-branch Deployment transform (python3 - deploy/proctor-deployment.yaml <<'PY')")
+	if strings.Contains(script, "TLS_ENABLED") {
+		t.Error("install-proctor.sh must not offer a TLS_ENABLED opt-in: TLS + --auth-mode=required is mandatory as of issue #93 (docs/PROCTOR-AUTH.md §4 Stage 6)")
 	}
-	rest := script[start+len(startMarker):]
-	// The heredoc opener line continues with `| kctl apply -f -`; skip to
-	// the start of the heredoc body.
-	bodyStart := strings.Index(rest, "\n")
-	if bodyStart < 0 {
-		t.Fatal("install-proctor.sh TLS-branch heredoc opener is unterminated")
+	if strings.Contains(script, "python3 - deploy/proctor-deployment.yaml") {
+		t.Error("install-proctor.sh must not carry a Deployment transform: the TLS args, Secret/proctor-tls mount, and :8080 probes belong to the reference manifest since issue #93")
 	}
-	rest = rest[bodyStart:]
-	end := strings.Index(rest, "\nPY\n")
-	if end < 0 {
-		t.Fatal("install-proctor.sh TLS-branch heredoc is not terminated by a PY line")
-	}
-	py := rest[:end]
-
-	python3, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip("python3 not available: cannot exercise the installer TLS transform")
-	}
-	cmd := exec.Command(python3, "-", "../deploy/proctor-deployment.yaml")
-	cmd.Env = append(os.Environ(), "IMAGE_TAG=sha-test1234")
-	cmd.Stdin = strings.NewReader(py)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("installer TLS transform failed: %v\n%s", err, out)
-	}
-	dep := string(out)
-
 	for _, want := range []string{
-		"- --tls-cert=/etc/proctor/tls/tls.crt",
-		"- --tls-key=/etc/proctor/tls/tls.key",
-		"- name: proctor-tls",
-		"secretName: proctor-tls",
-		"ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:sha-test1234",
+		"kctl apply -f deploy/cert-manager.yaml",
+		"certificate/proctor-tls",
+		"TLS_DISTRIBUTION_NAMESPACES",
+		"proctor-ca",
+		"ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:${IMAGE_TAG}",
 	} {
-		if !strings.Contains(dep, want) {
-			t.Errorf("TLS-injected Deployment missing %q", want)
+		if !strings.Contains(script, want) {
+			t.Errorf("install-proctor.sh missing %q", want)
 		}
 	}
-	// Both probes must move to the plain-HTTP :8080 health port: kubelet
-	// httpGet is plain HTTP and fails against the now TLS-only :8443.
-	if n := strings.Count(dep, "              port: health\n"); n != 2 {
-		t.Errorf("TLS-injected Deployment has %d probes on port health, want 2 (readiness + liveness must move off TLS-only :8443, docs/PROCTOR-AUTH.md §3.2)", n)
+	// The certificate wait must PRECEDE the Deployment apply: the proctor
+	// references Secret/proctor-tls unconditionally, so a missing/NotReady
+	// certificate must fail the install loudly (fail loud) instead of
+	// CrashLooping the rollout later.
+	certWait := strings.Index(script, "certificate/proctor-tls")
+	depApply := strings.Index(script, "deploy/proctor-deployment.yaml | kctl apply")
+	if certWait < 0 || depApply < 0 || certWait > depApply {
+		t.Error("install-proctor.sh must wait for Certificate/proctor-tls Ready before applying the Deployment (fail loud, issue #93)")
 	}
-	if strings.Contains(dep, "port: escalation") {
-		t.Error("TLS-injected Deployment must not keep either probe on port escalation (:8443 is TLS-only in this mode; plain-HTTP kubelet probes would fail and stall the rollout)")
-	}
-	// The :8443 container port declaration itself must survive (the
-	// escalation listener still serves TLS there; only probes move).
-	if !strings.Contains(dep, "containerPort: 8443") {
-		t.Error("TLS-injected Deployment must still declare the :8443 escalation containerPort")
-	}
-
-	// PR #96 review: in TLS mode the probes (and the documented Prometheus
-	// scrape path) move to :8080, but the shipped NetworkPolicy deliberately
-	// has NO :8080 ingress rule (issue #95). The installer must warn that
-	// :8080 ingress must be allowed (or the CNI verified to exempt kubelet
-	// probe traffic), or probes/scrapes silently depend on CNI behavior and
-	// liveness/readiness failures stall the rollout.
+	// PR #96 review carry-over: probes (and the documented Prometheus
+	// scrape path) ride :8080, but the shipped NetworkPolicy deliberately
+	// has NO :8080 ingress rule (issue #95). The installer must keep
+	// warning that :8080 ingress must be allowed (or the CNI verified to
+	// exempt kubelet probe traffic), or liveness/readiness failures silently
+	// stall the rollout.
 	for _, want := range []string{
 		"NO :8080 ingress rule",
 		"issue #95",
 		"stall the rollout",
 	} {
 		if !strings.Contains(script, want) {
-			t.Errorf("install-proctor.sh TLS warning must mention the :8080 ingress gap (issue #95); missing %q", want)
+			t.Errorf("install-proctor.sh must mention the :8080 ingress gap (issue #95); missing %q", want)
 		}
 	}
 }

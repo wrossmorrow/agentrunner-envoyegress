@@ -1,49 +1,52 @@
-# NetworkPolicy for the central proctor (cmd/proctor). The proctor serves the
-# escalation intake gRPC surface (EgressService/Resolve) on 8443 plus the
-# /healthz and /metrics debug endpoints on that same listener (migration
-# bridge) and, since issue #86, on a dedicated plain-HTTP health/debug
-# listener on 8080. It serves no ext_proc port (that is the per-runner
-# decision-point sidecar).
+# NetworkPolicy for the central proctor (cmd/proctor). The proctor serves
+# the escalation intake gRPC surface (EgressService/Resolve, plus the
+# Approve/Deny RPCs) on 8443 as TLS gRPC only, with caller authentication
+# enforced at the RPC layer (--auth-mode=required + TokenReview, issue #93
+# closing #33), and GET /healthz + GET /metrics on a dedicated plain-HTTP
+# health/debug listener on 8080. It serves no ext_proc port (that is the
+# per-runner decision-point sidecar).
 #
-#   - Ingress: TCP 8443 (escalation gRPC) from decision points. The
-#     decision-point sidecar runs inside runner pods, whose namespaces carry
-#     no stable label to select on, so this rule admits 8443 from any source.
-#     That is acceptable only while the surface is DENY-ONLY: Resolve always
-#     denies and only ever commits a pending (unapproved) EgressGrant CR, so
-#     an unauthenticated caller cannot obtain egress. Scope this rule down
-#     (namespaceSelector/podSelector, or mTLS + audience verification) before
-#     the proctor can ever allow — see the security gate in
-#     docs/ARCHITECTURE.md.
-#     Approver-namespace ingress (issue #91): the Approve/Deny RPCs ride the
-#     same :8443 listener, so in-cluster approver apps (e.g. session-hub)
-#     need no extra rule today — but they must NEVER reach a plaintext
-#     listener in production: the RPCs hard-gate on TLS + --auth-mode=
-#     required (FailedPrecondition otherwise), and once that mode is on this
-#     any-source rule must be narrowed to the approver/runner namespaces
-#     (namespaceSelector) so bearer tokens only ride TLS-verified clients.
+#   - Ingress: TCP 8443 (escalation gRPC, TLS) from decision points and
+#     approver apps. The :8443 surface is gated by AUTH, not by this
+#     NetworkPolicy: every caller must present a projected ServiceAccount
+#     token (audience agentrunner-egress-proctor) verified by TokenReview,
+#     and the deployment runs --auth-mode=required — unauthenticated and
+#     plaintext callers are rejected (the issue #33 plaintext-Resolve gap
+#     is closed; Resolve never allowed without an approved grant and the
+#     Approve/Deny RPCs additionally require the custom RBAC verbs).
+#     The rule still admits 8443 from any source because the decision-point
+#     sidecar runs inside runner pods whose namespaces carry no stable label
+#     to select on (namespace/pod selectors would break every runner
+#     namespace without a labeling contract). Auth enforcement — not this
+#     rule — is what confines :8443 to credentialed clients; narrow it with
+#     a namespaceSelector only once runner namespaces carry a stable label.
+#     Approver-namespace ingress rides the same :8443 listener: in-cluster
+#     approver apps (e.g. session-hub) need no extra rule, and bearer
+#     tokens only ever ride TLS-verified clients (DialProctor refuses
+#     plaintext dials since issue #93).
 #   - Ingress: TCP 8080 (health/debug: GET /healthz + GET /metrics, issue
 #     #86) is CLOSED BY DEFAULT — no ingress rule ships. The listener has no
-#     in-cluster consumer yet: kubelet probes ride the :8443 debug listener
-#     (the either-roll-order bridge), and the Prometheus scrape source is not
-#     pinned. An any-source rule would widen the exposure of an
-#     unauthenticated endpoint with no legitimate client, so this policy
-#     fails closed. TRACKED: issue #95 — re-add 8080 ingress narrowed to the
-#     settled scrape source: either keep pod-annotation scraping
-#     (prometheus.io/scrape + prometheus.io/port: "8080" annotations on the
-#     Deployment pod template and restrict ingress to the monitoring
-#     namespace) or expose 8080 as a named Service port in
+#     in-cluster consumer yet: the Prometheus scrape source is not pinned
+#     (kubelet probes are host-originated). An any-source rule would widen
+#     the exposure of an unauthenticated endpoint with no legitimate client,
+#     so this policy fails closed. TRACKED: issue #95 — re-add 8080 ingress
+#     narrowed to the settled scrape source: either keep pod-annotation
+#     scraping (prometheus.io/scrape + prometheus.io/port: "8080"
+#     annotations on the Deployment pod template and restrict ingress to the
+#     monitoring namespace) or expose 8080 as a named Service port in
 #     deploy/proctor-service.yaml and select the scraper by label. Do not
 #     ship an any-source 8080 rule again.
 #   - Decision-point ingress (Envoy -> sidecar) does NOT belong here: it is
 #     emitted by the agentrunner envoyEgress render (session C) in each runner
 #     namespace, and its API egress (grant watch) gets a matching per-namespace
 #     NetworkPolicy there.
-#   - Egress: DNS plus the Kubernetes API server only (grant writes). The
-#     API server ipBlock below is an UNROUTABLE documentation placeholder
-#     (192.0.2.1/32, RFC 5737 TEST-NET-1): applied unedited it fails closed —
-#     the proctor can reach nothing on the API server and grant writes fail
-#     (deny by absence). You MUST set it to your cluster's actual
-#     control-plane/API load-balancer CIDR before applying (see README.md).
+#   - Egress: DNS plus the Kubernetes API server only (grant writes,
+#     TokenReview, SubjectAccessReview). The API server ipBlock below is an
+#     UNROUTABLE documentation placeholder (192.0.2.1/32, RFC 5737
+#     TEST-NET-1): applied unedited it fails closed — the proctor can reach
+#     nothing on the API server and grant writes fail (deny by absence). You
+#     MUST set it to your cluster's actual control-plane/API load-balancer
+#     CIDR before applying (see README.md).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -59,22 +62,21 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Escalation intake gRPC (EgressService/Resolve) + the /healthz and
-    # /metrics debug endpoints, all on the single debug listener port 8443.
-    # Admitted from any source because decision-point runner namespaces carry
-    # no stable label to select on; safe only while the surface is deny-only
-    # (see header). Narrow this with mTLS/audience verification or a
-    # namespaceSelector before the proctor can ever allow.
+    # Escalation gRPC (EgressService Resolve/Approve/Deny, TLS) on port
+    # 8443. Admitted from any source because decision-point runner namespaces
+    # carry no stable label to select on; the surface is gated by AUTH, not
+    # by this rule: --auth-mode=required + TokenReview reject every
+    # unauthenticated or plaintext caller (issue #93 closing #33). Narrow
+    # with a namespaceSelector only once runner namespaces carry a label.
     - ports:
         - protocol: TCP
           port: 8443
     # Deliberately NO ingress rule for the dedicated health/debug listener
-    # (:8080, issue #86): kubelet probes hit the :8443 debug listener (the
-    # either-roll-order bridge) and the Prometheus scrape source is not
-    # pinned yet, so there is no legitimate in-cluster client today.
-    # Fail closed by default; issue #95 tracks re-adding a narrowed rule
-    # (monitoring-namespace selector or Service-port scraper) once the
-    # scrape path is settled — see the header note.
+    # (:8080): the Prometheus scrape source is not pinned yet, so there is
+    # no legitimate in-cluster client today (kubelet probes are
+    # host-originated). Fail closed by default; issue #95 tracks re-adding a
+    # narrowed rule (monitoring-namespace selector or Service-port scraper)
+    # once the scrape path is settled — see the header note.
   egress:
     # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:

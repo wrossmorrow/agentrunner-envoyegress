@@ -34,12 +34,13 @@
 //
 // The serve command binds two listeners: the escalation listener (--addr,
 // default :8443, the settled escalation port deploy/proctor-service.yaml
-// targets) serving the escalation gRPC surface (h2c) plus a migration-bridge
-// copy of GET /healthz and GET /metrics, and a dedicated plain-HTTP health/
-// debug listener (--health-addr, default :8080, matching cmd/decision-point)
-// serving GET /healthz + GET /metrics (issue #86). The :8443 copies exist so
-// image and manifest can roll out in either order; they are removed only in
-// the final transport-auth enforce issue.
+// targets) serving ONLY the escalation gRPC surface (plaintext h2c, or TLS
+// with --tls-cert/--tls-key), and a dedicated plain-HTTP health/debug
+// listener (--health-addr, default :8080, matching cmd/decision-point)
+// serving GET /healthz + GET /metrics (issue #86). The :8443 copies of
+// /healthz + /metrics were an either-roll-order migration bridge; they are
+// removed as of issue #93 (the transport-auth enforce cutover), so :8443 is
+// a gRPC-only listener.
 //
 // The escalation listener's TLS mode (issue #87) is opt-in: --tls-cert and
 // --tls-key (both required together) make :8443 serve TLS instead of
@@ -133,8 +134,8 @@ func main() {
 // /healthz + /metrics debug listener, and the pending-escalation reaper.
 func serve(args []string, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	addr := fs.String("addr", ":8443", "address of the debug listener serving the escalation gRPC surface (h2c) plus the migration-bridge GET /healthz and GET /metrics")
-	healthAddr := fs.String("health-addr", ":8080", "address of the dedicated plain-HTTP listener serving GET /healthz and GET /metrics (matching cmd/decision-point; issue #86 moves probes and scraping here; the :8443 copies are a migration bridge)")
+	addr := fs.String("addr", ":8443", "address of the escalation gRPC listener (plaintext h2c, or TLS with --tls-cert/--tls-key; serves nothing but the gRPC surface — probes and scraping ride --health-addr)")
+	healthAddr := fs.String("health-addr", ":8080", "address of the dedicated plain-HTTP listener serving GET /healthz and GET /metrics (matching cmd/decision-point; the sole home of probes and scraping since issue #93 removed the :8443 migration bridge)")
 	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for EgressGrant CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	pendingTTL := fs.Duration("pending-ttl", intake.DefaultPendingTTL, "expiry-bounded TTL stamped on pending escalation CRs so unanswered escalations lapse (must be positive and <= 168h)")
 	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
@@ -159,8 +160,9 @@ func serve(args []string, logger *slog.Logger) error {
 		// the cleartext h2c listener (a decision-point configured with a
 		// token but no TLS belief-set would leak its projected SA token).
 		// Tokenless calls on the plaintext surface remain reachable with
-		// --auth-mode=off; token verification is a TLS feature (issue #33
-		// bridge deploys optional together with --tls-cert/--tls-key).
+		// --auth-mode=off; token verification is a TLS feature (the
+		// production deploys ship --auth-mode=required together with
+		// --tls-cert/--tls-key — issue #93 closing #33).
 		return fmt.Errorf("--auth-mode=%s requires TLS: set --tls-cert and --tls-key (a bearer token must never ride a plaintext listener)", *authMode)
 	}
 
@@ -212,12 +214,12 @@ func serve(args []string, logger *slog.Logger) error {
 	grpcServer := grpc.NewServer(grpcOpts...)
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)
 
-	// Debug mux for the escalation listener: /healthz + /metrics plus the
-	// gRPC surface at "/". The /healthz + /metrics copies are the issue #86
-	// migration bridge (the dedicated --health-addr listener serves them too)
-	// so image and manifest can roll out in either order.
-	mux := debugMux(metrics)
-	mux.Handle("/", grpcServer) // gRPC over h2c; anything else falls through to gRPC's 404
+	// The escalation listener serves the gRPC surface only: "/" -> gRPC,
+	// anything else 404s. The /healthz + /metrics copies that shared this
+	// mux during the issue #86 migration bridge are removed as of issue #93
+	// (:8443 is a gRPC-only listener; probes and scraping ride the dedicated
+	// --health-addr listener).
+	mux := escalationMux(grpcServer)
 
 	// Dedicated plain-HTTP health/debug listener (issue #86): GET /healthz +
 	// GET /metrics, exactly the endpoints probes and Prometheus need, with no
@@ -231,13 +233,13 @@ func serve(args []string, logger *slog.Logger) error {
 	var lnAddr net.Addr
 	var stop func()
 	if *tlsCert != "" {
-		// Opt-in TLS mode (issue #87): the escalation listener serves the
-		// same mux over TLS instead of plaintext h2c. The pair is loaded
-		// through tls.Config.GetCertificate, which re-reads the files when
-		// either changes on disk — cert-manager rotates the 90-day proctor-tls
-		// leaf without a pod restart. ALPN then negotiates h2 (gRPC) and
-		// http/1.1 (/healthz, /metrics) on the same port; the h2c wrapper is
-		// plaintext-only and stays on the unset path below.
+		// TLS mode (issue #87, enforced in the reference Deployment by
+		// issue #93): the escalation listener serves the gRPC surface over
+		// TLS instead of plaintext h2c. The pair is loaded through
+		// tls.Config.GetCertificate, which re-reads the files when either
+		// changes on disk — cert-manager rotates the 90-day proctor-tls leaf
+		// without a pod restart. The h2c wrapper is plaintext-only and stays
+		// on the unset path below.
 		loader := &reloadCertLoader{certFile: *tlsCert, keyFile: *tlsKey}
 		if err := loader.load(); err != nil {
 			return fmt.Errorf("load --tls-cert/--tls-key: %w", err)
@@ -364,12 +366,23 @@ func statChanged(prev, cur os.FileInfo) bool {
 
 // debugMux builds the plain-HTTP debug mux: GET /healthz (200 "ok") and
 // GET /metrics (the proctor's Prometheus registry). The dedicated health
-// listener (--health-addr) serves exactly this mux; the escalation debug
-// listener (--addr) serves the same mux plus "/" -> gRPC as the issue #86
-// migration bridge. Stdlib net/http only, per the manifest probe contract.
+// listener (--health-addr) serves exactly this mux — and, since issue #93
+// removed the :8443 migration bridge, the ONLY listener that serves it.
+// Stdlib net/http only, per the manifest probe contract.
 func debugMux(m *intake.Metrics) *http.ServeMux {
 	mux := healthz.Mux()
 	mux.Handle("GET /metrics", promhttp.HandlerFor(m.Registry(), promhttp.HandlerOpts{}))
+	return mux
+}
+
+// escalationMux builds the escalation listener's handler: everything falls
+// through to the gRPC server (h2c or TLS per the caller's wiring; gRPC's
+// ServeHTTP answers non-gRPC paths with its own 404). No /healthz or
+// /metrics routes ride this mux — probes and scraping are the dedicated
+// --health-addr listener's job (issue #93).
+func escalationMux(grpcServer *grpc.Server) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.Handle("/", grpcServer)
 	return mux
 }
 
