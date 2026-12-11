@@ -142,6 +142,11 @@ func requireInClusterProjection(t *testing.T, manifest, label string) {
 const (
 	oldExtProcPort = "50" + "051"
 	audienceFlag   = "--" + "audience"
+	// loopbackExtProc is the pre-issue-#78 spelling of the ext_proc
+	// endpoint (a pod-loopback TCP listener). Assembled at runtime because
+	// this test file scans the docs it greps.
+	loopbackExtProc = "127.0.0.1" + ":" + "8443"
+	extprocSocket   = "/var/run/decision-point/" + "extproc.sock"
 )
 
 func TestCRD(t *testing.T) {
@@ -1594,6 +1599,28 @@ func TestEnvoyBootstrapContract(t *testing.T) {
 	// Enforcement credit belongs to cmd/decision-point, not cmd/proctor.
 	if !strings.Contains(bs, "cmd/decision-point") {
 		t.Error("bootstrap header must credit cmd/decision-point with enforcement")
+	}
+}
+
+// TestDocsMatchUnixSocketContract guards the docs against re-introducing the
+// pre-issue-#78 depiction of the ext_proc listener: after #78/#80/#82 the
+// decision-point serves ext_proc only on the pod-private Unix domain socket,
+// and 8443 belongs solely to the central proctor. The top-level README and
+// deploy/README must reference the UDS path and must never spell the old
+// loopback ext_proc endpoint (the bootstrap cluster targets pipe:, and
+// TestSettledContractNoDrift already keeps that spelling out of deploy/ and
+// images/). Issue #83.
+func TestDocsMatchUnixSocketContract(t *testing.T) {
+	for _, doc := range []string{"README.md", "deploy/README.md"} {
+		t.Run(doc, func(t *testing.T) {
+			content := mustRead(t, doc)
+			if strings.Contains(content, loopbackExtProc) {
+				t.Errorf("%s still references the pre-#78 loopback ext_proc endpoint %s", doc, loopbackExtProc)
+			}
+			if !strings.Contains(content, extprocSocket) {
+				t.Errorf("%s must reference the ext_proc Unix domain socket path %s", doc, extprocSocket)
+			}
+		})
 	}
 }
 
