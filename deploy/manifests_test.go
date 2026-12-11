@@ -565,6 +565,13 @@ func TestCertManagerManifest(t *testing.T) {
 	if sn, _ := ca.Spec["secretName"].(string); sn != "proctor-ca" {
 		t.Errorf("Certificate/proctor-ca secretName = %q, want proctor-ca", sn)
 	}
+	// The CA is the pinned trust anchor for distributed ca.crt copies
+	// (PR #96 review): without an explicit duration cert-manager's 90d
+	// default renews it, and Go's x509 verifier checks validity periods of
+	// pooled roots, so stale ca.crt copies would fail every leaf verification.
+	if got, _ := ca.Spec["duration"].(string); got != "87600h" {
+		t.Errorf("Certificate/proctor-ca duration = %q, want 87600h (10y: the CA is the pinned trust anchor for distributed ca.crt copies)", got)
+	}
 	if ref, _ := ca.Spec["issuerRef"].(map[string]any); ref["name"] != "proctor-selfsigned" || ref["kind"] != "Issuer" {
 		t.Error("Certificate/proctor-ca must be signed by Issuer/proctor-selfsigned")
 	}

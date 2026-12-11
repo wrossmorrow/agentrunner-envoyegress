@@ -29,11 +29,13 @@ func Start(addr string) (net.Addr, func(), error) {
 	return StartWithHandler(addr, Mux())
 }
 
-// Conservative fixed timeouts for the health/debug listener: it serves
-// /healthz and /metrics (plain HTTP/1.1 only — no long-lived streams; the
-// escalation gRPC surface rides h2c upgrades, whose hijacked connections
-// are unaffected by server-level timeouts). Slowloris hygiene with fixed
-// bounds is safe. Vars so tests can shrink them.
+// Conservative fixed timeouts for the health/debug listener: in plaintext
+// mode it serves /healthz and /metrics and the escalation gRPC surface rides
+// h2c upgrades, whose hijacked connections are unaffected by server-level
+// timeouts, so Slowloris hygiene with fixed bounds is safe. On the TLS
+// listener these Read/Write deadlines instead apply per HTTP/2 stream and
+// would reset any Resolve held longer than the timeout mid-hold
+// (approve-during-hold waits up to ~25s), so start() skips them there. Vars so tests can shrink them.
 var (
 	readHeaderTimeout = 10 * time.Second
 	readTimeout       = 10 * time.Second
@@ -66,9 +68,15 @@ func start(addr string, srv *http.Server) (net.Addr, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	if srv.TLSConfig == nil {
+		// Plaintext h2c hijacks gRPC streams, so these deadlines never
+		// apply to them; a TLS/HTTP2 listener applies them per stream
+		// and would reset any Resolve held longer than the read/write
+		// timeout (approve-during-hold waits up to ~25s) mid-flight.
+		srv.ReadTimeout = readTimeout
+		srv.WriteTimeout = writeTimeout
+	}
 	srv.ReadHeaderTimeout = readHeaderTimeout
-	srv.ReadTimeout = readTimeout
-	srv.WriteTimeout = writeTimeout
 	srv.IdleTimeout = idleTimeout
 	if srv.TLSConfig != nil {
 		go func() { _ = srv.ServeTLS(ln, "", "") }()

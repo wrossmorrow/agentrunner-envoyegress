@@ -41,6 +41,13 @@ spec:
   isCA: true
   commonName: agentrunner-egress-proctor-ca
   secretName: proctor-ca
+  # 10y: the CA is the pinned trust anchor for distributed ca.crt copies
+  # (TLS_DISTRIBUTION_NAMESPACES ConfigMaps). Without an explicit duration
+  # cert-manager's 90d default would renew it ~day 60, and Go's x509 verifier
+  # checks validity periods of pooled roots, failing every leaf verification
+  # against stale ca.crt copies even though the key (rotationPolicy: Never)
+  # never changes. The trust anchor must outlive leaf rotation.
+  duration: 87600h
   privateKey:
     algorithm: RSA
     size: 4096
