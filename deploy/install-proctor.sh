@@ -37,14 +37,14 @@
 #                     :8080 ingress rule, or liveness/readiness will fail and
 #                     stall the rollout (the installer warns about this).
 #
-#                     WARNING: do NOT enable until caller-side TLS support
-#                     lands (docs/PROCTOR-AUTH.md caller stage): the in-tree
-#                     decision-point still dials the proctor with plaintext
-#                     credentials and has no --proctor-ca flag, so enabling
-#                     TLS today cuts off all in-cluster Resolve traffic
-#                     (fail-closed deny — an escalation outage, not a
-#                     security bypass). Distributing proctor-ca alone does
-#                     not fix this.
+#                     NOTE: the caller side has landed (issue #89):
+#                     decision-point grew opt-in --proctor-ca/--proctor-token
+#                     flags and the reference renders wire them. Before
+#                     enabling, move decision-point pods onto an image with
+#                     the flags and distribute proctor-ca into every caller
+#                     namespace (docs/PROCTOR-AUTH.md §5): plaintext dials
+#                     would fail the TLS handshake and degrade to fail-closed
+#                     denials (an escalation outage, not a security bypass).
 #   TLS_DISTRIBUTION_NAMESPACES
 #                     Space-separated namespaces that receive the proctor-ca
 #                     ConfigMap (ca.crt) for callers, e.g. the runner

@@ -29,6 +29,52 @@ import (
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctorsrv"
 )
 
+// TestValidateProctorTLSPairing pins the both-or-neither rule on the opt-in
+// authenticated proctor dial (issue #89): empty-empty is the documented
+// plaintext default; a half-configured --proctor-ca/--proctor-token pair is
+// a startup error (a bearer must never ride plaintext, and a CA without a
+// token leaves the caller unverifiable).
+func TestValidateProctorTLSPairing(t *testing.T) {
+	cases := []struct {
+		name    string
+		ca      string
+		token   string
+		wantErr bool
+	}{
+		{name: "both unset is the plaintext default", wantErr: false},
+		{name: "both set enables the TLS dial", ca: "/etc/envoyegress/proctor-ca/ca.crt", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: false},
+		{name: "CA without token rejected", ca: "/etc/envoyegress/proctor-ca/ca.crt", wantErr: true},
+		{name: "token without CA rejected", token: "/var/run/secrets/agentrunner/proctor-token/token", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateProctorTLS(tc.ca, tc.token)
+			if tc.wantErr && err == nil {
+				t.Error("validateProctorTLS accepted a half-configured pair, want an error")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("validateProctorTLS(%q, %q) = %v, want nil", tc.ca, tc.token, err)
+			}
+		})
+	}
+}
+
+// TestRunRejectsUnpairedProctorTLSFlags drives run() with a half-configured
+// --proctor-ca/--proctor-token pair: the pairing check must fire at startup
+// (fail fast, before any listener binds) rather than silently downgrading
+// the escalation dial to plaintext.
+func TestRunRejectsUnpairedProctorTLSFlags(t *testing.T) {
+	for _, args := range [][]string{
+		{"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt"},
+		{"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token"},
+	} {
+		err := run(append(args, "--health-addr=127.0.0.1:0"))
+		if err == nil || !strings.Contains(err.Error(), "--proctor-ca") || !strings.Contains(err.Error(), "--proctor-token") {
+			t.Fatalf("run(%v) = %v, want the both-or-neither --proctor-ca/--proctor-token rejection", args, err)
+		}
+	}
+}
+
 // TestFlagOrEnvPrecedence pins the identity env fallback precedence
 // (flag > env > empty) shared by --namespace, --service-account, and
 // --instance-id: the flag wins, the downward-API env is used when the

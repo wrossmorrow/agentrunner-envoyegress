@@ -15,6 +15,11 @@
 #   1. Central proctor deployed in agentrunner-egress (deploy/README.md) with
 #      proctor-deployment.yaml updated to a published tag (e.g. :latest) and
 #      networkpolicy.yaml updated with the cluster's real API server CIDR.
+#      The decision-point dials it with opt-in authenticated TLS (issue #89),
+#      so install the proctor with TLS_ENABLED=true and distribute the
+#      proctor-ca ConfigMap into egress-smoke-test:
+#        TLS_ENABLED=true TLS_DISTRIBUTION_NAMESPACES="egress-smoke-test" \
+#          ./deploy/install-proctor.sh <tag>
 #   2. Apply deploy/envoy/proctor-bootstrap.yaml into egress-smoke-test before
 #      or alongside this file:
 #        kubectl -n egress-smoke-test apply -f deploy/envoy/proctor-bootstrap.yaml
@@ -119,6 +124,13 @@ spec:
         # a pod fsGroup.
         - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
+        # Opt-in authenticated TLS to the proctor (issue #89): CA bundle from
+        # ConfigMap/proctor-ca (deployed via TLS_DISTRIBUTION_NAMESPACES)
+        # verifies the proctor's leaf; the projected proctor-token (audience
+        # agentrunner-egress-proctor) rides as a per-RPC bearer, re-read for
+        # kubelet rotation. Mounted only into this container.
+        - --proctor-ca=/etc/envoyegress/proctor-ca/ca.crt
+        - --proctor-token=/var/run/secrets/agentrunner/proctor-token/token
         - --escalation-hold=15s
       env:
         - name: EGRESS_NAMESPACE
@@ -184,6 +196,14 @@ spec:
           mountPath: /var/run/decision-point
         - name: kube-api-token
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+        # Proctor dial credentials (issue #89): mounted ONLY in
+        # decision-point — never into envoy or the client container.
+        - name: proctor-ca
+          mountPath: /etc/envoyegress/proctor-ca
+          readOnly: true
+        - name: proctor-token
+          mountPath: /var/run/secrets/agentrunner/proctor-token
           readOnly: true
     - name: envoy
       image: envoyproxy/envoy:v1.40-latest
@@ -288,3 +308,21 @@ spec:
                 - path: namespace
                   fieldRef:
                     fieldPath: metadata.namespace
+    # Proctor dial credentials (issue #89): pinned proctor CA (distributed
+    # into this namespace by install-proctor.sh TLS_DISTRIBUTION_NAMESPACES)
+    # and a projected ServiceAccount token scoped to the proctor's
+    # TokenReview audience — deliberately separate from kube-api-token
+    # (docs/PROCTOR-AUTH.md §2). Mounted only into decision-point.
+    - name: proctor-ca
+      configMap:
+        name: proctor-ca
+        items:
+          - key: ca.crt
+            path: ca.crt
+    - name: proctor-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: agentrunner-egress-proctor
+              expirationSeconds: 3600
+              path: token

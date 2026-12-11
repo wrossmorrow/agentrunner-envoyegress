@@ -36,11 +36,14 @@
 // verdict: on Allowed=true it re-runs Decider.Evaluate against its
 // informer-backed cache and allows only when the cache independently
 // contains a valid approved grant for {host, namespace, serviceAccount}
-// (ReasonAllowedEscalationApproved). The Resolve channel is unauthenticated
-// until #33, so the re-validation is what keeps an impersonated/MITM'd
-// proctor harmless: its Allowed=true is a wake-up-and-revalidate nudge, and
-// a disagreeing cache falls through to the ordinary deny path. The
-// decision point's cache remains the only enforcement authority.
+// (ReasonAllowedEscalationApproved). Opt-in TLS + SA-token auth on the
+// channel (issue #89, DialProctor's ProctorTLS) authenticates the proctor
+// to the caller and the caller to the proctor, but does not change this
+// posture: the default dial stays plaintext while old/new pairs coexist,
+// so the re-validation keeps an impersonated/MITM'd proctor harmless (its
+// Allowed=true is a wake-up-and-revalidate nudge, and a disagreeing cache
+// falls through to the ordinary deny path). The decision point's cache
+// remains the only enforcement authority.
 //
 // KNOWN LIMITATION — hold is not yet tied to the ext_proc stream lifecycle.
 // The hold context should abort when the client disconnects / the Envoy
@@ -66,7 +69,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
@@ -115,19 +117,24 @@ type EscalationResolver interface {
 // does not dial eagerly: a proctor that is down surfaces as a Resolve
 // error, which the hold path treats as fail-open (ordinary deny).
 //
-// SECURITY DEBT — HARD GATE for session B / issue #33: the transport is
-// plaintext (insecure credentials) and the proctor cannot verify which
-// workload is asking. The channel now carries approve-during-hold allow
-// HINTS (issue #57), but hints are advisory only: the decision point never
-// allows on the answer alone — it re-validates against its own cache first,
-// so an impersonated/MITM'd proctor answering Allowed=true is harmless
-// (a disagreeing cache denies). Before a hint may ever upgrade to an
-// authoritative verdict, this channel needs mTLS (or at minimum SA-token
-// authn plus a restrictive proctor ingress NetworkPolicy admitting only
-// decision-point identities). Plaintext must never carry live allow
-// verdicts; enforcement never rides on it.
-func DialProctor(_ context.Context, addr string) (EscalationResolver, func() error, error) {
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+// Opt-in authenticated TLS (issue #89, docs/PROCTOR-AUTH.md §2): when tls
+// carries a CAFile, the dial verifies the proctor's serving certificate
+// over TLS against that CA bundle (re-read on rotation) and, when a
+// TokenFile is configured, attaches the projected ServiceAccount token as a
+// per-RPC Bearer (re-read per RPC for kubelet rotation). No CAFile keeps
+// the pre-#89 plaintext dial, so old/new decision-point↔proctor pairs
+// coexist. The bearer is only ever attached over TLS.
+//
+// Verdict semantics are unchanged by the dial mode: an authenticated
+// proctor's Allowed=true is still a hint re-validated against the local
+// grant cache (see escalate), and any dial/Resolve failure fails open to
+// the ordinary structured 403.
+func DialProctor(_ context.Context, addr string, tls ProctorTLS) (EscalationResolver, func() error, error) {
+	opts, err := tls.dialOptions()
+	if err != nil {
+		return nil, nil, fmt.Errorf("dial proctor %q: %w", addr, err)
+	}
+	conn, err := grpc.NewClient(addr, opts...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dial proctor %q: %w", addr, err)
 	}

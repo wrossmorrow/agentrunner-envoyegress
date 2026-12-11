@@ -92,6 +92,8 @@ func run(args []string) error {
 	unixSocketMode := fs.String("unix-socket-mode", defaultSocketMode, "octal permission mode for the UDS ext_proc socket file (only used with --extproc-unix-socket). Defaults to 0666 so the envoy sidecar (uid 101) can reach the socket owned by decision-point (uid 65532); use 0660 only when the pod sets a shared fsGroup")
 	metricsBindAddress := fs.String("metrics-bind-address", "127.0.0.1", "bind address for the metrics HTTP listener in Unix-socket mode (only used with --extproc-unix-socket; the SDK TCP path binds metrics on all interfaces). Loopback by default: metrics need no pod-IP exposure")
 	proctorAddr := fs.String("proctor-address", "", "address (host:port) of the central proctor's escalation EgressService (see deploy/proctor-service.yaml, port 8443); empty disables the escalation hold path (plain structured 403 denials)")
+	proctorCA := fs.String("proctor-ca", "", "path to the CA bundle (ca.crt) verifying the proctor's TLS certificate on the escalation dial (opt-in, issue #89, docs/PROCTOR-AUTH.md §2); re-read on rotation; must be set together with --proctor-token; both unset keeps the plaintext dial unchanged")
+	proctorToken := fs.String("proctor-token", "", "path to the mounted projected ServiceAccount token (audience agentrunner-egress-proctor), attached as per-RPC Bearer auth over TLS and re-read per RPC (kubelet rotation); must be set together with --proctor-ca")
 	escalationHold := fs.Duration("escalation-hold", proctorsrv.DefaultHoldDuration, "how long to hold an EGRESS_GRANT_REQUIRED denial while asking the proctor to Resolve it (denials only). Must stay below the Envoy ext_proc grpc_service.timeout / message_timeout in the bootstrap (45s), else the hold degrades to a 504.")
 	escalationHoldLimit := fs.Int("escalation-hold-limit", proctorsrv.DefaultMaxConcurrentHolds, "max escalation holds in flight per instance; when exhausted the hold is skipped and the ordinary structured 403 answers immediately (the hold is best-effort; bounds decision-point capacity under retry storms)")
 	instanceID := fs.String("instance-id", "", "opaque identifier of this decision-point instance (e.g. the pod name) sent as ResolveRequest.decision_point_id for escalation provenance; falls back to $EGRESS_INSTANCE_ID (the downward-API wiring: pod name via metadata.name). Empty leaves the field unset")
@@ -112,6 +114,13 @@ func run(args []string) error {
 	// exists to shrink — so reject it in UDS mode instead of binding wide.
 	if udsPath != "" && *metricsBindAddress == "" {
 		return errors.New("--metrics-bind-address must not be empty (would bind all interfaces); use 127.0.0.1 for loopback")
+	}
+
+	// Opt-in authenticated TLS to the proctor (issue #89): both-or-neither,
+	// validated up front (before any listener binds) so a half-wired pair
+	// fails fast at startup instead of silently downgrading to plaintext.
+	if err := validateProctorTLS(*proctorCA, *proctorToken); err != nil {
+		return err
 	}
 
 	socketMode, err := parseSocketMode(*unixSocketMode)
@@ -180,7 +189,7 @@ func run(args []string) error {
 	// failure falls through to the ordinary structured 403.
 	var escalationOpts []proctorsrv.Option
 	if *proctorAddr != "" {
-		resolver, closeProctor, err := proctorsrv.DialProctor(ctx, *proctorAddr)
+		resolver, closeProctor, err := proctorsrv.DialProctor(ctx, *proctorAddr, proctorsrv.ProctorTLS{CAFile: *proctorCA, TokenFile: *proctorToken})
 		if err != nil {
 			slog.Error("failed to dial proctor escalation service; escalation hold disabled", "address", *proctorAddr, "error", err)
 		} else {
@@ -199,7 +208,7 @@ func run(args []string) error {
 			} else {
 				logger.Warn("no --instance-id or $EGRESS_INSTANCE_ID; escalation requests carry no decision_point_id (provenance)")
 			}
-			logger.Info("escalation hold enabled", "proctor_address", *proctorAddr, "hold", *escalationHold)
+			logger.Info("escalation hold enabled", "proctor_address", *proctorAddr, "hold", *escalationHold, "tls", *proctorCA != "")
 		}
 	} else {
 		logger.Warn("--proctor-address unset; escalation hold disabled: EGRESS_GRANT_REQUIRED denials answer immediately")
@@ -215,6 +224,19 @@ func run(args []string) error {
 	logger.Info("serving ext_proc via SDK TCP path", "extproc_port", opts.ExtProcPort)
 	if err := extproc.Serve(opts, proc, logger); err != nil {
 		return fmt.Errorf("ext_proc server exited: %w", err)
+	}
+	return nil
+}
+
+// validateProctorTLS enforces the both-or-neither rule on the opt-in
+// authenticated proctor dial (issue #89): a bearer token must never ride a
+// plaintext channel, and a CA without a token would authenticate the server
+// but leave the caller unverifiable. Empty-empty is the documented plaintext
+// default; half-configured pairs are a startup error (fail fast, before any
+// listener binds).
+func validateProctorTLS(caFile, tokenFile string) error {
+	if (caFile == "") != (tokenFile == "") {
+		return errors.New("--proctor-ca and --proctor-token must be set together (both or neither)")
 	}
 	return nil
 }
