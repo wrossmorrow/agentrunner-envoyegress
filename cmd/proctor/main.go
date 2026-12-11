@@ -76,6 +76,8 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/auth"
@@ -199,7 +201,15 @@ func serve(args []string, logger *slog.Logger) error {
 			return fmt.Errorf("kubernetes clientset: %w", err)
 		}
 		authn := auth.NewAuthenticator(clientset.AuthenticationV1().TokenReviews(), *authAudience, auth.DefaultCacheTTL)
-		grpcOpts = append(grpcOpts, grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, auth.Mode(*authMode))))
+		// Unary interceptor covers the RPCs; the stream interceptor mirrors it
+		// for server-streaming RPCs (PR #104 review): grpc.UnaryInterceptor
+		// never runs for streams, so without the mirror a tokenless
+		// Health/Watch would slip past the boundary Health/Check enforces.
+		mode := auth.Mode(*authMode)
+		grpcOpts = append(grpcOpts,
+			grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, mode)),
+			grpc.StreamInterceptor(auth.StreamServerInterceptor(authn, mode)),
+		)
 		// Approve/Deny RPC authorization (issue #91): per-RPC
 		// SubjectAccessReview for the `approve`/`deny` verbs — the rule
 		// ships here because this is the PR that wires CheckVerb's only
@@ -213,6 +223,16 @@ func serve(args []string, logger *slog.Logger) error {
 
 	grpcServer := grpc.NewServer(grpcOpts...)
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)
+	// Standard gRPC health service (issue #102): a protocol-level readiness
+	// signal beside the plain-HTTP /healthz copies, mirroring the
+	// decision-point's ext_proc health server. Registered unconditionally;
+	// under --auth-mode=required a tokenless Check or Watch returns
+	// Unauthenticated by design (the auth interceptors — unary and stream —
+	// both enforce the token; no interceptor exemption).
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus("grpc.health.v1.Health", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
 
 	// The escalation listener serves the gRPC surface only: "/" -> gRPC,
 	// anything else 404s. The /healthz + /metrics copies that shared this
@@ -283,8 +303,104 @@ func serve(args []string, logger *slog.Logger) error {
 
 	<-ctx.Done()
 	logger.Info("proctor (central) shutting down")
-	grpcServer.GracefulStop()
+	// Drain hygiene (issue #102): mark the health service not-serving before
+	// draining in-flight RPCs so standard gRPC health clients observe the
+	// drain (mirrors the decision-point's MarkUnready() pattern). The drain
+	// itself is bounded (PR #104 review): Health/Watch streams outlive
+	// hs.Shutdown(), so a plain GracefulStop could hang SIGTERM forever.
+	hs.Shutdown()
+	boundedGracefulStop(grpcServer, drainTimeoutFor(*approvalWait), logger)
 	return nil
+}
+
+// drainTimeout bounds the graceful-stop wait on the escalation gRPC server
+// on top of the effective approval window. It covers a Resolve handler that
+// answers the instant its approval hold elapses, so the bound is the
+// configured approval-wait plus this small margin (issue #102 follow-up,
+// PR #104 review): a hardcoded 25s silently truncated non-default
+// --approval-wait holds (e.g. --approval-wait=90s force-stopped handlers
+// 65s into their hold).
+const drainTimeoutMargin = 5 * time.Second
+
+// idleDrainTimeout bounds the graceful drain when the approval wait is
+// disabled (--approval-wait=0): Resolve answers immediately, so the only
+// long-lived streams left are the Health/Watch ones, which
+// boundedGracefulStop force-stops rather than giving a full approval
+// window's worth of grace.
+const idleDrainTimeout = 5 * time.Second
+
+// drainTimeoutFor derives the graceful-stop bound for the escalation gRPC
+// server from the effective approval wait (PR #104 review): the longest
+// request this server holds is the Resolve approval hold, whose length is
+// operator-set via --approval-wait rather than pinned to
+// intake.DefaultApprovalWait. It mirrors the intake.WithApprovalWait clamps
+// (positive sets the window, 0 disables the wait, negative falls back to
+// intake.DefaultApprovalWait) so the drain never truncates a hold that the
+// server itself would have allowed. hs.Shutdown() flips the health status
+// and notifies Watch streams, but the grpc.health.v1.Health/Watch server
+// handler loops until the stream context ends, so a watching client keeps
+// its connection open through a plain GracefulStop; without this bound the
+// proctor would hang on SIGTERM until kubelet SIGKILLs it.
+func drainTimeoutFor(approvalWait time.Duration) time.Duration {
+	switch {
+	case approvalWait > 0:
+		return approvalWait + drainTimeoutMargin
+	case approvalWait < 0:
+		return intake.DefaultApprovalWait + drainTimeoutMargin
+	default:
+		return idleDrainTimeout
+	}
+}
+
+// forcedStopWait bounds the wait on the GracefulStop goroutine after
+// grpcServer.Stop() has been called (PR #104 review): on grpc-go v1.83.0,
+// stop(graceful=true) holds the server mutex across handlersWG.Wait(), so
+// Stop() itself can block on that mutex before force-closing transports,
+// and a handler that ignores context cancellation wedges the wait forever.
+// Once the bound elapses the process exits; the lingering GracefulStop
+// goroutine dies with it. The shutdown path thus has a hard bound regardless
+// of handler behavior or grpc-go version.
+const forcedStopWait = 2 * time.Second
+
+// boundedGracefulStop runs grpcServer.GracefulStop in a goroutine and forces
+// grpcServer.Stop() if the drain does not complete within timeout (review on
+// PR #104, issue #102): the health service adds a long-lived streaming RPC
+// (Health/Watch) that GracefulStop waits on forever, so the drain must fall
+// back to a forced stop instead of holding SIGTERM past the pod's
+// terminationGracePeriodSeconds. Mirrors the decision-point's bounded drain
+// (TerminationGracePeriodSeconds, then grpcServer.Stop()). The post-force
+// wait is itself bounded (forcedStopWait): on grpc-go v1.83.0 Stop() can
+// block behind the GracefulStop goroutine's mutex, so the final wait on
+// stopped is capped rather than unbounded — after the cap the function
+// returns and the process exits, killing the lingering goroutine. For that
+// cap to be reachable, Stop() itself must run in its own goroutine (PR #104
+// review): when the wedged GracefulStop holds the grpc-go server mutex,
+// Stop() blocks on s.mu.Lock(), and an inline Stop() call would park
+// boundedGracefulStop before the bounded wait below.
+func boundedGracefulStop(grpcServer grpcDrainStopper, timeout time.Duration, logger *slog.Logger) {
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		grpcServer.GracefulStop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(timeout):
+		logger.Warn("grpc drain timed out; forcing stop")
+		go grpcServer.Stop()
+		select {
+		case <-stopped:
+		case <-time.After(forcedStopWait):
+			logger.Warn("graceful stop did not return after forced stop; exiting anyway")
+		}
+	}
+}
+
+// grpcDrainStopper is the grpc.Server surface boundedGracefulStop needs
+// (a test seam: *grpc.Server satisfies it).
+type grpcDrainStopper interface {
+	GracefulStop()
+	Stop()
 }
 
 // reloadCertLoader serves the --tls-cert/--tls-key pair through

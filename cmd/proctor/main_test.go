@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +26,9 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
@@ -310,5 +315,235 @@ func TestServeAuthModeFlags(t *testing.T) {
 		if err != nil && strings.Contains(err.Error(), "--auth-mode") {
 			t.Fatalf("%s with TLS pair must clear the auth gates, got %v", mode, err)
 		}
+	}
+}
+
+// TestHealthServiceOnEscalationListener verifies issue #102: the escalation
+// gRPC listener serves the standard grpc.health.v1.Health service alongside
+// EgressService, so protocol-level gRPC health clients get a readiness
+// signal instead of UNIMPLEMENTED — and the drain path (hs.Shutdown() before
+// GracefulStop) flips Check to NOT_SERVING, mirroring the decision-point's
+// MarkUnready() pattern.
+//
+// The health server is wired exactly as serve() does it and served over the
+// same h2c wrapper on an ephemeral port, then dialed with an insecure gRPC
+// client the way a decision-point health client would.
+func TestHealthServiceOnEscalationListener(t *testing.T) {
+	// Neutralize any proxy env pickup in the test environment (gRPC's proxy
+	// resolution honors HTTP(S)_PROXY) so the client reaches the listener
+	// directly.
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "GRPC_PROXY"} {
+		t.Setenv(k, "")
+	}
+
+	grpcServer := grpc.NewServer()
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus("grpc.health.v1.Health", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
+	t.Cleanup(grpcServer.Stop)
+
+	srv := httptest.NewServer(h2c.NewHandler(grpcServer, &http2.Server{}))
+	defer srv.Close()
+	tpcAddr := strings.TrimPrefix(srv.URL, "http://")
+
+	conn, err := grpc.NewClient("dns:///"+tpcAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := healthpb.NewHealthClient(conn)
+	for _, svc := range []string{"", "grpc.health.v1.Health"} {
+		resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{Service: svc})
+		if err != nil {
+			t.Fatalf("Health/Check(%q): %v", svc, err)
+		}
+		if got := resp.GetStatus(); got != healthpb.HealthCheckResponse_SERVING {
+			t.Errorf("Health/Check(%q) = %v, want SERVING", svc, got)
+		}
+	}
+
+	// Drain hygiene: hs.Shutdown() (called before GracefulStop in serve())
+	// must make Check report NOT_SERVING rather than keep claiming SERVING.
+	hs.Shutdown()
+	resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("Health/Check after Shutdown: %v", err)
+	}
+	if got := resp.GetStatus(); got != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Errorf("Health/Check after Shutdown = %v, want NOT_SERVING", got)
+	}
+}
+
+// TestDrainTimeoutFor verifies the PR #104 review fix for the hardcoded
+// 25s drain bound: the graceful-stop bound must follow the effective
+// --approval-wait (mirroring the intake.WithApprovalWait clamps) plus the
+// delivery margin, so a non-default approval hold is never force-stopped
+// mid-hold, and 0 (wait disabled) keeps a short idle bound.
+func TestDrainTimeoutFor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag time.Duration
+		want time.Duration
+	}{
+		{
+			name: "default approval wait gets window plus margin",
+			flag: intake.DefaultApprovalWait,
+			want: intake.DefaultApprovalWait + drainTimeoutMargin,
+		},
+		{
+			name: "non-default approval wait is not truncated",
+			flag: 90 * time.Second,
+			want: 90*time.Second + drainTimeoutMargin,
+		},
+		{
+			name: "negative falls back to the default window (intake.WithApprovalWait clamp)",
+			flag: -time.Second,
+			want: intake.DefaultApprovalWait + drainTimeoutMargin,
+		},
+		{
+			name: "zero disables the wait and keeps the short idle bound",
+			flag: 0,
+			want: idleDrainTimeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := drainTimeoutFor(tc.flag); got != tc.want {
+				t.Errorf("drainTimeoutFor(%v) = %v, want %v", tc.flag, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestBoundedGracefulStop verifies the PR #104 review fix: grpcGo's
+// GracefulStop blocks until every RPC drains, and a live
+// grpc.health.v1.Health/Watch stream (whose server handler keeps looping
+// after hs.Shutdown(), pushing NOT_SERVING but never closing) would hold the
+// drain open forever. boundedGracefulStop must force the stop after the
+// timeout in that case, and return immediately when nothing is in flight.
+func TestBoundedGracefulStop(t *testing.T) {
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "GRPC_PROXY"} {
+		t.Setenv(k, "")
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("idle server drains immediately", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		grpcServer := grpc.NewServer()
+		go grpcServer.Serve(lis)
+		start := time.Now()
+		boundedGracefulStop(grpcServer, 5*time.Second, logger)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("boundedGracefulStop took %v on an idle server; want immediate drain", elapsed)
+		}
+	})
+
+	t.Run("stuck Watch stream forces stop after timeout", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		grpcServer := grpc.NewServer()
+		hs := health.NewServer()
+		hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(grpcServer, hs)
+		go grpcServer.Serve(lis)
+
+		conn, err := grpc.NewClient("dns:///"+lis.Addr().String(),
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream, err := healthpb.NewHealthClient(conn).Watch(ctx, &healthpb.HealthCheckRequest{})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		// Consume the initial status so the Watch handler is running
+		// server-side.
+		if _, err := stream.Recv(); err != nil {
+			t.Fatalf("Watch Recv: %v", err)
+		}
+		// Push the drain status; the Watch handler still keeps its stream open
+		// (grpc-go health Watch loops until the stream context ends), so a
+		// plain GracefulStop blocks here forever.
+		hs.Shutdown()
+
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			boundedGracefulStop(grpcServer, 100*time.Millisecond, logger)
+			close(done)
+		}()
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+				t.Errorf("boundedGracefulStop returned after %v; want it to wait out the timeout before forcing the stop", elapsed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("boundedGracefulStop hung; the forced Stop() did not terminate the stuck Watch stream")
+		}
+	})
+}
+
+// stuckDrainServer is a grpcDrainStopper whose GracefulStop never returns:
+// it stands in for the PR #104 review's pathological case where GracefulStop
+// wedges in handlersWG.Wait() (a handler ignoring ctx cancellation), which on
+// grpc-go v1.83.0 can hold the server mutex such that even Stop() may block
+// behind it — so the wait after the forced Stop() must itself be bounded.
+// Stop() blocks forever after signalling, mirroring the mutex wedge: this is
+// what catches a synchronous Stop() call in boundedGracefulStop (the bound
+// would be unreachable and the test would hang).
+type stuckDrainServer struct {
+	gracefulCalled chan struct{}
+	stopCalled     chan struct{}
+}
+
+func (s *stuckDrainServer) GracefulStop() { close(s.gracefulCalled); select {} }
+func (s *stuckDrainServer) Stop()         { close(s.stopCalled); select {} }
+
+// TestBoundedGracefulStopPostForceBound covers the PR #104 review fix (prior
+// thread PRRT_kwDOWLzbTM7C8Nta): after the drain timeout forces Stop(), the
+// wait on the GracefulStop goroutine is no longer unbounded — if the
+// goroutine still has not returned within forcedStopWait, boundedGracefulStop
+// returns anyway (the process exits; the lingering goroutine dies with it).
+func TestBoundedGracefulStopPostForceBound(t *testing.T) {
+	t.Setenv("GRPC_PROXY", "")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := &stuckDrainServer{
+		gracefulCalled: make(chan struct{}),
+		stopCalled:     make(chan struct{}),
+	}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		boundedGracefulStop(st, 100*time.Millisecond, logger)
+		close(done)
+	}()
+	select {
+	case <-done:
+		elapsed := time.Since(start)
+		// Want: drain timeout (100ms) + forcedStopWait (2s) + slack, and
+		// well under the pre-fix behavior (hang forever).
+		if elapsed < forcedStopWait {
+			t.Errorf("boundedGracefulStop returned after %v; want it to wait at least forcedStopWait (%v) after the forced stop", elapsed, forcedStopWait)
+		}
+		if elapsed > forcedStopWait+2*time.Second {
+			t.Errorf("boundedGracefulStop took %v; want it to give up at forcedStopWait (%v) after the forced stop", elapsed, forcedStopWait)
+		}
+		select {
+		case <-st.stopCalled:
+		default:
+			t.Error("forced Stop() was never called after the drain timeout")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("boundedGracefulStop hung; the post-force wait is not bounded")
 	}
 }
