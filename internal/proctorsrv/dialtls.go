@@ -66,6 +66,11 @@ func (c ProctorTLS) Enabled() bool { return c.CAFile != "" }
 type caPoolProvider struct {
 	file string
 
+	// readHook overrides the disk read performed at startup (nil in
+	// production). Tests use it to simulate a rotation landing inside the
+	// startup window, pinning the stat-before-read ordering.
+	readHook func() (*x509.CertPool, error)
+
 	mu    sync.Mutex
 	certs *x509.CertPool
 	stat  os.FileInfo
@@ -75,14 +80,29 @@ type caPoolProvider struct {
 // from, so a bad path or malformed PEM fails startup fast instead of at the
 // first handshake.
 func newCAPoolProvider(file string) (*caPoolProvider, error) {
-	p := &caPoolProvider{file: file}
-	pool, err := p.read()
-	if err != nil {
-		return nil, err
-	}
+	return newCAPoolProviderWithReadHook(file, nil)
+}
+
+// newCAPoolProviderWithReadHook is newCAPoolProvider with an injectable
+// startup read (tests only); readHook nil means the normal file read.
+func newCAPoolProviderWithReadHook(file string, readHook func() (*x509.CertPool, error)) (*caPoolProvider, error) {
+	p := &caPoolProvider{file: file, readHook: readHook}
+	// Stat BEFORE reading (same order as certsFor below): if a rotation
+	// lands in this window, the recorded stat still describes the old file,
+	// so the next certsFor call detects the drift and re-reads. Statting
+	// after reading instead would pin the NEW file's stat against the OLD
+	// pool and serve a stale trust anchor for the process lifetime.
 	stat, err := os.Stat(file)
 	if err != nil {
 		return nil, fmt.Errorf("stat CA file %q: %w", file, err)
+	}
+	read := p.read
+	if readHook != nil {
+		read = readHook
+	}
+	pool, err := read()
+	if err != nil {
+		return nil, err
 	}
 	p.mu.Lock()
 	p.certs = pool

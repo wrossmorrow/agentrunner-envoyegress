@@ -467,3 +467,49 @@ func TestNewCAPoolProviderRejectsGarbage(t *testing.T) {
 		t.Error("newCAPoolProvider accepted a file with no PEM certificates, want an error")
 	}
 }
+
+// TestNewCAPoolProviderStartupRotationSelfCorrects pins the stat-before-read
+// ordering in newCAPoolProvider: a rotation landing between the startup stat
+// and the read must be detected by the first certsFor call, not pinned as
+// unchanged. (Statting after the read instead would pair the old pool with
+// the new file's stat and serve a stale trust anchor forever.)
+func TestNewCAPoolProviderStartupRotationSelfCorrects(t *testing.T) {
+	oldCA := newTestCA(t)
+	newCA := newTestCA(t)
+	file := writeCAFile(t, t.TempDir(), oldCA.PEM)
+	// Rotated bundle is distinct in size AND content: old + new CA.
+	rotatedPEM := oldCA.PEM + newCA.PEM
+
+	oldPool := x509.NewCertPool()
+	if !oldPool.AppendCertsFromPEM([]byte(oldCA.PEM)) {
+		t.Fatal("parse old CA PEM")
+	}
+
+	p, err := newCAPoolProviderWithReadHook(file, func() (*x509.CertPool, error) {
+		// Rotation lands in the startup window (after the constructor's
+		// stat, before the read is recorded): kubelet swaps the bundle and
+		// the startup read still completes with the OLD content.
+		if err := os.WriteFile(file, []byte(rotatedPEM), 0o600); err != nil {
+			t.Fatalf("rotate CA file: %v", err)
+		}
+		return oldPool, nil
+	})
+	if err != nil {
+		t.Fatalf("newCAPoolProviderWithReadHook: %v", err)
+	}
+
+	got, err := p.certsFor()
+	if err != nil {
+		t.Fatalf("certsFor: %v", err)
+	}
+	want := x509.NewCertPool()
+	if !want.AppendCertsFromPEM([]byte(rotatedPEM)) {
+		t.Fatal("parse rotated CA PEM")
+	}
+	// Equal compares the pools' certificates: the first certsFor call must
+	// see the rotated file (stat drift) and serve the NEW bundle, not the
+	// stale single-CA pool pinned at startup.
+	if !got.Equal(want) {
+		t.Errorf("certsFor served a stale pool; want the rotated 2-cert bundle (startup stat/read order pinned the old one)")
+	}
+}
