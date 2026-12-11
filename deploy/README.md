@@ -5,8 +5,9 @@ CRD, RBAC for the three trust domains, a restrictive NetworkPolicy for the
 central proctor, the central-proctor Deployment/Service, the
 Envoy bootstrap template, and the decision-point reference manifest. See
 `../docs/ARCHITECTURE.md` for the settled topology (central `cmd/proctor` +
-per-runner `cmd/decision-point` sidecar) and the settled contract: ext_proc /
-escalation port **8443**, no sidecar-audience flag (identity comes from the
+per-runner `cmd/decision-point` sidecar) and the settled contract: escalation
+port **8443**, ext_proc on a pod-private Unix domain socket (issue #78), no
+sidecar-audience flag (identity comes from the
 pod's own ServiceAccount), `/healthz` served by both binaries (decision-point
 on `:8080`; central proctor on its `:8443` debug listener, alongside the
 escalation gRPC surface).

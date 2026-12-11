@@ -7,8 +7,10 @@
 //   - the CRD requires TTL + provenance at schema level and splits hosts into
 //     agent-justifiable vs admin-only lists (the Go core re-validates TTL on
 //     read regardless; enforcement is fail-closed),
-//   - the settled contract (docs/ARCHITECTURE.md, issue #12): ext_proc /
-//     escalation port is 8443 everywhere it appears, no sidecar-audience
+//   - the settled contract (docs/ARCHITECTURE.md, issue #12, UDS variant
+//     issue #78): the escalation port is 8443 where it appears, ext_proc is
+//     served by the decision-point on a pod-private Unix domain socket
+//     (no TCP ext_proc listener), no sidecar-audience
 //     flag anywhere, /healthz served by both binaries (decision-point on
 //     :8080; central proctor on its :8443 debug listener alongside the
 //     escalation gRPC surface) — and none
@@ -68,6 +70,7 @@ package deploy
 import (
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	dfpcluster "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/dynamic_forward_proxy/v3"
 	dfpfilter "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/dynamic_forward_proxy/v3"
@@ -470,8 +473,13 @@ func TestDecisionPointManifest(t *testing.T) {
 		"EGRESS_SERVICE_ACCOUNT",
 		"EGRESS_INSTANCE_ID",
 		"fieldPath: spec.serviceAccountName",
-		"containerPort: 8443",
-		"extproc_port: 8443",
+		// Issue #78 UDS contract: ext_proc serves on the pod-private Unix
+		// domain socket (no TCP listener, no grpc-extproc port, no
+		// extproc_port in the server options) and the socket dir ships as a
+		// pod-private emptyDir.
+		"--extproc-unix-socket=/var/run/decision-point/extproc.sock",
+		"name: decision-point-extproc",
+		"emptyDir: {}",
 		"containerPort: 8080",
 		"readOnlyRootFilesystem: true",
 		`drop: ["ALL"]`,
@@ -498,6 +506,15 @@ func TestDecisionPointManifest(t *testing.T) {
 	requireInClusterProjection(t, dp, "decision-point manifest")
 	if strings.Contains(dp, audienceFlag) {
 		t.Error("decision-point must not pass the sidecar-audience flag: identity comes from the pod's own ServiceAccount")
+	}
+	// Issue #78: the TCP ext_proc shape must not come back — no ext_proc
+	// container port and no extproc_port option (the binary serves ext_proc
+	// on the UDS; extproc_port only configures the disabled SDK TCP path).
+	if strings.Contains(dp, "containerPort: 8443") {
+		t.Error("decision-point manifest must not declare a TCP ext_proc containerPort: ext_proc serves on the pod-private UDS (issue #78)")
+	}
+	if strings.Contains(dp, "extproc_port:") {
+		t.Error("decision-point server options must not pin extproc_port: the SDK TCP ext_proc path is disabled in UDS mode (issue #78)")
 	}
 	if regexp.MustCompile(`(?m)^\s*-\s*--(namespace|service-account)=`).MatchString(dp) {
 		t.Error("decision-point --namespace/--service-account must stay unset in the reference manifest: identity is fed via EGRESS_NAMESPACE/EGRESS_SERVICE_ACCOUNT env (the flags are optional overrides)")
@@ -585,6 +602,7 @@ func TestGKESmokeTestManifest(t *testing.T) {
 	// Validate native sidecars: decision-point + envoy.
 	var dpFound, envoyFound bool
 	tokenMounts := 0
+	socketMounts := map[string]int{}
 	for _, c := range pod.Spec.InitContainers {
 		if c.RestartPolicy != "Always" {
 			t.Errorf("initContainer %q must have restartPolicy: Always", c.Name)
@@ -592,6 +610,9 @@ func TestGKESmokeTestManifest(t *testing.T) {
 		for _, vm := range c.VolumeMounts {
 			if vm.Name == "kube-api-token" {
 				tokenMounts++
+			}
+			if vm.Name == "decision-point-extproc" {
+				socketMounts[c.Name]++
 			}
 		}
 		switch c.Name {
@@ -607,13 +628,20 @@ func TestGKESmokeTestManifest(t *testing.T) {
 				}
 			}
 			hasProctorAddr := false
+			hasUDSArg := false
 			for _, arg := range c.Args {
 				if strings.HasPrefix(arg, "--proctor-address=") {
 					hasProctorAddr = true
 				}
+				if arg == "--extproc-unix-socket=/var/run/decision-point/extproc.sock" {
+					hasUDSArg = true
+				}
 			}
 			if !hasProctorAddr {
 				t.Error("decision-point sidecar missing --proctor-address=")
+			}
+			if !hasUDSArg {
+				t.Error("decision-point sidecar missing --extproc-unix-socket=/var/run/decision-point/extproc.sock (the UDS shape must match the bootstrap pipe: cluster, issue #78)")
 			}
 		case "envoy":
 			envoyFound = true
@@ -646,9 +674,19 @@ func TestGKESmokeTestManifest(t *testing.T) {
 		if vm.Name == "kube-api-token" {
 			tokenMounts++
 		}
+		if vm.Name == "decision-point-extproc" {
+			socketMounts[client.Name]++
+		}
 	}
 	if tokenMounts != 1 {
 		t.Errorf("kube-api-token must be mounted ONLY in decision-point, found %d mounts", tokenMounts)
+	}
+	// Issue #78: the pod-private ext_proc socket emptyDir is mounted in
+	// exactly decision-point + envoy — never the client container.
+	for name, want := range map[string]int{"decision-point": 1, "envoy": 1, "client": 0} {
+		if got := socketMounts[name]; got != want {
+			t.Errorf("decision-point-extproc must be mounted %d time(s) in %q, found %d", want, name, got)
+		}
 	}
 	proxyVars := map[string]string{}
 	for _, e := range client.Env {
@@ -661,9 +699,13 @@ func TestGKESmokeTestManifest(t *testing.T) {
 	}
 }
 
-// sidecarProbe models the probe handlers we pin structurally: a tcpSocket
-// port probe and/or an exec command probe.
+// sidecarProbe models the probe handlers we pin structurally: an httpGet
+// health probe, a tcpSocket port probe and/or an exec command probe.
 type sidecarProbe struct {
+	HTTPGet *struct {
+		Path string `json:"path"`
+		Port any    `json:"port"`
+	} `json:"httpGet"`
 	TCPSocket *struct {
 		Port any `json:"port"`
 	} `json:"tcpSocket"`
@@ -676,8 +718,9 @@ type sidecarProbe struct {
 // shape structurally (issue #66; docs/ARCHITECTURE.md "What the agentrunner
 // render must emit" items 2, 4 and 5): decision-point and envoy are
 // initContainers with restartPolicy: Always (decision-point first, with its
-// ext_proc-port startupProbe as the actual cold-start ordering gate for
-// envoy), envoy's probes are exec checks against the loopback listener (a
+// /healthz startupProbe as the actual cold-start ordering gate for envoy —
+// in UDS mode the binary binds the ext_proc socket before /healthz,
+// issue #78), envoy's probes are exec checks against the loopback listener (a
 // tcpSocket: port probe dials the pod IP and fails because Envoy binds
 // 127.0.0.1:10000 only), both sidecars drop ALL capabilities and disallow
 // privilege escalation, the grant-scope identity + provenance env vars are
@@ -702,6 +745,7 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 				Image         string   `json:"image"`
 				Command       []string `json:"command"`
 				RestartPolicy string   `json:"restartPolicy"`
+				Args          []string `json:"args"`
 				Env           []struct {
 					Name      string `json:"name"`
 					ValueFrom *struct {
@@ -711,7 +755,9 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 					} `json:"valueFrom"`
 				} `json:"env"`
 				VolumeMounts []struct {
-					Name string `json:"name"`
+					Name      string `json:"name"`
+					MountPath string `json:"mountPath"`
+					ReadOnly  bool   `json:"readOnly"`
 				} `json:"volumeMounts"`
 				SecurityContext *struct {
 					AllowPrivilegeEscalation *bool  `json:"allowPrivilegeEscalation"`
@@ -733,9 +779,15 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 					Value string `json:"value"`
 				} `json:"env"`
 				VolumeMounts []struct {
-					Name string `json:"name"`
+					Name      string `json:"name"`
+					MountPath string `json:"mountPath"`
+					ReadOnly  bool   `json:"readOnly"`
 				} `json:"volumeMounts"`
 			} `json:"containers"`
+			Volumes []struct {
+				Name     string         `json:"name"`
+				EmptyDir map[string]any `json:"emptyDir"`
+			} `json:"volumes"`
 		} `json:"spec"`
 	}
 	if err := yaml.Unmarshal([]byte(podDoc), &pod); err != nil {
@@ -747,7 +799,7 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	// requires it — the render substitutes the real runner image).
 	inits := pod.Spec.InitContainers
 	if len(inits) != 2 || inits[0].Name != "decision-point" || inits[1].Name != "envoy" {
-		t.Fatalf("initContainers must be [decision-point, envoy] (decision-point first; its ext_proc-port startupProbe is what actually gates envoy's start), got %+v", inits)
+		t.Fatalf("initContainers must be [decision-point, envoy] (decision-point first; its /healthz startupProbe is what actually gates envoy's start — the UDS ext_proc listener binds before /healthz, issue #78), got %+v", inits)
 	}
 	if len(pod.Spec.Containers) == 0 {
 		t.Fatal("the runner container (agentrunner's own) must remain as the pod's main container")
@@ -814,21 +866,79 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	// Decision-point startupProbe: the cold-start ordering gate for the
 	// sidecar pair. Kubelet waits only on the previous sidecar's
 	// startupProbe (readiness probes do not gate ordering) before starting
-	// envoy, and /healthz binds before the ext_proc gRPC listener — so the
-	// startupProbe must target the ext_proc port, never the health port.
-	// tcpSocket is correct here (the envoy loopback rule above is envoy-
-	// specific): decision-point binds 0.0.0.0:8443, so the kubelet's pod-IP
-	// dial reaches it; exec is not an option (distroless, no shell).
+	// envoy. In UDS mode (issue #78) the binary binds the ext_proc socket
+	// BEFORE /healthz, so an httpGet /healthz probe on :8080 is a valid
+	// gate — and the pre-UDS tcpSocket ext_proc-port probe must not come
+	// back: there is no TCP ext_proc listener at all anymore.
 	if inits[0].StartupProbe == nil {
-		t.Fatal("decision-point must define a startupProbe: it is the only signal kubelet waits on before starting envoy (readiness probes do not gate native-sidecar ordering), and /healthz binds before the ext_proc listener")
+		t.Fatal("decision-point must define a startupProbe: it is the only signal kubelet waits on before starting envoy (readiness probes do not gate native-sidecar ordering)")
 	}
 	if inits[0].StartupProbe.Exec != nil {
-		t.Error("decision-point is distroless (no shell): its startupProbe must be tcpSocket, not exec")
+		t.Error("decision-point is distroless (no shell): its startupProbe must not be exec")
 	}
-	if inits[0].StartupProbe.TCPSocket == nil {
-		t.Error("decision-point startupProbe must tcpSocket the ext_proc port (grpc-extproc/8443): envoy must only start once :8443 is bound")
-	} else if got := inits[0].StartupProbe.TCPSocket.Port; got != "grpc-extproc" && got != float64(8443) && got != 8443 {
-		t.Errorf("decision-point startupProbe port = %v, want grpc-extproc (or 8443): the gate must be the ext_proc listener, not /healthz", got)
+	if inits[0].StartupProbe.TCPSocket != nil {
+		t.Error("decision-point startupProbe must not tcpSocket an ext_proc port: ext_proc serves on the pod-private UDS (issue #78) — there is no TCP ext_proc listener")
+	}
+	hg := inits[0].StartupProbe.HTTPGet
+	if hg == nil || hg.Path != "/healthz" {
+		t.Errorf("decision-point startupProbe must httpGet /healthz (the UDS ext_proc listener binds before /healthz, making it a valid cold-start gate for envoy), got %+v", inits[0].StartupProbe)
+	} else if got := hg.Port; got != "health" && got != float64(8080) && got != 8080 {
+		t.Errorf("decision-point startupProbe port = %v, want health (or 8080)", got)
+	}
+
+	// Issue #78 UDS wiring: decision-point passes --extproc-unix-socket on
+	// the socket path inside the decision-point-extproc volume, and the
+	// socket dir ships as a pod-private emptyDir mounted in exactly
+	// decision-point (writable) + envoy (read) — never the runner container.
+	// (The binary's TCP fallback when the flag is unset is tested binary-
+	// side in cmd/decision-point, EGR-07b.1; the manifests always pass the
+	// flag, so no TCP listener exists in the deployed topology.)
+	const socketArg = "--extproc-unix-socket=/var/run/decision-point/extproc.sock"
+	foundSocketArg := false
+	for _, arg := range inits[0].Args {
+		if arg == socketArg {
+			foundSocketArg = true
+		}
+	}
+	if !foundSocketArg {
+		t.Errorf("decision-point must pass %q (issue #78): ext_proc serves on the pod-private UDS the bootstrap pipe: cluster targets", socketArg)
+	}
+	emptyDirDeclared := false
+	for _, v := range pod.Spec.Volumes {
+		if v.Name == "decision-point-extproc" {
+			emptyDirDeclared = v.EmptyDir != nil
+		}
+	}
+	if !emptyDirDeclared {
+		t.Fatal("pod must declare a decision-point-extproc emptyDir volume: the UDS socket dir must be pod-private (readOnlyRootFilesystem: true blocks a filesystem path)")
+	}
+	type socketMounts struct {
+		Name      string `json:"name"`
+		MountPath string `json:"mountPath"`
+		ReadOnly  bool   `json:"readOnly"`
+	}
+	findSocketMount := func(vs []struct {
+		Name      string `json:"name"`
+		MountPath string `json:"mountPath"`
+		ReadOnly  bool   `json:"readOnly"`
+	}) (socketMounts, bool) {
+		for _, v := range vs {
+			if v.Name == "decision-point-extproc" {
+				return socketMounts{v.Name, v.MountPath, v.ReadOnly}, true
+			}
+		}
+		return socketMounts{}, false
+	}
+	if m, ok := findSocketMount(inits[0].VolumeMounts); !ok || m.MountPath != "/var/run/decision-point" || m.ReadOnly {
+		t.Errorf("decision-point must mount decision-point-extproc at /var/run/decision-point writable (it creates the socket there), got %+v %v", m, ok)
+	}
+	if m, ok := findSocketMount(inits[1].VolumeMounts); !ok || m.MountPath != "/var/run/decision-point" || !m.ReadOnly {
+		t.Errorf("envoy must mount decision-point-extproc at /var/run/decision-point read-only (reaching the UDS needs write permission on the socket file, not the directory), got %+v %v", m, ok)
+	}
+	for _, c := range pod.Spec.Containers {
+		if _, ok := findSocketMount(c.VolumeMounts); ok {
+			t.Errorf("runner container %q must not mount decision-point-extproc: the same-pod agent must have no filesystem path to the ext_proc socket (issue #78)", c.Name)
+		}
 	}
 
 	// Least-privilege securityContext on both sidecars: envoy needs no
@@ -871,7 +981,9 @@ func TestDecisionPointNativeSidecarShape(t *testing.T) {
 	// The projected API credentials (kube-api-token) are mounted only in
 	// decision-point — envoy and the runner container get no token at all.
 	mountsToken := func(vs []struct {
-		Name string `json:"name"`
+		Name      string `json:"name"`
+		MountPath string `json:"mountPath"`
+		ReadOnly  bool   `json:"readOnly"`
 	}) int {
 		n := 0
 		for _, m := range vs {
@@ -1299,7 +1411,8 @@ func TestEnvoyBootstrapForwardProxyContract(t *testing.T) {
 }
 
 // TestEnvoyBootstrapClusters pins the cluster-level contract: decision-point
-// is STATIC loopback :8443 with HTTP/2 enabled (ext_proc speaks gRPC), the
+// is STATIC on the pod-private Unix domain socket (pipe: address, issue #78)
+// with HTTP/2 enabled (ext_proc speaks gRPC), the
 // forward-proxy cluster uses envoy.clusters.dynamic_forward_proxy, and no
 // ORIGINAL_DST passthrough cluster remains.
 func TestEnvoyBootstrapClusters(t *testing.T) {
@@ -1307,15 +1420,22 @@ func TestEnvoyBootstrapClusters(t *testing.T) {
 
 	dp := clusterByName(t, bs, "decision-point")
 	if dp.GetType() != clusterv3.Cluster_STATIC {
-		t.Errorf("decision-point cluster type = %v, want STATIC (fixed loopback endpoint)", dp.GetType())
+		t.Errorf("decision-point cluster type = %v, want STATIC (fixed pipe endpoint)", dp.GetType())
 	}
 	endpoints := dp.GetLoadAssignment().GetEndpoints()
 	if len(endpoints) != 1 || len(endpoints[0].GetLbEndpoints()) != 1 {
 		t.Fatal("decision-point cluster must have exactly one lb endpoint")
 	}
-	addr := endpoints[0].GetLbEndpoints()[0].GetEndpoint().GetAddress().GetSocketAddress()
-	if addr.GetAddress() != "127.0.0.1" || addr.GetPortValue() != 8443 {
-		t.Errorf("decision-point endpoint = %s:%d, want 127.0.0.1:8443", addr.GetAddress(), addr.GetPortValue())
+	addr := endpoints[0].GetLbEndpoints()[0].GetEndpoint().GetAddress()
+	if sa := addr.GetSocketAddress(); sa != nil {
+		t.Errorf("decision-point endpoint must be a pipe:, not a socket_address (%s:%d): a TCP loopback ext_proc listener is exactly what the UDS switch removed (issue #78)", sa.GetAddress(), sa.GetPortValue())
+	}
+	var pipe *corev3.Pipe
+	if p := addr.GetPipe(); p != nil {
+		pipe = p
+	}
+	if pipe == nil || pipe.GetPath() != "/var/run/decision-point/extproc.sock" {
+		t.Errorf("decision-point pipe path = %v, want /var/run/decision-point/extproc.sock (must match the manifest's --extproc-unix-socket and the shared emptyDir mount)", pipe)
 	}
 	hpoAny := dp.GetTypedExtensionProtocolOptions()["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
 	if hpoAny == nil {
@@ -1446,8 +1566,11 @@ func TestEnvoyBootstrapValidateWithRealEnvoy(t *testing.T) {
 func TestEnvoyBootstrapContract(t *testing.T) {
 	bs := mustRead(t, "deploy/envoy/proctor-bootstrap.yaml")
 
-	if !strings.Contains(bs, "port_value: 8443") {
-		t.Error("bootstrap ext_proc cluster must target the settled port 8443")
+	if !strings.Contains(bs, "pipe:") || !strings.Contains(bs, "path: /var/run/decision-point/extproc.sock") {
+		t.Error("bootstrap ext_proc cluster must target the pod-private Unix domain socket (pipe: /var/run/decision-point/extproc.sock, issue #78)")
+	}
+	if strings.Contains(bs, "port_value: 8443") {
+		t.Error("bootstrap ext_proc cluster must not target TCP 8443: ext_proc serves on the pod-private UDS (issue #78)")
 	}
 	if strings.Contains(bs, oldExtProcPort) {
 		t.Error("bootstrap must not carry the drifted cross-pod ext_proc port")
@@ -1458,15 +1581,15 @@ func TestEnvoyBootstrapContract(t *testing.T) {
 	if !strings.Contains(bs, "cluster_name: decision-point") {
 		t.Error("ext_proc filter must reference the decision-point cluster")
 	}
-	// The ext_proc cluster targets the fixed loopback literal, so it must be
+	// The ext_proc cluster targets a fixed pipe path, so it must be
 	// STATIC: a DNS-backed cluster (STRICT_DNS/LOGICAL_DNS) re-resolves the
 	// "name" and can drop all hosts on a resolver hiccup, 504ing every
 	// ext_proc call even with a healthy sidecar.
 	if !strings.Contains(bs, "type: STATIC") {
-		t.Error("bootstrap ext_proc cluster must be STATIC (fixed loopback endpoint, no DNS re-resolution)")
+		t.Error("bootstrap ext_proc cluster must be STATIC (fixed pipe endpoint, no DNS re-resolution)")
 	}
 	if strings.Contains(bs, "type: STRICT_DNS") || strings.Contains(bs, "type: LOGICAL_DNS") {
-		t.Error("bootstrap must not use a DNS-backed cluster type for the loopback literal 127.0.0.1: use STATIC")
+		t.Error("bootstrap must not use a DNS-backed cluster type for the ext_proc pipe: use STATIC")
 	}
 	// Enforcement credit belongs to cmd/decision-point, not cmd/proctor.
 	if !strings.Contains(bs, "cmd/decision-point") {
