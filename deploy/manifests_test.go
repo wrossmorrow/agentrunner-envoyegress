@@ -341,11 +341,27 @@ func TestRBACTrustDomains(t *testing.T) {
 		t.Error("admin ClusterRoleBinding must bind the egress-admin ServiceAccount in agentrunner-egress")
 	}
 
-	// No TokenReview rule anywhere: caller identity comes from the pod's own
-	// ServiceAccount; tokenreviews create returns only with the escalation
-	// identity threat model.
-	if strings.Contains(rbac, `resources: ["tokenreviews"]`) {
-		t.Error("rbac.yaml must not grant tokenreviews: nothing in code does TokenReview today")
+	// Caller-auth reviews (issue #88, docs/PROCTOR-AUTH.md §3.3): the
+	// opt-in --auth-mode interceptor needs tokenreviews/subjectaccessreviews
+	// create — on the proctor ClusterRole only. The decision-point and admin
+	// roles must never carry them (decision-point caller identity comes from
+	// the pod's own ServiceAccount).
+	for _, rule := range []struct{ group, resource string }{
+		{"authentication.k8s.io", "tokenreviews"},
+		{"authorization.k8s.io", "subjectaccessreviews"},
+	} {
+		wantRule := "apiGroups: [\"" + rule.group + "\"]\n    resources: [\"" + rule.resource + "\"]\n    verbs: [\"create\"]"
+		if !strings.Contains(proctorClusterRole, wantRule) {
+			t.Errorf("proctor ClusterRole must grant create on %s (%s) for --auth-mode, create-only", rule.resource, rule.group)
+		}
+		for _, doc := range []struct{ name, body string }{
+			{"decision-point Role", decisionPointRole},
+			{"admin ClusterRole", adminClusterRole},
+		} {
+			if strings.Contains(doc.body, rule.resource) {
+				t.Errorf("%s must not carry %s: auth reviews belong to the proctor ClusterRole only", doc.name, rule.resource)
+			}
+		}
 	}
 
 	// Admin path: get + list + create/update/patch only; no watch, no delete,

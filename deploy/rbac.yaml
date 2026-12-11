@@ -11,10 +11,10 @@
 #     EgressGrants — its local decision cache is fed by watching grants;
 #     an unsynced cache denies (fail closed) and expiry is re-checked at
 #     decision time, but revocation lags until the watch observes it. No
-#     write verbs, no
-#     TokenReview (nothing in code does TokenReview today; caller identity
-#     comes from the pod's own ServiceAccount, and tokenreviews create is
-#     re-added only with the escalation identity threat model).
+#     write verbs, no tokenreviews/subjectaccessreviews — caller-auth
+#     reviews (issue #88) belong to the proctor ClusterRole only, and the
+#     decision-point's own caller identity comes from the pod's own
+#     ServiceAccount.
 #   - Admin write path (SA "egress-admin"): get/list + create/update/patch on
 #     EgressGrants only. No watch, no delete, no pod access, no secrets.
 #     `get` is the approval flow's mandatory pre-read (`proctor approve`
@@ -77,6 +77,17 @@ rules:
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants/status"]
     verbs: ["get", "update", "patch"]
+  # Caller authentication (issue #88, docs/PROCTOR-AUTH.md §3.3): the opt-in
+  # --auth-mode interceptor verifies Bearer tokens via TokenReview, and the
+  # Approve/Deny RPCs delegate authorization via SubjectAccessReview. Create
+  # only — neither resource is readable, listable, or writable, and neither
+  # role binding shape changes.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
