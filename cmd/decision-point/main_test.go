@@ -75,6 +75,40 @@ func TestRunRejectsUnpairedProctorTLSFlags(t *testing.T) {
 	}
 }
 
+// TestRunFailsFastOnUnusableProctorCA: with the TLS opt-in (--proctor-ca
+// set), a deterministic DialProctor startup failure (unreadable/malformed
+// CA bundle; grpc.NewClient never dials eagerly, so a down proctor cannot
+// fail here) must fail startup like the pairing check, rather than serving
+// with escalation silently disabled behind a green /healthz.
+func TestRunFailsFastOnUnusableProctorCA(t *testing.T) {
+	garbage := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(garbage, []byte("not a certificate"), 0o600); err != nil {
+		t.Fatalf("write garbage CA: %v", err)
+	}
+	token := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(token, []byte("tok"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+
+	for name, caFile := range map[string]string{
+		"missing":   filepath.Join(t.TempDir(), "missing.crt"),
+		"malformed": garbage,
+	} {
+		err := run([]string{
+			"--proctor-address=proctor.egress.svc:8443",
+			"--proctor-ca=" + caFile,
+			"--proctor-token=" + token,
+			"--health-addr=127.0.0.1:0",
+		})
+		if err == nil {
+			t.Fatalf("%s CA: run() succeeded, want a fail-fast startup error", name)
+		}
+		if !strings.Contains(err.Error(), "--proctor-ca") {
+			t.Errorf("%s CA: run() error %v does not mention --proctor-ca", name, err)
+		}
+	}
+}
+
 // TestFlagOrEnvPrecedence pins the identity env fallback precedence
 // (flag > env > empty) shared by --namespace, --service-account, and
 // --instance-id: the flag wins, the downward-API env is used when the

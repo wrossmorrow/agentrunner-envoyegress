@@ -191,6 +191,16 @@ func run(args []string) error {
 	if *proctorAddr != "" {
 		resolver, closeProctor, err := proctorsrv.DialProctor(ctx, *proctorAddr, proctorsrv.ProctorTLS{CAFile: *proctorCA, TokenFile: *proctorToken})
 		if err != nil {
+			// With the TLS opt-in, a dial failure is a deterministic config
+			// error (unreadable/malformed --proctor-ca or an invalid target —
+			// grpc.NewClient never dials eagerly, so a down proctor cannot
+			// surface here). Fail fast, like the pairing check, instead of
+			// serving with escalation silently disabled. The plaintext dial
+			// keeps warn-and-degrade: a degraded escalation hold is the
+			// documented best-effort posture when no TLS is configured.
+			if *proctorCA != "" {
+				return fmt.Errorf("failed to set up authenticated proctor escalation dial to %q (check --proctor-ca/--proctor-token): %w", *proctorAddr, err)
+			}
 			slog.Error("failed to dial proctor escalation service; escalation hold disabled", "address", *proctorAddr, "error", err)
 		} else {
 			defer closeProctor() //nolint:errcheck // best-effort shutdown
