@@ -1,17 +1,30 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"io"
+	"log/slog"
+	"math/big"
+
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
 )
 
@@ -87,5 +100,154 @@ func TestDebugMuxHealthAndMetrics(t *testing.T) {
 	}
 	if code, _ := getStatus(t, healthSrv.URL+"/nope"); code != http.StatusNotFound {
 		t.Errorf("health-addr GET /nope = %d, want 404", code)
+	}
+}
+
+// writeSelfSignedLeaf writes a fresh self-signed leaf cert/key pair and
+// returns its serial number (issue #87 test fixture).
+func writeSelfSignedLeaf(t *testing.T, certPath, keyPath string, serial int64) *big.Int {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(serial),
+		Subject:               pkix.Name{CommonName: "proctor-tls-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		DNSNames:              []string{"localhost"},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		t.Fatalf("written pair does not parse: %v", err)
+	}
+	return tmpl.SerialNumber
+}
+
+// dialPeerCert connects to the listener and returns the serial number of the
+// certificate the server presented in the handshake.
+func dialPeerCert(t *testing.T, addr string) *big.Int {
+	t.Helper()
+	conn, err := tls.Dial("tcp", addr, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // test fixture cert
+	if err != nil {
+		t.Fatalf("tls dial %s: %v", addr, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.Handshake(); err != nil {
+		t.Fatalf("tls handshake %s: %v", addr, err)
+	}
+	certs := conn.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		t.Fatalf("tls handshake %s presented no certificate", addr)
+	}
+	return certs[0].SerialNumber
+}
+
+// TestReloadCertLoaderSwapsWithoutRestart is the issue #87 acceptance test:
+// the pair served through tls.Config.GetCertificate follows a cert/key swap
+// on disk with no restart — a fresh TLS handshake to the still-running
+// listener presents the new leaf. It also pins the loader's fail-fast
+// contract: load() errors on a missing/malformed pair before the listener
+// ever starts.
+func TestReloadCertLoaderSwapsWithoutRestart(t *testing.T) {
+	dir := t.TempDir()
+	certPath := dir + "/tls.crt"
+	keyPath := dir + "/tls.key"
+
+	leafA := writeSelfSignedLeaf(t, certPath, keyPath, 1)
+	if leafA.Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("fixture serial = %v, want 1", leafA)
+	}
+	loader := &reloadCertLoader{certFile: certPath, keyFile: keyPath}
+	if err := loader.load(); err != nil {
+		t.Fatalf("initial load: %v", err)
+	}
+
+	// Serve the mux over the reloading config exactly as serve() wires it in
+	// TLS mode; /healthz must answer over the TLS listener too.
+	mux := debugMux(intake.NewMetrics(nil))
+	addr, stop, err := healthz.StartTLS("127.0.0.1:0", mux, &tls.Config{
+		MinVersion:     tls.VersionTLS12,
+		GetCertificate: loader.getCertificate,
+	})
+	if err != nil {
+		t.Fatalf("StartTLS: %v", err)
+	}
+	defer stop()
+
+	// Present A.
+	if got := dialPeerCert(t, addr.String()); got.Cmp(big.NewInt(1)) != 0 {
+		t.Fatalf("first handshake presented serial %v, want 1", got)
+	}
+
+	// Simulate cert-manager rotation: swap both files in place (kubelet's
+	// projected-secret update), bumping mtime explicitly so the loader's
+	// change detection cannot ride sub-second timestamp granularity.
+	writeSelfSignedLeaf(t, certPath, keyPath, 2)
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(certPath, future, future); err != nil {
+		t.Fatalf("chtimes cert: %v", err)
+	}
+	if err := os.Chtimes(keyPath, future, future); err != nil {
+		t.Fatalf("chtimes key: %v", err)
+	}
+
+	// No restart: the same running listener must now present B.
+	if got := dialPeerCert(t, addr.String()); got.Cmp(big.NewInt(2)) != 0 {
+		t.Fatalf("post-swap handshake presented serial %v, want 2 (live reload did not take effect)", got)
+	}
+
+	// Fail fast on a bad pair before serving: serve() calls load() at startup.
+	bad := &reloadCertLoader{certFile: dir + "/missing.crt", keyFile: dir + "/missing.key"}
+	if err := bad.load(); err == nil {
+		t.Error("load() with missing files must fail (startup fail-fast)")
+	}
+	// With nothing loaded yet, a failed getCertificate fails closed.
+	if _, err := bad.getCertificate(nil); err == nil {
+		t.Error("getCertificate with an unloadable pair must fail closed")
+	}
+}
+
+// TestServeTLSFlagsPairing pins the flag contract: --tls-cert and --tls-key
+// are opt-in and must be set together (unset both = plaintext h2c exactly as
+// before, which the h2c tests above keep covering).
+func TestServeTLSFlagsPairing(t *testing.T) {
+	// The pairing check runs before any listener bind or kube config read,
+	// so a half-set pair fails fast with a clear error regardless of the
+	// rest of the environment.
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "cert without key", args: []string{"--tls-cert=/tmp/c.crt"}, wantErr: "--tls-cert and --tls-key must be set together"},
+		{name: "key without cert", args: []string{"--tls-key=/tmp/t.key"}, wantErr: "--tls-cert and --tls-key must be set together"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serve(tc.args, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("serve(%v) error = %v, want %q", tc.args, err, tc.wantErr)
+			}
+		})
 	}
 }

@@ -1,0 +1,128 @@
+# Optional opt-in PKI for the central proctor's :8443 escalation listener
+# (issue #87; design: docs/PROCTOR-AUTH.md §3.1). Requires cert-manager
+# installed in the cluster. Merging this file changes nothing by itself:
+# nothing in the default install path applies it — opt in via
+# `deploy/install-proctor.sh` with TLS_ENABLED=true (which applies this
+# manifest, waits for Certificate/proctor-tls to become Ready, and wires
+# --tls-cert/--tls-key + the Secret/proctor-tls mount into the Deployment
+# as opt-in args). Without it the escalation listener stays plaintext h2c.
+#
+# Chain (all namespace-scoped in agentrunner-egress):
+#
+#   proctor-selfsigned  (self-signed bootstrap Issuer)
+#     └─ signs Certificate/proctor-ca (isCA, Secret/proctor-ca)
+#          └─ backs Issuer/proctor-ca-issuer
+#               └─ signs Certificate/proctor-tls (Secret/proctor-tls),
+#                  the serving leaf with the Service DNS SANs from
+#                  deploy/proctor-service.yaml, duration 2160h (90d),
+#                  renewBefore 360h — cert-manager renews at 75 days and
+#                  cmd/proctor's GetCertificate loader picks the rotated
+#                  pair up live, no pod restarts.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: proctor-selfsigned
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: proctor
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: proctor-ca
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: proctor
+spec:
+  isCA: true
+  commonName: agentrunner-egress-proctor-ca
+  secretName: proctor-ca
+  # 10y: the CA is the pinned trust anchor for distributed ca.crt copies
+  # (TLS_DISTRIBUTION_NAMESPACES ConfigMaps). Without an explicit duration
+  # cert-manager's 90d default would renew it ~day 60, and Go's x509 verifier
+  # checks validity periods of pooled roots, failing every leaf verification
+  # against stale ca.crt copies even though the key (rotationPolicy: Never)
+  # never changes. The trust anchor must outlive leaf rotation.
+  duration: 87600h
+  privateKey:
+    algorithm: RSA
+    size: 4096
+    encoding: PKCS1
+    # A CA must not rotate: rotating it would invalidate every leaf it
+    # issued (and every caller's trust anchor) with no re-issue path.
+    rotationPolicy: Never
+  issuerRef:
+    name: proctor-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: proctor-ca-issuer
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: proctor
+spec:
+  ca:
+    secretName: proctor-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: proctor-tls
+  namespace: agentrunner-egress
+  labels:
+    app.kubernetes.io/name: agentrunner-envoyegress
+    app.kubernetes.io/component: proctor
+spec:
+  secretName: proctor-tls
+  dnsNames:
+    # Service DNS names from deploy/proctor-service.yaml (callers verify
+    # the leaf against exactly these).
+    - agentrunner-envoyegress.agentrunner-egress.svc
+    - agentrunner-envoyegress.agentrunner-egress.svc.cluster.local
+  duration: 2160h # 90d leaf
+  renewBefore: 360h # renew at 75d
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: proctor-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+---
+# CA distribution (ca.crt for callers mounting ConfigMap/proctor-ca):
+#
+# This repo does NOT assume trust-manager is installed, so the Bundle below
+# ships commented out. Uncomment it only in clusters that actually run
+# trust-manager; otherwise use the documented copy below (what
+# install-proctor.sh performs for each namespace in
+# TLS_DISTRIBUTION_NAMESPACES).
+#
+# apiVersion: trust.cert-manager.io/v1alpha1
+# kind: Bundle
+# metadata:
+#   name: proctor-ca
+#   namespace: agentrunner-egress
+# spec:
+#   sources:
+#     - secret:
+#         name: proctor-ca
+#         key: tls.crt
+#   target:
+#     configMap:
+#       key: ca.crt
+#
+# Documented copy (per caller namespace; idempotent):
+#
+#   kubectl -n agentrunner-egress get secret proctor-ca \
+#     -o jsonpath='{.data.tls\.crt}' | base64 -d > ca.crt
+#   kubectl -n <caller-namespace> create configmap proctor-ca \
+#     --from-file=ca.crt=ca.crt --dry-run=client -o yaml | kubectl apply -f -

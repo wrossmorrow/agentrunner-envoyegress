@@ -1,7 +1,14 @@
 package healthz
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -80,6 +87,75 @@ func TestStartBindFailure(t *testing.T) {
 	if _, _, err := Start(ln.Addr().String()); err == nil {
 		t.Fatal("Start on occupied addr: want error, got nil")
 	}
+}
+
+// TestStartTLSHeldResponseNotCutOff pins the PR #96 review fix: net/http's
+// Read/WriteTimeout on a TLS listener apply per HTTP/2 stream and would reset
+// a held stream mid-flight (approve-during-hold waits up to ~25s), so start()
+// must leave them zero on the TLS path. A handler that holds past the
+// configured read/write timeouts must still deliver its full response over
+// TLS, while the plaintext h2 path (which hijacks gRPC streams and is
+// immune to these deadlines anyway) keeps them for slowloris hygiene.
+func TestStartTLSHeldResponseNotCutOff(t *testing.T) {
+	origRead, origWrite := readTimeout, writeTimeout
+	readTimeout = 100 * time.Millisecond
+	writeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { readTimeout, writeTimeout = origRead, origWrite })
+
+	tlsCfg, pool := selfSignedTLSConfig(t)
+	addr, stop, err := StartTLS("127.0.0.1:0", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Hold longer than either configured timeout, like a held Resolve.
+		time.Sleep(3 * readTimeout)
+		_, _ = w.Write([]byte("ok\n"))
+	}), tlsCfg)
+	if err != nil {
+		t.Fatalf("StartTLS: %v", err)
+	}
+	defer stop()
+
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: pool, ServerName: "localhost"},
+	}}
+	defer client.CloseIdleConnections()
+	resp, err := client.Get("https://" + addr.String() + "/healthz")
+	if err != nil {
+		t.Fatalf("GET over TLS after held response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || string(body) != "ok\n" {
+		t.Errorf("status/body = %d/%q, want 200/%q", resp.StatusCode, string(body), "ok\n")
+	}
+}
+
+func selfSignedTLSConfig(t *testing.T) (*tls.Config, *x509.CertPool) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{"localhost"},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parse certificate: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(leaf)
+	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}, pool
 }
 
 // TestStartWithHandlerReadHeaderTimeout verifies slowloris hygiene: a

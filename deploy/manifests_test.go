@@ -488,6 +488,230 @@ func TestProctorDeploymentHardening(t *testing.T) {
 	if !strings.Contains(svc, "escalation") {
 		t.Error("Service must be documented as the future escalation-gRPC surface")
 	}
+
+	// Opt-in TLS (issue #87): the reference Deployment must NOT pass the
+	// TLS flags — :8443 stays plaintext h2c here; the flags + the
+	// Secret/proctor-tls mount are wired only by install-proctor.sh with
+	// TLS_ENABLED=true. (Comment prose mentioning the flags is fine; the
+	// pin is on actual container args.)
+	if re := regexp.MustCompile(`(?m)^\s*-\s*--tls-(cert|key)=`); re.MatchString(dep) {
+		t.Error("proctor Deployment must stay TLS-flag-free: :8443 TLS is opt-in (issue #87) and wired only by install-proctor.sh TLS_ENABLED=true")
+	}
+}
+
+// TestCertManagerManifest pins the opt-in proctor PKI from issue #87
+// (docs/PROCTOR-AUTH.md §3.1): self-signed bootstrap Issuer -> proctor-ca CA
+// Certificate -> proctor-ca-issuer -> serving Certificate/proctor-tls with
+// the Service DNS SANs, 90d duration and 75d renewal. It also pins that no
+// trust-manager Bundle ships uncommented: this repo does not assume
+// trust-manager is installed, so CA distribution defaults to the documented
+// copy (install-proctor.sh TLS_DISTRIBUTION_NAMESPACES).
+func TestCertManagerManifest(t *testing.T) {
+	raw := mustRead(t, "deploy/cert-manager.yaml")
+
+	// trust-manager is not assumed installed: any Bundle must ship
+	// commented out.
+	for i, ln := range strings.Split(raw, "\n") {
+		if strings.Contains(ln, "kind: Bundle") && !strings.HasPrefix(strings.TrimSpace(ln), "#") {
+			t.Errorf("cert-manager.yaml line %d ships an uncommented trust-manager Bundle: this repo must not assume trust-manager is installed (issue #87)", i+1)
+		}
+	}
+
+	docs := strings.Split(raw, "\n---\n")
+	type obj struct {
+		APIVersion string         `json:"apiVersion"`
+		Kind       string         `json:"kind"`
+		Metadata   map[string]any `json:"metadata"`
+		Spec       map[string]any `json:"spec"`
+	}
+	byName := map[string]obj{}
+	for i, d := range docs {
+		if strings.TrimSpace(d) == "" {
+			continue
+		}
+		var o obj
+		if err := yaml.Unmarshal([]byte(d), &o); err != nil {
+			t.Fatalf("document %d is not valid YAML: %v", i, err)
+		}
+		name, _ := o.Metadata["name"].(string)
+		if name == "" {
+			continue // comment-only document (the CA distribution notes)
+		}
+		byName[name] = o
+		if ns, _ := o.Metadata["namespace"].(string); ns != "agentrunner-egress" {
+			t.Errorf("document %q must live in the agentrunner-egress namespace, got %q", name, ns)
+		}
+		if o.APIVersion != "cert-manager.io/v1" {
+			t.Errorf("document %q apiVersion = %q, want cert-manager.io/v1", name, o.APIVersion)
+		}
+	}
+
+	// Chain shape: bootstrap self-signed Issuer -> CA Certificate -> CA
+	// Issuer -> serving leaf Certificate (issue #87).
+	ss, ok := byName["proctor-selfsigned"]
+	if !ok || ss.Kind != "Issuer" {
+		t.Fatal("cert-manager.yaml must define the self-signed bootstrap Issuer/proctor-selfsigned")
+	}
+	if _, has := ss.Spec["selfSigned"]; !has {
+		t.Error("Issuer/proctor-selfsigned must be a selfSigned: {} Issuer")
+	}
+	ca, ok := byName["proctor-ca"]
+	if !ok || ca.Kind != "Certificate" {
+		t.Fatal("cert-manager.yaml must define the CA Certificate/proctor-ca")
+	}
+	if isCA, _ := ca.Spec["isCA"].(bool); !isCA {
+		t.Error("Certificate/proctor-ca must set isCA: true")
+	}
+	if sn, _ := ca.Spec["secretName"].(string); sn != "proctor-ca" {
+		t.Errorf("Certificate/proctor-ca secretName = %q, want proctor-ca", sn)
+	}
+	// The CA is the pinned trust anchor for distributed ca.crt copies
+	// (PR #96 review): without an explicit duration cert-manager's 90d
+	// default renews it, and Go's x509 verifier checks validity periods of
+	// pooled roots, so stale ca.crt copies would fail every leaf verification.
+	if got, _ := ca.Spec["duration"].(string); got != "87600h" {
+		t.Errorf("Certificate/proctor-ca duration = %q, want 87600h (10y: the CA is the pinned trust anchor for distributed ca.crt copies)", got)
+	}
+	if ref, _ := ca.Spec["issuerRef"].(map[string]any); ref["name"] != "proctor-selfsigned" || ref["kind"] != "Issuer" {
+		t.Error("Certificate/proctor-ca must be signed by Issuer/proctor-selfsigned")
+	}
+	cai, ok := byName["proctor-ca-issuer"]
+	if !ok || cai.Kind != "Issuer" {
+		t.Fatal("cert-manager.yaml must define the CA Issuer/proctor-ca-issuer")
+	}
+	if caRef, _ := cai.Spec["ca"].(map[string]any); caRef["secretName"] != "proctor-ca" {
+		t.Error("Issuer/proctor-ca-issuer must be backed by Secret/proctor-ca (spec.ca.secretName)")
+	}
+	leaf, ok := byName["proctor-tls"]
+	if !ok || leaf.Kind != "Certificate" {
+		t.Fatal("cert-manager.yaml must define the serving Certificate/proctor-tls")
+	}
+	if sn, _ := leaf.Spec["secretName"].(string); sn != "proctor-tls" {
+		t.Errorf("Certificate/proctor-tls secretName = %q, want proctor-tls", sn)
+	}
+	if ref, _ := leaf.Spec["issuerRef"].(map[string]any); ref["name"] != "proctor-ca-issuer" || ref["kind"] != "Issuer" {
+		t.Error("Certificate/proctor-tls must be signed by Issuer/proctor-ca-issuer")
+	}
+	if got, _ := leaf.Spec["duration"].(string); got != "2160h" {
+		t.Errorf("Certificate/proctor-tls duration = %q, want 2160h (90d leaf)", got)
+	}
+	if got, _ := leaf.Spec["renewBefore"].(string); got != "360h" {
+		t.Errorf("Certificate/proctor-tls renewBefore = %q, want 360h", got)
+	}
+	// The serving SANs must match deploy/proctor-service.yaml's DNS name.
+	wantSANs := []string{
+		"agentrunner-envoyegress.agentrunner-egress.svc",
+		"agentrunner-envoyegress.agentrunner-egress.svc.cluster.local",
+	}
+	sansAny, _ := leaf.Spec["dnsNames"].([]any)
+	var sans []string
+	for _, s := range sansAny {
+		str, _ := s.(string)
+		sans = append(sans, str)
+	}
+	if len(sans) != len(wantSANs) {
+		t.Fatalf("Certificate/proctor-tls dnsNames = %v, want %v", sans, wantSANs)
+	}
+	for i, want := range wantSANs {
+		if sans[i] != want {
+			t.Errorf("Certificate/proctor-tls dnsNames[%d] = %q, want %q", i, sans[i], want)
+		}
+	}
+
+	// The serving leaf must stay reloadable: cmd/proctor serves it through
+	// tls.Config.GetCertificate with live reload (issue #87), so the CA must
+	// not rotate underneath already-issued leaves.
+	if pk, _ := ca.Spec["privateKey"].(map[string]any); pk["rotationPolicy"] != "Never" {
+		t.Error("Certificate/proctor-ca privateKey.rotationPolicy must be Never (a rotating CA invalidates every issued leaf)")
+	}
+}
+
+// TestInstallerTLSInjection pins the TLS_ENABLED=true branch of
+// install-proctor.sh (issue #87, PR #96 review): it must inject the
+// --tls-cert/--tls-key args, the Secret/proctor-tls mount and volume, and
+// MUST move both kubelet probes off the (now TLS-only) :8443 escalation
+// port onto the plain-HTTP :8080 health port — kubelet httpGet probes are
+// plain HTTP and would fail against a TLS listener, stalling the rollout
+// (docs/PROCTOR-AUTH.md §3.2 / Stage 1). The test extracts the real
+// transform from the installer script and runs it against the reference
+// Deployment, so a drift in either file fails here rather than in a live
+// rollout.
+func TestInstallerTLSInjection(t *testing.T) {
+	script := mustRead(t, "deploy/install-proctor.sh")
+
+	// Extract the TLS-branch python heredoc that transforms the Deployment.
+	const startMarker = "python3 - deploy/proctor-deployment.yaml <<'PY'"
+	start := strings.Index(script, startMarker)
+	if start < 0 {
+		t.Fatal("install-proctor.sh must contain the TLS-branch Deployment transform (python3 - deploy/proctor-deployment.yaml <<'PY')")
+	}
+	rest := script[start+len(startMarker):]
+	// The heredoc opener line continues with `| kctl apply -f -`; skip to
+	// the start of the heredoc body.
+	bodyStart := strings.Index(rest, "\n")
+	if bodyStart < 0 {
+		t.Fatal("install-proctor.sh TLS-branch heredoc opener is unterminated")
+	}
+	rest = rest[bodyStart:]
+	end := strings.Index(rest, "\nPY\n")
+	if end < 0 {
+		t.Fatal("install-proctor.sh TLS-branch heredoc is not terminated by a PY line")
+	}
+	py := rest[:end]
+
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available: cannot exercise the installer TLS transform")
+	}
+	cmd := exec.Command(python3, "-", "../deploy/proctor-deployment.yaml")
+	cmd.Env = append(os.Environ(), "IMAGE_TAG=sha-test1234")
+	cmd.Stdin = strings.NewReader(py)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("installer TLS transform failed: %v\n%s", err, out)
+	}
+	dep := string(out)
+
+	for _, want := range []string{
+		"- --tls-cert=/etc/proctor/tls/tls.crt",
+		"- --tls-key=/etc/proctor/tls/tls.key",
+		"- name: proctor-tls",
+		"secretName: proctor-tls",
+		"ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:sha-test1234",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("TLS-injected Deployment missing %q", want)
+		}
+	}
+	// Both probes must move to the plain-HTTP :8080 health port: kubelet
+	// httpGet is plain HTTP and fails against the now TLS-only :8443.
+	if n := strings.Count(dep, "              port: health\n"); n != 2 {
+		t.Errorf("TLS-injected Deployment has %d probes on port health, want 2 (readiness + liveness must move off TLS-only :8443, docs/PROCTOR-AUTH.md §3.2)", n)
+	}
+	if strings.Contains(dep, "port: escalation") {
+		t.Error("TLS-injected Deployment must not keep either probe on port escalation (:8443 is TLS-only in this mode; plain-HTTP kubelet probes would fail and stall the rollout)")
+	}
+	// The :8443 container port declaration itself must survive (the
+	// escalation listener still serves TLS there; only probes move).
+	if !strings.Contains(dep, "containerPort: 8443") {
+		t.Error("TLS-injected Deployment must still declare the :8443 escalation containerPort")
+	}
+
+	// PR #96 review: in TLS mode the probes (and the documented Prometheus
+	// scrape path) move to :8080, but the shipped NetworkPolicy deliberately
+	// has NO :8080 ingress rule (issue #95). The installer must warn that
+	// :8080 ingress must be allowed (or the CNI verified to exempt kubelet
+	// probe traffic), or probes/scrapes silently depend on CNI behavior and
+	// liveness/readiness failures stall the rollout.
+	for _, want := range []string{
+		"NO :8080 ingress rule",
+		"issue #95",
+		"stall the rollout",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("install-proctor.sh TLS warning must mention the :8080 ingress gap (issue #95); missing %q", want)
+		}
+	}
 }
 
 func TestDecisionPointManifest(t *testing.T) {

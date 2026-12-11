@@ -31,6 +31,13 @@
 # :8443 here) keep working in either image/manifest roll order; probes and
 # Prometheus scraping may move to :8080 once every rollout has landed (see
 # deploy/networkpolicy.yaml).
+#
+# Opt-in TLS (issue #87): the binary accepts --tls-cert/--tls-key to serve
+# the :8443 escalation listener over TLS (live-reloaded via
+# tls.Config.GetCertificate) instead of plaintext h2c. This reference
+# manifest deliberately stays on the h2c default; the TLS flags and the
+# Secret/proctor-tls mount are wired in only by `deploy/install-proctor.sh`
+# with TLS_ENABLED=true (opt-in cert-manager PKI, deploy/cert-manager.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:

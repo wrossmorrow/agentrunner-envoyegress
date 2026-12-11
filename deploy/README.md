@@ -23,6 +23,7 @@ alongside the escalation gRPC surface).
 | --- | --- |
 | `../config/crd/egress.agentrunner.dev_egressgrants.yaml` | `EgressGrant` CRD (`egress.agentrunner.dev/v1alpha1`) |
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (decision-point read-only, proctor grant writer, admin write path) |
+| `cert-manager.yaml` | **Opt-in, not applied by default**: cert-manager PKI for the `:8443` escalation listener (issue #87) — bootstrap `Issuer` → `proctor-ca` CA → serving `Certificate/proctor-tls` (90d leaf, live-reloaded by `cmd/proctor`). Enabled via `install-proctor.sh` with `TLS_ENABLED=true` |
 | `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS); :8080 health/debug ingress closed by default until the scrape path is settled (issue #95), egress DNS + API server |
 | `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC on `:8443` + dedicated `:8080` health/debug listener; projected SA token, hardened securityContext) |
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
@@ -163,6 +164,55 @@ kubectl apply -f proctor-service.yaml -f proctor-deployment.yaml
 # sidecar shape, session C) — do NOT apply it to agentrunner-egress; runner
 # namespaces get their own SA/Role/RoleBinding replicas + the sidecar.
 ```
+
+## Opt-in TLS on the escalation listener (issue #87)
+
+> **WARNING — not yet caller-ready.** Every decision-point in this repo
+> still dials the proctor with plaintext credentials (no `--proctor-ca`
+> flag exists yet; that lands in a later PROCTOR-AUTH caller stage).
+> Enabling `TLS_ENABLED=true` today therefore **cuts off all in-cluster
+> Resolve traffic** — decision points fail closed, so this is a full
+> escalation outage (not a security bypass), and distributing the
+> `proctor-ca` ConfigMap alone does not fix it. Do not enable TLS on the
+> escalation listener until the caller-side TLS stage has landed.
+
+The `:8443` escalation listener serves plaintext h2c by default. To serve
+TLS on it (design: `../docs/PROCTOR-AUTH.md` §3.1), opt in through the
+installer — `cert-manager.yaml` is never applied unless you do:
+
+```sh
+TLS_ENABLED=true ./deploy/install-proctor.sh <tag>
+# optionally distribute the CA to caller namespaces:
+TLS_ENABLED=true TLS_DISTRIBUTION_NAMESPACES="<runner-ns> ..." \
+  ./deploy/install-proctor.sh <tag>
+```
+
+That applies `cert-manager.yaml` (requires cert-manager installed), waits
+for `Certificate/proctor-tls` to reach `Ready=True`, and wires
+`--tls-cert`/`--tls-key` + the `Secret/proctor-tls` mount into the
+Deployment as opt-in args. `cmd/proctor` loads the pair through
+`tls.Config.GetCertificate` with live reload, so cert-manager's 90-day leaf
+rotation needs no restarts. Callers verify the leaf against the `proctor-ca`
+CA: either via a trust-manager `Bundle` (ships commented out in
+`cert-manager.yaml` — this repo does not assume trust-manager is installed)
+or by copying `Secret/proctor-ca`'s `ca.crt` into a `proctor-ca` ConfigMap
+in each caller namespace (what `TLS_DISTRIBUTION_NAMESPACES` automates).
+The installer also moves both kubelet probes off `:8443` onto the
+plain-HTTP `:8080` health port (`docs/PROCTOR-AUTH.md` §3.2): kubelet
+`httpGet` probes are plain HTTP and would fail against the now TLS-only
+`:8443`. Point Prometheus scrapes at `:8080/metrics` in TLS mode for the
+same reason.
+
+> **Network-policy caveat (issue #95).** `networkpolicy.yaml`
+> deliberately ships **no** ingress rule for the `:8080` health listener
+> (see the file header). In TLS mode the kubelet probes — and any
+> Prometheus scrapes — therefore target a port with no ingress rule: that
+> only works if your CNI exempts host-originated (kubelet) probe traffic
+> from pod ingress policies (CNIs differ here). Before enabling
+> `TLS_ENABLED=true`, either verify the CNI exemption or apply a narrowed
+> `:8080` ingress rule (e.g. the monitoring namespace, per issue #95) —
+> otherwise liveness/readiness will fail and stall the rollout, and
+> scrapes will not land. The installer prints a warning about this.
 
 ## Smoke tests
 
