@@ -13,7 +13,7 @@ Runner Pod                                     Central Control Plane (agentrunne
 +-----------------------------------------+    +------------------------------------------+
 | agent container                         |    | proctor (cmd/proctor)                    |
 |   HTTP_PROXY / HTTPS_PROXY              |    |   :8443 h2c EgressService/Resolve        |
-|   -> http://127.0.0.1:10000             |    |   :8443 /healthz, /metrics               |
+|   -> http://127.0.0.1:10000             |    |   :8080 /healthz, /metrics               |
 |         |                               |    |   pending-CR reaper                      |
 |         v                               |    |   proctor approve / watch-comments       |
 | envoy sidecar                           |    +------------------------------------------+
@@ -31,7 +31,7 @@ Runner Pod                                     Central Control Plane (agentrunne
 
 The system splits responsibilities across two binaries in one Go module:
 
-- **`cmd/proctor` (central control plane):** Runs the `EgressService/Resolve` gRPC intake server, `/healthz` + `/metrics` on `:8443`, the pending-escalation reaper, the `proctor approve` CLI write path, and `proctor watch-comments` for `/egress-request` PR/issue comments. The Kubernetes API is the single source of truth — there is no private proctor-side grant store.
+- **`cmd/proctor` (central control plane):** Runs the `EgressService/Resolve` gRPC intake server on `:8443`, `/healthz` + `/metrics` on the dedicated `:8080` health listener (issue #86; mirrored on `:8443` during the migration bridge), the pending-escalation reaper, the `proctor approve` CLI write path, and `proctor watch-comments` for `/egress-request` PR/issue comments. The Kubernetes API is the single source of truth — there is no private proctor-side grant store.
 - **`cmd/decision-point` (per-runner sidecar):** Built on `wrossmorrow/envoy-extproc-sdk-go`. Makes **local** allow/deny decisions from static `--allow` rules plus a namespaced `EgressGrant` informer cache — ext_proc is served on the pod-private Unix domain socket `/var/run/decision-point/extproc.sock` (issue #78), with `/healthz` on `:8080` — with a bounded best-effort escalation hold and no per-request dependency on the central proctor for normal allows or denials.
 
 ## How it works
@@ -92,7 +92,7 @@ Key bootstrap invariants:
 
 ```bash
 # Central proctor gRPC escalation server, /healthz + /metrics, and reaper (serve is default)
-proctor serve [--addr :8443] [--pending-ttl 24h] [--reap-interval 1h] \
+proctor serve [--addr :8443] [--health-addr :8080] [--pending-ttl 24h] [--reap-interval 1h] \
   [--approval-wait 25s] [--resolve-concurrency 32] [--kubeconfig path]
 
 # Approve a pending escalation or /egress-request CR (TTL capped at 168h)

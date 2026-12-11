@@ -12,8 +12,9 @@
 //     served by the decision-point on a pod-private Unix domain socket
 //     (no TCP ext_proc listener), no sidecar-audience
 //     flag anywhere, /healthz served by both binaries (decision-point on
-//     :8080; central proctor on its :8443 debug listener alongside the
-//     escalation gRPC surface) — and none
+//     :8080; central proctor on a dedicated :8080 --health-addr listener and,
+//     during the issue #86 migration bridge, on its :8443 debug listener
+//     alongside the escalation gRPC surface) — and none
 //     of the drifted spellings (the old cross-pod ext_proc port, the
 //     sidecar-audience flag) may reappear, see TestSettledContractNoDrift
 //     (which walks deploy/ and images/, including this file, so its
@@ -42,8 +43,9 @@
 //     and their cluster — `envoy --mode validate` does not catch a
 //     cache-config mismatch),
 //   - the NetworkPolicy admits 8443 ingress to the central proctor (its
-//     escalation gRPC surface, deny-only until mTLS) and restricts egress to
-//     DNS + the Kubernetes API
+//     escalation gRPC surface, deny-only until mTLS), ships no any-source
+//     8080 health/debug ingress until issue #95 settles the scrape path,
+//     and restricts egress to DNS + the Kubernetes API
 //     server, with the API server CIDR shipping as a fail-closed unroutable
 //     placeholder that must be edited before applying,
 //   - the Deployment is hardened (non-root, read-only root FS, dropped
@@ -401,6 +403,17 @@ func TestNetworkPolicy(t *testing.T) {
 	if !strings.Contains(np, "port: 8443") {
 		t.Error("NetworkPolicy must admit 8443 ingress for the escalation gRPC surface")
 	}
+	// Issue #86 / PR #94 review round 2: the dedicated health/debug listener
+	// (:8080) has no in-cluster consumer yet (kubelet probes ride the :8443
+	// debug listener; the Prometheus scrape source is not pinned), so the
+	// policy must NOT ship an any-source 8080 ingress rule — fail closed
+	// until issue #95 settles the scrape path and narrows the rule.
+	if ingress := np[:strings.Index(np, "  egress:")]; strings.Contains(ingress, "port: 8080") {
+		t.Error("NetworkPolicy must not admit any-source 8080 ingress until issue #95 settles the scrape path")
+	}
+	if !strings.Contains(np, "#95") {
+		t.Error("NetworkPolicy must document the :8080 ingress narrowing as tracked by issue #95")
+	}
 	if !strings.Contains(np, "deny-only") && !strings.Contains(np, "DENY-ONLY") {
 		t.Error("NetworkPolicy 8443 ingress must be documented as safe only while the surface is deny-only")
 	}
@@ -434,14 +447,26 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"livenessProbe:",
 		"requests:",
 		"limits:",
-		// The proctor serves the escalation gRPC surface + /healthz + /metrics
-		// on the single debug listener :8443 (the settled escalation port).
+		// The proctor serves the escalation gRPC surface on the debug
+		// listener :8443 (the settled escalation port; /healthz + /metrics
+		// ride it too during the issue #86 migration bridge) plus a
+		// dedicated plain-HTTP health/debug listener on :8080.
 		"containerPort: 8443",
 		"--addr=:8443",
+		"containerPort: 8080",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
 		}
+	}
+	// The :8080 health listener must come from the --health-addr binary
+	// default, NOT an explicit flag: the image tag is mutable and pulled
+	// with IfNotPresent, so a node with the pre-#86 binary cached would
+	// exit 1 on the unknown flag, defeating the either-roll-order
+	// migration bridge. (decision-point has passed the flag since #80 and
+	// keeps its explicit expectation in TestDecisionPointManifest.)
+	if strings.Contains(dep, "- --health-addr") {
+		t.Error("proctor Deployment must rely on the --health-addr binary default: passing it explicitly breaks pre-#86 cached images (CrashLoopBackOff on old image + new manifest)")
 	}
 	if !strings.Contains(dep, "namespace: agentrunner-egress") {
 		t.Error("Deployment must run in the agentrunner-egress namespace")

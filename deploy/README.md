@@ -9,8 +9,9 @@ per-runner `cmd/decision-point` sidecar) and the settled contract: escalation
 port **8443**, ext_proc on a pod-private Unix domain socket (issue #78), no
 sidecar-audience flag (identity comes from the
 pod's own ServiceAccount), `/healthz` served by both binaries (decision-point
-on `:8080`; central proctor on its `:8443` debug listener, alongside the
-escalation gRPC surface).
+on `:8080`; central proctor on a dedicated `:8080` `--health-addr` listener
+and, during the issue #86 migration bridge, on its `:8443` debug listener
+alongside the escalation gRPC surface).
 
 > These paths (`config/crd/**`, `deploy/**`, `images/**`) are
 > automerge-blocked per `.github/automerge-policy.json`; changes here require
@@ -22,8 +23,8 @@ escalation gRPC surface).
 | --- | --- |
 | `../config/crd/egress.agentrunner.dev_egressgrants.yaml` | `EgressGrant` CRD (`egress.agentrunner.dev/v1alpha1`) |
 | `rbac.yaml` | Namespace + ServiceAccounts + RBAC (decision-point read-only, proctor grant writer, admin write path) |
-| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS), egress DNS + API server |
-| `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC + `/healthz` + `/metrics` on the `:8443` debug listener; projected SA token, hardened securityContext) |
+| `networkpolicy.yaml` | Central-proctor policy: ingress 8443 (escalation gRPC, deny-only until mTLS); :8080 health/debug ingress closed by default until the scrape path is settled (issue #95), egress DNS + API server |
+| `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC on `:8443` + dedicated `:8080` health/debug listener; projected SA token, hardened securityContext) |
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
 | `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar over the pod-private Unix domain socket `/var/run/decision-point/extproc.sock`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
@@ -101,7 +102,8 @@ doc comments on the admin service package):
 
 The central proctor hosts the `EgressService/Resolve` gRPC server on its
 `:8443` debug listener (h2c; the same listener serves `GET /healthz` and
-`GET /metrics`). Its initial answer policy is **always DENY**: a decision
+`GET /metrics` during the issue #86 migration bridge — the dedicated
+`--health-addr=:8080` listener serves them too). Its initial answer policy is **always DENY**: a decision
 point that cannot decide escalates, and the proctor's job is to record the
 escalation, not to allow it.
 
@@ -261,7 +263,8 @@ denies (fail closed).
   sidecar-audience token story on the deployment side. See comments in
   `proctor-deployment.yaml`.
 - `deploy/proctor-deployment.yaml` runs `./cmd/proctor` (escalation intake
-  gRPC + `/healthz` + `/metrics` on the `:8443` debug listener) as
+  gRPC on `:8443` + `/healthz` + `/metrics` on the dedicated `:8080`
+  health/debug listener) as
   `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0`; grant writes
   and escalation intake are wired (issue #16). `images/proctor/Dockerfile`
   builds `./cmd/proctor`; the ext_proc server is

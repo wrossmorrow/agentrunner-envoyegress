@@ -21,7 +21,7 @@
 //
 // Usage:
 //
-//	proctor [serve] [--addr :8443] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
+//	proctor [serve] [--addr :8443] [--health-addr :8080] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
 //	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
 //	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
 //	proctor watch-comments --repo <owner>/<name> [--repo ...] --namespace <ns>
@@ -31,9 +31,14 @@
 //	    no --github-token flag: a flag value lands in argv, the pod spec, and
 //	    CI logs)
 //
-// The serve listener is one small debug port serving the escalation gRPC
-// surface (h2c), GET /healthz, and GET /metrics (deploy/proctor-service.yaml
-// targets it on the settled escalation port 8443).
+// The serve command binds two listeners: the escalation listener (--addr,
+// default :8443, the settled escalation port deploy/proctor-service.yaml
+// targets) serving the escalation gRPC surface (h2c) plus a migration-bridge
+// copy of GET /healthz and GET /metrics, and a dedicated plain-HTTP health/
+// debug listener (--health-addr, default :8080, matching cmd/decision-point)
+// serving GET /healthz + GET /metrics (issue #86). The :8443 copies exist so
+// image and manifest can roll out in either order; they are removed only in
+// the final transport-auth enforce issue.
 package main
 
 import (
@@ -42,6 +47,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -108,7 +114,8 @@ func main() {
 // /healthz + /metrics debug listener, and the pending-escalation reaper.
 func serve(args []string, logger *slog.Logger) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
-	addr := fs.String("addr", ":8443", "address of the debug listener serving the escalation gRPC surface (h2c), GET /healthz, and GET /metrics")
+	addr := fs.String("addr", ":8443", "address of the debug listener serving the escalation gRPC surface (h2c) plus the migration-bridge GET /healthz and GET /metrics")
+	healthAddr := fs.String("health-addr", ":8080", "address of the dedicated plain-HTTP listener serving GET /healthz and GET /metrics (matching cmd/decision-point; issue #86 moves probes and scraping here; the :8443 copies are a migration bridge)")
 	kubeconfig := fs.String("kubeconfig", "", "kubeconfig for EgressGrant CR writes; defaults to the in-cluster config, falling back to $KUBECONFIG/~/.kube/config")
 	pendingTTL := fs.Duration("pending-ttl", intake.DefaultPendingTTL, "expiry-bounded TTL stamped on pending escalation CRs so unanswered escalations lapse (must be positive and <= 168h)")
 	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
@@ -136,8 +143,11 @@ func serve(args []string, logger *slog.Logger) error {
 	grpcServer := grpc.NewServer()
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)
 
-	mux := healthz.Mux()
-	mux.Handle("GET /metrics", promhttp.HandlerFor(metrics.Registry(), promhttp.HandlerOpts{}))
+	// Debug mux for the escalation listener: /healthz + /metrics plus the
+	// gRPC surface at "/". The /healthz + /metrics copies are the issue #86
+	// migration bridge (the dedicated --health-addr listener serves them too)
+	// so image and manifest can roll out in either order.
+	mux := debugMux(metrics)
 	mux.Handle("/", grpcServer) // gRPC over h2c; anything else falls through to gRPC's 404
 
 	// Decision points dial the escalation surface with insecure (h2c) gRPC,
@@ -147,6 +157,15 @@ func serve(args []string, logger *slog.Logger) error {
 	// (gRPC) and passes HTTP/1.1 (health/metrics) through to the same mux.
 	handler := h2c.NewHandler(mux, &http2.Server{})
 
+	// Dedicated plain-HTTP health/debug listener (issue #86): GET /healthz +
+	// GET /metrics, exactly the endpoints probes and Prometheus need, with no
+	// gRPC surface on this port.
+	healthLnAddr, stopHealth, err := healthz.StartWithHandler(*healthAddr, debugMux(metrics))
+	if err != nil {
+		return fmt.Errorf("bind %s: %w", *healthAddr, err)
+	}
+	defer stopHealth()
+
 	lnAddr, stop, err := healthz.StartWithHandler(*addr, handler)
 	if err != nil {
 		return fmt.Errorf("bind %s: %w", *addr, err)
@@ -154,6 +173,7 @@ func serve(args []string, logger *slog.Logger) error {
 	defer stop()
 	logger.Info("proctor (central) listening",
 		"addr", lnAddr.String(),
+		"health_addr", healthLnAddr.String(),
 		"pending_ttl", *pendingTTL,
 		"reap_interval", *reapInterval)
 
@@ -171,6 +191,17 @@ func serve(args []string, logger *slog.Logger) error {
 	logger.Info("proctor (central) shutting down")
 	grpcServer.GracefulStop()
 	return nil
+}
+
+// debugMux builds the plain-HTTP debug mux: GET /healthz (200 "ok") and
+// GET /metrics (the proctor's Prometheus registry). The dedicated health
+// listener (--health-addr) serves exactly this mux; the escalation debug
+// listener (--addr) serves the same mux plus "/" -> gRPC as the issue #86
+// migration bridge. Stdlib net/http only, per the manifest probe contract.
+func debugMux(m *intake.Metrics) *http.ServeMux {
+	mux := healthz.Mux()
+	mux.Handle("GET /metrics", promhttp.HandlerFor(m.Registry(), promhttp.HandlerOpts{}))
+	return mux
 }
 
 // reapLoop deletes lapsed pending escalation CRs on a ticker until ctx ends.
