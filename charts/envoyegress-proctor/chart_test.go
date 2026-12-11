@@ -1,0 +1,522 @@
+// Structural tests for the envoyegress-proctor Helm chart (issue #106).
+//
+// The chart mirrors the settled reference manifests under deploy/ (see
+// charts/envoyegress-proctor/README.md); these tests guard the invariants
+// the chart must not regress:
+//
+//   - chart identity: name envoyegress-proctor, and NO crds/ directory (the
+//     CRD is applied with kubectl and documented — Helm crds/ never
+//     upgrades, and the v1alpha1 CEL schema churns),
+//   - values.yaml defaults reproduce the reference-manifest behavior
+//     (image pin, replicas, proctor tunables equal to the cmd/proctor
+//     binary defaults, the fail-closed unroutable API server CIDR
+//     placeholder, mandatory-auth defaults),
+//   - template guards: the Deployment never offers a plaintext/auth-off
+//     mode (TLS + --auth-mode=required are mandatory since issue #93),
+//     the NetworkPolicy ships no :8080 ingress rule (issue #95 posture),
+//     and the PKI is gated on pki.enabled,
+//   - rendered output (when helm is on PATH — not required in CI, see
+//     the chart README): default and minimal-values renders produce the
+//     reference Deployment/NetworkPolicy semantics (names, args, ports,
+//     securityContext, projected-volume trio), and `helm package` ships
+//     no crds/ entry.
+//
+// deploy/manifests_test.go guards the deploy/ reference manifests and is
+// intentionally untouched by the chart draft (issue #45 decision: deploy/
+// stays operational until the chart proves successful usage).
+package envoyegressproctor
+
+import (
+	"archive/tar"
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+const chartDir = "."
+
+func readFile(t *testing.T, name string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(chartDir, name))
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(b)
+}
+
+func TestChartMetadata(t *testing.T) {
+	var chart struct {
+		APIVersion string `json:"apiVersion"`
+		Name       string `json:"name"`
+		Version    string `json:"version"`
+		AppVersion string `json:"appVersion"`
+	}
+	if err := yaml.Unmarshal([]byte(readFile(t, "Chart.yaml")), &chart); err != nil {
+		t.Fatalf("parse Chart.yaml: %v", err)
+	}
+	if chart.APIVersion != "v2" {
+		t.Errorf("apiVersion = %q, want v2", chart.APIVersion)
+	}
+	if chart.Name != "envoyegress-proctor" {
+		t.Errorf("chart name = %q, want envoyegress-proctor", chart.Name)
+	}
+	if chart.Version == "" || chart.AppVersion == "" {
+		t.Errorf("chart version/appVersion must be set (got %q/%q)", chart.Version, chart.AppVersion)
+	}
+
+	// No crds/ directory: the CRD is applied with kubectl and documented
+	// (Helm crds/ never upgrades; v1alpha1 CEL churn).
+	if _, err := os.Stat(filepath.Join(chartDir, "crds")); err == nil {
+		t.Error("chart must not ship a crds/ directory (kubectl apply -f config/crd/... is the documented upgrade story)")
+	}
+}
+
+func TestValuesDefaults(t *testing.T) {
+	var v map[string]any
+	if err := yaml.Unmarshal([]byte(readFile(t, "values.yaml")), &v); err != nil {
+		t.Fatalf("parse values.yaml: %v", err)
+	}
+	image, _ := v["image"].(map[string]any)
+	if image == nil || image["repository"] != "ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor" {
+		t.Errorf("image.repository default = %v, want ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor", image)
+	}
+	if image == nil || image["tag"] != "0.0.0" {
+		t.Errorf("image.tag default = %v, want the pinned 0.0.0 (release promotion moves the pin)", image["tag"])
+	}
+	// Proctor tunables must equal the cmd/proctor binary defaults so the
+	// default render is semantically identical to the reference manifest.
+	for key, want := range map[string]string{
+		"pendingTTL":         "24h",
+		"reapInterval":       "1h",
+		"approvalWait":       "25s",
+		"authAudience":       "agentrunner-egress-proctor",
+		"apiServerCidr":      "192.0.2.1/32", // fail-closed unroutable placeholder
+		"apiServerPort":      "443",
+		"replicas":           "2",
+		"resolveConcurrency": "32",
+	} {
+		got, ok := v[key]
+		if !ok {
+			t.Errorf("values.yaml missing key %q", key)
+			continue
+		}
+		if s := toString(got); s != want {
+			t.Errorf("values.yaml %s = %q, want %q", key, s, want)
+		}
+	}
+	pki, _ := v["pki"].(map[string]any)
+	if pki == nil || pki["enabled"] != true {
+		t.Errorf("pki.enabled default = %v, want true (TLS is mandatory)", pki)
+	}
+	if ns, ok := v["tlsDistributionNamespaces"].([]any); !ok || len(ns) != 0 {
+		t.Errorf("tlsDistributionNamespaces default = %v, want empty list", v["tlsDistributionNamespaces"])
+	}
+}
+
+func toString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case int:
+		return strconv.Itoa(x)
+	default:
+		b, _ := yaml.Marshal(v)
+		return strings.TrimSpace(string(b))
+	}
+}
+
+func TestTemplateGuards(t *testing.T) {
+	deployment := readFile(t, filepath.Join("templates", "deployment.yaml"))
+	netpol := readFile(t, filepath.Join("templates", "networkpolicy.yaml"))
+	pki := readFile(t, filepath.Join("templates", "pki.yaml"))
+
+	// TLS + required auth are mandatory (issue #93 closing #33): the
+	// Deployment must render them unconditionally and must never offer a
+	// plaintext/auth-off mode.
+	for _, needle := range []string{
+		"--auth-mode=required",
+		"--tls-cert=/etc/proctor/tls/tls.crt",
+		"--tls-key=/etc/proctor/tls/tls.key",
+		"--health-addr=:8080",
+		"runAsNonRoot: true",
+		"readOnlyRootFilesystem: true",
+		"seccompProfile:",
+		"RuntimeDefault",
+		// projected kube-api-token trio (client-go InClusterConfig needs all
+		// three, not just the token).
+		"serviceAccountToken:",
+		"kube-root-ca.crt",
+		"downwardAPI:",
+		"secretName: proctor-tls",
+	} {
+		if !strings.Contains(deployment, needle) {
+			t.Errorf("deployment template missing %q", needle)
+		}
+	}
+	for _, forbidden := range []string{"--auth-mode=off", "--auth-mode=optional", "authMode"} {
+		if strings.Contains(deployment, forbidden) {
+			t.Errorf("deployment template must never offer %q (plaintext/auth-off is closed since issue #93)", forbidden)
+		}
+	}
+
+	// NetworkPolicy: 8443 ingress only; NO :8080 ingress rule (issue #95).
+	if !strings.Contains(netpol, "port: 8443") {
+		t.Error("networkpolicy template missing 8443 ingress port")
+	}
+	if strings.Contains(netpol, "port: 8080") {
+		t.Error("networkpolicy template must not open :8080 (no :8080 ingress rule ships, issue #95)")
+	}
+	if !strings.Contains(netpol, ".Values.apiServerCidr") {
+		t.Error("networkpolicy template must parameterize the API server egress CIDR")
+	}
+
+	// PKI gated on pki.enabled and mirroring the cert-manager chain.
+	if !strings.Contains(pki, "pki.enabled") {
+		t.Error("pki template must be gated on pki.enabled")
+	}
+	for _, kind := range []string{"kind: Issuer", "kind: Certificate", "name: proctor-selfsigned", "name: proctor-ca", "name: proctor-ca-issuer", "name: proctor-tls"} {
+		if !strings.Contains(pki, kind) {
+			t.Errorf("pki template missing %q (bootstrap Issuer -> proctor-ca -> proctor-tls chain)", kind)
+		}
+	}
+}
+
+// helmPresent reports whether the helm binary is available (it is NOT in CI;
+// the render tests skip there and run locally, per the chart README).
+func helmPresent() bool {
+	_, err := exec.LookPath("helm")
+	return err == nil
+}
+
+func runHelm(t *testing.T, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("helm", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("helm %s: %v\n%s", strings.Join(args, " "), err, stderr.String())
+	}
+	return stdout.String()
+}
+
+// renderDocs runs `helm template` with the given --set args and returns the
+// rendered documents keyed by "<kind>/<name>".
+func renderDocs(t *testing.T, setArgs ...string) map[string]map[string]any {
+	t.Helper()
+	args := append([]string{"template", "test-release", chartDir, "--namespace", "agentrunner-egress"}, setArgs...)
+	out := runHelm(t, args...)
+	docs := map[string]map[string]any{}
+	for _, chunk := range strings.Split(out, "\n---") {
+		if !strings.Contains(chunk, "apiVersion:") {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(chunk), &doc); err != nil || doc["kind"] == nil {
+			continue
+		}
+		name, _ := doc["metadata"].(map[string]any)["name"].(string)
+		docs[doc["kind"].(string)+"/"+name] = doc
+	}
+	if len(docs) == 0 {
+		t.Fatalf("helm template produced no documents:\n%s", out)
+	}
+	return docs
+}
+
+func TestHelmLint(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	runHelm(t, "lint", chartDir)
+}
+
+func TestRenderDefaults(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	docs := renderDocs(t)
+
+	// ServiceAccount: proctor grant writer + egress-admin (separate trust
+	// domain per deploy/rbac.yaml).
+	for _, name := range []string{"proctor", "egress-admin"} {
+		sa, ok := docs["ServiceAccount/"+name]
+		if !ok {
+			t.Fatalf("missing ServiceAccount/%s", name)
+		}
+		if ns, _ := sa["metadata"].(map[string]any)["namespace"].(string); ns != "agentrunner-egress" {
+			t.Errorf("ServiceAccount/%s namespace = %q, want agentrunner-egress", name, ns)
+		}
+	}
+
+	// ClusterRoles: proctor grant writer CRUD + status + tokenreviews/SAR
+	// create; admin get/list + create/update/patch only.
+	proctorCR, ok := docs["ClusterRole/agentrunner-envoyegress-proctor"]
+	if !ok {
+		t.Fatal("missing ClusterRole/agentrunner-envoyegress-proctor")
+	}
+	if !rulesHaveVerbs(t, proctorCR, "egressgrants", "create", "delete", "get", "list", "patch", "update", "watch") {
+		t.Error("proctor ClusterRole missing grant CRUD+watch verbs")
+	}
+	if !rulesHaveVerbs(t, proctorCR, "tokenreviews", "create") {
+		t.Error("proctor ClusterRole missing tokenreviews create")
+	}
+	adminCR, ok := docs["ClusterRole/agentrunner-envoyegress-admin"]
+	if !ok {
+		t.Fatal("missing ClusterRole/agentrunner-envoyegress-admin")
+	}
+	if !rulesHaveVerbs(t, adminCR, "egressgrants", "get", "list", "create", "update", "patch") {
+		t.Error("admin ClusterRole must carry get/list + create/update/patch on egressgrants")
+	}
+	for _, forbidden := range []string{"watch", "delete"} {
+		if rulesHaveOnlyVerbs(t, adminCR, "egressgrants", forbidden) {
+			t.Errorf("admin ClusterRole must not carry %q on egressgrants", forbidden)
+		}
+	}
+	// Bindings exist for both SAs.
+	for _, name := range []string{"agentrunner-envoyegress-proctor", "agentrunner-envoyegress-admin"} {
+		if _, ok := docs["ClusterRoleBinding/"+name]; !ok {
+			t.Errorf("missing ClusterRoleBinding/%s", name)
+		}
+	}
+
+	// Service: ClusterIP 8443 (escalation), the only exposed port.
+	svc, ok := docs["Service/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing Service/agentrunner-envoyegress")
+	}
+	ports := svc["spec"].(map[string]any)["ports"].([]any)
+	if len(ports) != 1 {
+		t.Fatalf("service must expose exactly one port, got %d", len(ports))
+	}
+	p := ports[0].(map[string]any)
+	if p["port"] != float64(8443) || p["name"] != "grpc-escalation" {
+		t.Errorf("service port = %v, want grpc-escalation/8443", p)
+	}
+
+	// NetworkPolicy: 8443 ingress, NO :8080 ingress (issue #95), egress
+	// DNS + API server with the fail-closed default CIDR.
+	np, ok := docs["NetworkPolicy/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/agentrunner-envoyegress")
+	}
+	spec := np["spec"].(map[string]any)
+	ingress, _ := spec["ingress"].([]any)
+	if len(ingress) != 1 {
+		t.Fatalf("networkpolicy must have exactly one ingress rule, got %d", len(ingress))
+	}
+	inPorts := ingress[0].(map[string]any)["ports"].([]any)
+	if len(inPorts) != 1 || inPorts[0].(map[string]any)["port"] != float64(8443) {
+		t.Errorf("networkpolicy ingress ports = %v, want only 8443 (no :8080 rule, issue #95)", inPorts)
+	}
+	egress, _ := spec["egress"].([]any)
+	if len(egress) != 2 {
+		t.Fatalf("networkpolicy egress must be DNS + API server only, got %d rules", len(egress))
+	}
+
+	// Deployment: reference-manifest semantics (deploy/proctor-deployment.yaml).
+	dep, ok := docs["Deployment/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing Deployment/agentrunner-envoyegress")
+	}
+	podSpec := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	if sa := podSpec["serviceAccountName"]; sa != "proctor" {
+		t.Errorf("serviceAccountName = %v, want proctor", sa)
+	}
+	if podSpec["automountServiceAccountToken"] != false {
+		t.Error("automountServiceAccountToken must be false (projected trio is the API credential)")
+	}
+	podSC := podSpec["securityContext"].(map[string]any)
+	if podSC["runAsNonRoot"] != true || podSC["runAsUser"] != float64(65532) {
+		t.Errorf("pod securityContext = %v, want runAsNonRoot 65532", podSC)
+	}
+	if seccomp, _ := podSC["seccompProfile"].(map[string]any)["type"]; seccomp != "RuntimeDefault" {
+		t.Errorf("seccompProfile = %v, want RuntimeDefault", seccomp)
+	}
+	containers := podSpec["containers"].([]any)
+	if len(containers) != 1 {
+		t.Fatalf("exactly one container expected, got %d", len(containers))
+	}
+	c := containers[0].(map[string]any)
+	if c["image"] != "ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:0.0.0" {
+		t.Errorf("image = %v, want the pinned default", c["image"])
+	}
+	args := toStringSlice(c["args"])
+	for _, want := range []string{
+		"--addr=:8443",
+		"--tls-cert=/etc/proctor/tls/tls.crt",
+		"--tls-key=/etc/proctor/tls/tls.key",
+		"--auth-mode=required",
+		"--health-addr=:8080",
+	} {
+		if !containsString(args, want) {
+			t.Errorf("deployment args missing %q (got %v)", want, args)
+		}
+	}
+	csc := c["securityContext"].(map[string]any)
+	if csc["readOnlyRootFilesystem"] != true || csc["allowPrivilegeEscalation"] != false {
+		t.Errorf("container securityContext = %v, want readOnlyRootFilesystem + no privilege escalation", csc)
+	}
+	// Projected kube-api-token trio + Secret/proctor-tls mount.
+	volumes := podSpec["volumes"].([]any)
+	var projectedFound, secretFound bool
+	for _, vol := range volumes {
+		v := vol.(map[string]any)
+		if v["name"] == "kube-api-token" {
+			projectedFound = true
+			sources := v["projected"].(map[string]any)["sources"].([]any)
+			if len(sources) != 3 {
+				t.Errorf("projected volume must carry the InClusterConfig trio (3 sources), got %d", len(sources))
+			}
+		}
+		if v["name"] == "proctor-tls" {
+			secretFound = true
+			if got := v["secret"].(map[string]any)["secretName"]; got != "proctor-tls" {
+				t.Errorf("proctor-tls volume secretName = %v", got)
+			}
+		}
+	}
+	if !projectedFound || !secretFound {
+		t.Errorf("deployment volumes missing kube-api-token projection or proctor-tls secret (got %v)", volumes)
+	}
+
+	// PKI: the cert-manager chain renders by default.
+	for _, key := range []string{"Issuer/proctor-selfsigned", "Certificate/proctor-ca", "Issuer/proctor-ca-issuer", "Certificate/proctor-tls"} {
+		if _, ok := docs[key]; !ok {
+			t.Errorf("missing %s (pki.enabled defaults to true)", key)
+		}
+	}
+	tlsCert := docs["Certificate/proctor-tls"]
+	dnsNames := toStringSlice(tlsCert["spec"].(map[string]any)["dnsNames"])
+	wantSANs := []string{"agentrunner-envoyegress.agentrunner-egress.svc", "agentrunner-envoyegress.agentrunner-egress.svc.cluster.local"}
+	for _, want := range wantSANs {
+		if !containsString(dnsNames, want) {
+			t.Errorf("Certificate/proctor-tls dnsNames missing %q (got %v)", want, dnsNames)
+		}
+	}
+}
+
+func TestRenderMinimalValues(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	docs := renderDocs(t, "--set", "image.tag=test", "--set", "apiServerCidr=10.0.0.0/8")
+
+	dep := docs["Deployment/agentrunner-envoyegress"]
+	if dep == nil {
+		t.Fatal("missing Deployment/agentrunner-envoyegress")
+	}
+	c := dep["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	if c["image"] != "ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:test" {
+		t.Errorf("image = %v, want the --set tag override applied", c["image"])
+	}
+	np := docs["NetworkPolicy/agentrunner-envoyegress"]
+	if np == nil {
+		t.Fatal("missing NetworkPolicy/agentrunner-envoyegress")
+	}
+	egress := np["spec"].(map[string]any)["egress"].([]any)
+	apiRule := egress[len(egress)-1].(map[string]any)
+	ipBlock := apiRule["to"].([]any)[0].(map[string]any)["ipBlock"].(map[string]any)
+	if ipBlock["cidr"] != "10.0.0.0/8" {
+		t.Errorf("api server egress cidr = %v, want 10.0.0.0/8", ipBlock["cidr"])
+	}
+}
+
+func TestPackageShipsNoCRDs(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	dir := t.TempDir()
+	runHelm(t, "package", chartDir, "--destination", dir)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read package dir: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one chart package, got %v", entries)
+	}
+	f, err := os.Open(filepath.Join(dir, entries[0].Name()))
+	if err != nil {
+		t.Fatalf("open package: %v", err)
+	}
+	defer f.Close()
+	tr := tar.NewReader(f)
+	for {
+		hdr, err := tr.Next()
+		if err != nil {
+			break
+		}
+		if strings.HasPrefix(filepath.ToSlash(hdr.Name), "envoyegress-proctor/crds") {
+			t.Errorf("chart package must not contain crds/ entries, found %q", hdr.Name)
+		}
+	}
+}
+
+// --- helpers ---
+
+func rulesHaveVerbs(t *testing.T, obj map[string]any, resource string, verbs ...string) bool {
+	t.Helper()
+	rules, _ := obj["rules"].([]any)
+	for _, r := range rules {
+		rule := r.(map[string]any)
+		resources := toStringSlice(rule["resources"])
+		if !containsString(resources, resource) {
+			continue
+		}
+		have := toStringSlice(rule["verbs"])
+		if allContain(have, verbs) {
+			return true
+		}
+	}
+	return false
+}
+
+func rulesHaveOnlyVerbs(t *testing.T, obj map[string]any, resource, forbidden string) bool {
+	t.Helper()
+	rules, _ := obj["rules"].([]any)
+	for _, r := range rules {
+		rule := r.(map[string]any)
+		if containsString(toStringSlice(rule["resources"]), resource) && containsString(toStringSlice(rule["verbs"]), forbidden) {
+			return true
+		}
+	}
+	return false
+}
+
+func toStringSlice(v any) []string {
+	items, _ := v.([]any)
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		switch x := item.(type) {
+		case string:
+			out = append(out, x)
+		default:
+			out = append(out, toString(x))
+		}
+	}
+	return out
+}
+
+func containsString(haystack []string, needle string) bool {
+	for _, s := range haystack {
+		if s == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func allContain(haystack []string, needles []string) bool {
+	for _, n := range needles {
+		if !containsString(haystack, n) {
+			return false
+		}
+	}
+	return true
+}

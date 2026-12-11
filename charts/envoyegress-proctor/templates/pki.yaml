@@ -1,0 +1,95 @@
+{{/*
+Mandatory PKI for the proctor's :8443 escalation listener, mirroring
+deploy/cert-manager.yaml (issue #93 closing #33; design: docs/PROCTOR-AUTH.md
+§3.1). Requires cert-manager installed in the cluster (cluster prerequisite —
+matching deploy/install-proctor.sh, which applies this on EVERY install and
+waits for Certificate/proctor-tls Ready).
+
+Chain (all namespace-scoped in the release namespace):
+  proctor-selfsigned (self-signed bootstrap Issuer)
+    └─ signs Certificate/proctor-ca (isCA, Secret/proctor-ca)
+         └─ backs Issuer/proctor-ca-issuer
+              └─ signs Certificate/proctor-tls (Secret/proctor-tls), the
+                 serving leaf with the Service DNS SANs below, 90d duration,
+                 renew at 75d — cmd/proctor's GetCertificate loader picks
+                 rotated pairs up live, no pod restarts.
+*/}}
+{{- if .Values.pki.enabled }}
+{{- $namespace := .Release.Namespace }}
+{{- $svc := include "envoyegress-proctor.name" . }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: proctor-selfsigned
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: proctor-ca
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $namespace }}-proctor-ca
+  secretName: proctor-ca
+  # 10y: the CA is the pinned trust anchor for distributed ca.crt copies
+  # (tlsDistributionNamespaces ConfigMaps). Without an explicit duration
+  # cert-manager's 90d default would renew it ~day 60, and Go's x509 verifier
+  # checks validity periods of pooled roots, failing every leaf verification
+  # against stale ca.crt copies even though the key (rotationPolicy: Never)
+  # never changes. The trust anchor must outlive leaf rotation.
+  duration: 87600h
+  privateKey:
+    algorithm: RSA
+    size: 4096
+    encoding: PKCS1
+    # A CA must not rotate: rotating it would invalidate every leaf it
+    # issued (and every caller's trust anchor) with no re-issue path.
+    rotationPolicy: Never
+  issuerRef:
+    name: proctor-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: proctor-ca-issuer
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: proctor-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: proctor-tls
+  namespace: {{ $namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+spec:
+  secretName: proctor-tls
+  dnsNames:
+    # Service DNS names of the proctor Service (callers verify the leaf
+    # against exactly these).
+    - {{ $svc }}.{{ $namespace }}.svc
+    - {{ $svc }}.{{ $namespace }}.svc.cluster.local
+  duration: 2160h # 90d leaf
+  renewBefore: 360h # renew at 75d
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: proctor-ca-issuer
+    kind: Issuer
+    group: cert-manager.io
+{{- end }}

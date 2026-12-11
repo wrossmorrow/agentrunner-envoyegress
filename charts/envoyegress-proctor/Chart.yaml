@@ -1,0 +1,25 @@
+# Chart for the central proctor (cmd/proctor) install, mirroring the settled
+# reference manifests under deploy/ (issue #106, scoped by #45). The
+# decision-point sidecar, the Envoy bootstrap, and smoke-test manifests are
+# deliberately NOT part of this chart.
+apiVersion: v2
+name: envoyegress-proctor
+description: >-
+  Central proctor control plane for agentrunner-envoyegress: escalation
+  intake (EgressService/Resolve) as TLS gRPC on :8443 with mandatory
+  TokenReview auth, EgressGrant CR write path, cert-manager PKI, and
+  hardened pod posture. Requires the EgressGrant CRD (kubectl apply -f
+  config/crd/egress.agentrunner.dev_egressgrants.yaml) and cert-manager in
+  the cluster before install.
+type: application
+# Chart version. Bump on every chart change; the appVersion tracks the
+# pinned default image tag (release promotion moves image.tag).
+version: 0.1.0
+appVersion: "0.0.0"
+keywords:
+  - egress
+  - envoy
+  - networking
+  - security
+maintainers:
+  - name: wrossmorrow
