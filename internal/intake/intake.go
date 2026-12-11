@@ -74,6 +74,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/auth"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/policy"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/proctor"
 )
@@ -92,6 +93,16 @@ const DefaultPendingTTL = 24 * time.Hour
 // instead of abandoning the wait, so robustness does not depend on
 // operators keeping approval-wait and the decision-point hold in lockstep.
 const DefaultApprovalWait = 25 * time.Second
+
+// PodNameExtraKey is the TokenReview UserInfo extra claim carrying the
+// caller's pod name (issue #90). When the caller presented a verified
+// identity, this provenance enriches the escalation record alongside
+// ResolveRequest.decision_point_id.
+const PodNameExtraKey = "authentication.kubernetes.io/pod-name"
+
+// serviceAccountUserPrefix is the Kubernetes username prefix for
+// ServiceAccount principals: system:serviceaccount:<namespace>:<name>.
+const serviceAccountUserPrefix = "system:serviceaccount:"
 
 // approvalDeliveryMargin is subtracted from a deadline-clamped approval
 // wait (issue #71): when the caller's deadline is shorter than
@@ -188,6 +199,10 @@ type EscalationEvent struct {
 	ServiceAccount  string
 	Reason          string
 	DecisionPointID string
+	// PodName is the caller's pod name as claimed by TokenReview
+	// (extra["authentication.kubernetes.io/pod-name"]), when the caller
+	// presented a verified identity (issue #90). Empty otherwise.
+	PodName string
 }
 
 // ApprovalEvent is the recorded outcome of one admin approval, emitted only
@@ -267,7 +282,8 @@ func (n *LogNotifier) NotifyEscalation(_ context.Context, ev EscalationEvent) er
 			slog.String("namespace", ev.Namespace),
 			slog.String("service_account", ev.ServiceAccount),
 			slog.String("reason", ev.Reason),
-			slog.String("decision_point_id", ev.DecisionPointID))
+			slog.String("decision_point_id", ev.DecisionPointID),
+			slog.String("pod_name", ev.PodName))
 	}
 	if n.Metrics != nil {
 		n.Metrics.escalations.WithLabelValues(ev.Outcome).Inc()
@@ -306,6 +322,9 @@ type Server struct {
 	approvalWait time.Duration // approve-during-hold window (issue #57)
 	approvalPoll time.Duration // approval-wait polling cadence
 	now          func() time.Time
+	// resolveAllowlist holds non-ServiceAccount caller usernames explicitly
+	// allowed through Resolve identity binding (issue #90); none by default.
+	resolveAllowlist map[string]struct{}
 }
 
 // ServerOption customizes a Server.
@@ -344,6 +363,26 @@ func WithApprovalWait(d time.Duration) ServerOption {
 			s.approvalWait = DefaultApprovalWait
 		default:
 			s.approvalWait = 0
+		}
+	}
+}
+
+// WithResolveCallerAllowlist explicitly allowlists non-ServiceAccount
+// caller usernames through Resolve identity binding (issue #90,
+// docs/PROCTOR-AUTH.md §2): a TokenReview-verified principal that is NOT
+// system:serviceaccount:<ns>:<sa> would otherwise be rejected with
+// PermissionDenied. Allowlisted usernames skip the {namespace,
+// serviceAccount} binding (their claims cannot be bound to an SA
+// identity). None are allowlisted by default; the option exists for
+// deliberate, explicit exceptions — not for routine decision-point
+// wiring.
+func WithResolveCallerAllowlist(usernames ...string) ServerOption {
+	return func(s *Server) {
+		if s.resolveAllowlist == nil {
+			s.resolveAllowlist = map[string]struct{}{}
+		}
+		for _, u := range usernames {
+			s.resolveAllowlist[u] = struct{}{}
 		}
 	}
 }
@@ -412,6 +451,15 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 	if s == nil || s.store == nil || s.notifier == nil {
 		return nil, status.Error(codes.Internal, "intake: server not wired")
 	}
+	// Identity binding (issue #90, docs/PROCTOR-AUTH.md §2 AuthZ): when the
+	// caller presented a verified TokenReview identity, the self-asserted
+	// {namespace, serviceAccount} claims must match it; a mismatch is
+	// PermissionDenied, never recorded. The tokenless bridge path (--auth-
+	// mode=off|optional) carries no identity and is unchanged.
+	podName, err := s.authorizeCaller(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	reason := req.GetReason()
 	if reason == "" {
 		reason = proctor.ReasonGrantRequired
@@ -446,7 +494,7 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		return deny(GuidanceUnrecorded, ""), nil
 	}
 
-	ref, outcome, cur, err := s.commitEscalation(ctx, host, req)
+	ref, outcome, cur, err := s.commitEscalation(ctx, host, req, podName)
 	// Release the commit slot as soon as the commit outcome is known: the
 	// approve-during-hold wait (issue #57) must not pin a commit slot, and a
 	// caller that disconnects mid-wait frees nothing it still holds.
@@ -485,6 +533,7 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		ServiceAccount:  req.GetServiceAccount(),
 		Reason:          reason,
 		DecisionPointID: req.GetDecisionPointId(),
+		PodName:         podName,
 	})
 	if nerr != nil {
 		s.logger.Warn("escalation notification failed (fail-open; commit stands)",
@@ -514,6 +563,73 @@ func (s *Server) Resolve(ctx context.Context, req *egressv1.ResolveRequest) (*eg
 		}
 	}
 	return deny(fmt.Sprintf(GuidanceRecorded, ref), ref), nil
+}
+
+// authorizeCaller binds Resolve's self-asserted {namespace,
+// serviceAccount} claims to the TokenReview-verified caller identity when
+// one is present (issue #90, docs/PROCTOR-AUTH.md §2 AuthZ).
+//
+//   - No verified identity in the context (--auth-mode=off, or optional
+//     with no token — the bridge path): claims stay accepted exactly as
+//     before; returns no pod name.
+//   - Verified ServiceAccount principal
+//     (system:serviceaccount:<ns>:<sa>): req.Namespace and
+//     req.ServiceAccount must match <ns>/<sa> exactly; a mismatch (or an
+//     empty claim) is PermissionDenied — spoofed provenance is rejected,
+//     not recorded. Returns the caller's pod name from the TokenReview
+//     extra claims (PodNameExtraKey) for provenance, or "" when absent.
+//   - Any other principal: PermissionDenied unless its username is on the
+//     explicit allowlist (WithResolveCallerAllowlist; none by default).
+func (s *Server) authorizeCaller(ctx context.Context, req *egressv1.ResolveRequest) (string, error) {
+	id, ok := auth.IdentityFrom(ctx)
+	if !ok {
+		return "", nil
+	}
+	ns, sa, isSA := parseServiceAccountUser(id.User)
+	if !isSA {
+		if _, allowlisted := s.resolveAllowlist[id.User]; allowlisted {
+			return "", nil
+		}
+		s.logger.Warn("Resolve caller is not a ServiceAccount principal; rejecting",
+			slog.String("caller", id.User))
+		return "", status.Errorf(codes.PermissionDenied,
+			"Resolve: caller %q is not a ServiceAccount principal", id.User)
+	}
+	if req.GetNamespace() != ns || req.GetServiceAccount() != sa {
+		s.logger.Warn("Resolve caller claims do not match the verified identity; rejecting",
+			slog.String("caller", id.User),
+			slog.String("claimed_namespace", req.GetNamespace()),
+			slog.String("claimed_service_account", req.GetServiceAccount()))
+		return "", status.Error(codes.PermissionDenied,
+			"Resolve: request namespace/serviceAccount does not match the verified caller identity")
+	}
+	return firstExtraValue(id, PodNameExtraKey), nil
+}
+
+// parseServiceAccountUser splits a Kubernetes ServiceAccount username
+// (system:serviceaccount:<ns>:<name>) into its namespace and service
+// account. Anything else — wrong prefix, missing or empty components, a
+// malformed username — is not a ServiceAccount principal (ok=false).
+func parseServiceAccountUser(user string) (namespace, serviceAccount string, ok bool) {
+	rest, found := strings.CutPrefix(user, serviceAccountUserPrefix)
+	if !found {
+		return "", "", false
+	}
+	ns, sa, found := strings.Cut(rest, ":")
+	if !found || ns == "" || sa == "" {
+		return "", "", false
+	}
+	return ns, sa, true
+}
+
+// firstExtraValue returns the first value of the UserInfo extra claim key,
+// or "" when the claim is absent.
+func firstExtraValue(id *auth.Identity, key string) string {
+	vs := id.Extra[key]
+	if len(vs) == 0 {
+		return ""
+	}
+	return vs[0]
 }
 
 // waitForApproval implements approve-during-hold (issue #57): block up to
@@ -633,7 +749,7 @@ func (s *Server) waitForApproval(ctx context.Context, ref, reason string) *egres
 // observed/committed at this point (the approve-during-hold wait uses it to
 // tell a still-pending CR from a settled reuse; nil only when nothing was
 // observed alongside an error).
-func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest) (ref, outcome string, cur *unstructured.Unstructured, err error) {
+func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv1.ResolveRequest, podName string) (ref, outcome string, cur *unstructured.Unstructured, err error) {
 	name := escalationCRName(host, req.GetNamespace(), req.GetServiceAccount())
 	existing, gerr := s.store.Get(ctx, req.GetNamespace(), name)
 	switch {
@@ -725,7 +841,7 @@ func (s *Server) commitEscalation(ctx context.Context, host string, req *egressv
 		}
 	}
 
-	obj, err := s.pendingCR(host, req, name)
+	obj, err := s.pendingCR(host, req, name, podName)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -788,13 +904,23 @@ func (s *Server) findDeniedCovering(ctx context.Context, host, namespace, servic
 // satisfies the CRD invariants (ttl, requestedBy, reason, hosts split) and
 // the proctor.NewGrant invariants; approvedBy is deliberately absent so the
 // CR is pending (IsPending) and can never be enforced as a grant.
-func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name string) (*unstructured.Unstructured, error) {
+func (s *Server) pendingCR(host string, req *egressv1.ResolveRequest, name, podName string) (*unstructured.Unstructured, error) {
 	// Caller-controlled fields are clamped to the CRD's maxLength limits so
 	// the Create cannot be rejected for oversized strings (which would lose
 	// the only operator-visible escalation record).
 	reason := clampString(fmt.Sprintf("cannot decide: %s", req.GetReason()), maxReasonLen)
 	if dp := req.GetDecisionPointId(); dp != "" {
 		suffix := fmt.Sprintf(" (decision-point %s)", dp)
+		if len(reason)+len(suffix) > maxReasonLen {
+			suffix = clampString(suffix, maxReasonLen-len(reason))
+		}
+		reason += suffix
+	}
+	// Pod provenance (issue #90): the TokenReview-verified pod name rides
+	// alongside the decision-point id so operators can attribute the
+	// escalation to a specific replica pod.
+	if pod := podName; pod != "" {
+		suffix := fmt.Sprintf(" (pod %s)", pod)
 		if len(reason)+len(suffix) > maxReasonLen {
 			suffix = clampString(suffix, maxReasonLen-len(reason))
 		}
