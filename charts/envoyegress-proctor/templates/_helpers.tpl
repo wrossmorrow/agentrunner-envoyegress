@@ -16,15 +16,22 @@ app.kubernetes.io/name: {{ include "envoyegress-proctor.name" . }}
 {{- end -}}
 
 {{/*
-Common labels.
+Common labels. Takes a dict: {"ctx": <root context>} plus an optional
+"component" (defaults to "proctor"). The component is set HERE ONLY — call
+sites must never append their own app.kubernetes.io/component line on top
+of this include (duplicate YAML mapping keys; strict parsers like
+kubeconform reject the render).
+
+  include "envoyegress-proctor.labels" (dict "ctx" $)
+  include "envoyegress-proctor.labels" (dict "ctx" $ "component" "admin")
 */}}
 {{- define "envoyegress-proctor.labels" -}}
-app.kubernetes.io/name: {{ include "envoyegress-proctor.name" . }}
-app.kubernetes.io/component: proctor
-app.kubernetes.io/instance: {{ .Release.Name }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
-app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
-helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
+app.kubernetes.io/name: {{ include "envoyegress-proctor.name" .ctx }}
+app.kubernetes.io/component: {{ default "proctor" .component }}
+app.kubernetes.io/instance: {{ .ctx.Release.Name }}
+app.kubernetes.io/managed-by: {{ .ctx.Release.Service }}
+app.kubernetes.io/version: {{ .ctx.Chart.AppVersion | quote }}
+helm.sh/chart: {{ printf "%s-%s" .ctx.Chart.Name .ctx.Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" }}
 {{- end -}}
 
 {{/*

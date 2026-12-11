@@ -286,6 +286,23 @@ func TestRenderDefaults(t *testing.T) {
 		}
 	}
 
+	// In-cluster approver ClusterRole (mirrors deploy/rbac.yaml's
+	// agentrunner-envoyegress-approver): custom approve/deny verbs on
+	// egressgrants, UNBOUND by default — the Approve/Deny RPC path
+	// (docs/PROCTOR-AUTH.md §3.3) needs something to bind.
+	approverCR, ok := docs["ClusterRole/agentrunner-envoyegress-approver"]
+	if !ok {
+		t.Fatal("missing ClusterRole/agentrunner-envoyegress-approver (unbound-by-default approver verbs role)")
+	}
+	if !rulesHaveVerbs(t, approverCR, "egressgrants", "approve", "deny") {
+		t.Error("approver ClusterRole must carry the custom approve/deny verbs on egressgrants")
+	}
+	for key := range docs {
+		if strings.HasPrefix(key, "ClusterRoleBinding/") && strings.Contains(key, "approver") {
+			t.Errorf("approver ClusterRole must be UNBOUND by default, found %s", key)
+		}
+	}
+
 	// Service: ClusterIP 8443 (escalation), the only exposed port.
 	svc, ok := docs["Service/agentrunner-envoyegress"]
 	if !ok {
@@ -400,6 +417,136 @@ func TestRenderDefaults(t *testing.T) {
 			t.Errorf("Certificate/proctor-tls dnsNames missing %q (got %v)", want, dnsNames)
 		}
 	}
+}
+
+// TestRenderNoDuplicateLabelKeys guards the kubeconform/kubeval strict
+// parsers: no rendered YAML mapping may carry app.kubernetes.io/component
+// twice (sigs.k8s.io/yaml tolerates last-wins; strict YAML rejects). The
+// shared labels helper must be the only writer of that key in a mapping —
+// call sites must never append a second component line after the include.
+func TestRenderNoDuplicateLabelKeys(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-egress",
+		"--set", "tlsDistributionNamespaces={agents}")
+	const key = "app.kubernetes.io/component:"
+	type compLine struct {
+		indent int
+		num    int
+		text   string
+	}
+	var prev compLine
+	var found bool
+	for i, line := range strings.Split(out, "\n") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(trimmed)
+		if strings.HasPrefix(trimmed, key) {
+			// Same indent with no shallower line in between = the same
+			// mapping = duplicate mapping key.
+			if found && prev.indent == indent {
+				t.Errorf("duplicate mapping key %q in one mapping (line %d: %q, line %d: %q) — strict parsers like kubeconform reject this",
+					strings.TrimSuffix(key, ":"), prev.num, prev.text, i, strings.TrimSpace(line))
+			}
+			prev = compLine{indent, i, strings.TrimSpace(line)}
+			found = true
+		} else if found && prev.indent > indent {
+			// A shallower line closes the mapping that held the key.
+			found = false
+		}
+	}
+}
+
+// TestRenderCaDistribution guards the CA-distribution hook RBAC and job
+// posture: the caller-namespace Role is name-scoped to proctor-ca (except
+// create), and the Job has backoffLimit 0 regardless of readyRetries (the
+// in-container loop owns the wait budget; pod-level retries would multiply
+// it and pin helm install).
+func TestRenderCaDistribution(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	// readyRetries=0 would have rendered backoffLimit: -1 with the old
+	// sub-1 arithmetic; the Job must still render a valid (0) backoffLimit.
+	out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-egress",
+		"--set", "tlsDistributionNamespaces={agents}", "--set", "caDistribution.readyRetries=0")
+
+	const distName = "agentrunner-envoyegress-ca-dist"
+	var callerRole, job map[string]any
+	for _, doc := range parseDocs(out) {
+		md, _ := doc["metadata"].(map[string]any)
+		if md["name"] != distName {
+			continue
+		}
+		switch doc["kind"] {
+		case "Role":
+			if ns, _ := md["namespace"].(string); ns == "agents" {
+				callerRole = doc
+			}
+		case "Job":
+			job = doc
+		}
+	}
+	if callerRole == nil {
+		t.Fatalf("no Role/%s rendered in namespace agents", distName)
+	}
+	var scopedGetOK, createOK bool
+	for _, r := range callerRole["rules"].([]any) {
+		rule := r.(map[string]any)
+		if !containsString(toStringSlice(rule["resources"]), "configmaps") {
+			continue
+		}
+		names := toStringSlice(rule["resourceNames"])
+		verbs := toStringSlice(rule["verbs"])
+		switch {
+		case allContain(verbs, []string{"get", "update", "patch"}):
+			// Reads/writes must be name-scoped to proctor-ca: a standing
+			// all-ConfigMaps grant in runner namespaces is a review finding.
+			if !containsString(names, "proctor-ca") || len(names) > 1 {
+				t.Errorf("get/update/patch on configmaps must be resourceNames-scoped to [proctor-ca], got %v", names)
+			}
+			scopedGetOK = true
+		case containsString(verbs, "create"):
+			if len(verbs) > 1 || verbs[0] != "create" {
+				t.Errorf("create rule must grant only create, got %v", verbs)
+			}
+			createOK = true
+		default:
+			t.Errorf("unexpected configmaps rule in caller-namespace Role: %v", rule)
+		}
+	}
+	if !scopedGetOK {
+		t.Error("caller-namespace Role must scope get/update/patch to resourceNames [proctor-ca]")
+	}
+	if !createOK {
+		t.Error("caller-namespace Role must grant create on configmaps (create is exempt from resourceNames)")
+	}
+
+	if job == nil {
+		t.Fatalf("missing Job/%s", distName)
+	}
+	if bl := job["spec"].(map[string]any)["backoffLimit"]; bl != float64(0) {
+		t.Errorf("hook Job backoffLimit = %v, want 0 (in-container retry owns the wait budget)", bl)
+	}
+}
+
+// parseDocs splits raw `helm template` output into YAML documents.
+func parseDocs(out string) []map[string]any {
+	var docs []map[string]any
+	for _, chunk := range strings.Split(out, "\n---") {
+		if !strings.Contains(chunk, "apiVersion:") {
+			continue
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(chunk), &doc); err != nil || doc["kind"] == nil {
+			continue
+		}
+		docs = append(docs, doc)
+	}
+	return docs
 }
 
 func TestRenderMinimalValues(t *testing.T) {

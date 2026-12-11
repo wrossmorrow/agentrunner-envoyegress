@@ -83,6 +83,12 @@ serviceAccount:
   # never to "proctor" or "decision-point". Set to "" to skip the admin SA,
   # ClusterRole, and ClusterRoleBinding.
   adminName: egress-admin
+  # In-cluster approver ClusterRole (issue #91, mirrors deploy/rbac.yaml's
+  # agentrunner-envoyegress-approver): custom approve/deny verbs the
+  # proctor's Approve/Deny RPCs check via SubjectAccessReview. UNBOUND BY
+  # DEFAULT — no binding ships; bind it to approver apps (session-hub, bots)
+  # explicitly when you want in-cluster approvals.
+  approver: true
 
 # cert-manager PKI (deploy/cert-manager.yaml mirror): bootstrap Issuer ->
 # proctor-ca CA -> Certificate/proctor-tls (Secret/proctor-tls). MANDATORY

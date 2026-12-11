@@ -23,7 +23,7 @@ metadata:
   name: proctor-selfsigned
   namespace: {{ $namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 spec:
   selfSigned: {}
 ---
@@ -33,7 +33,7 @@ metadata:
   name: proctor-ca
   namespace: {{ $namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 spec:
   isCA: true
   commonName: {{ $namespace }}-proctor-ca
@@ -63,7 +63,7 @@ metadata:
   name: proctor-ca-issuer
   namespace: {{ $namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 spec:
   ca:
     secretName: proctor-ca
@@ -74,7 +74,7 @@ metadata:
   name: proctor-tls
   namespace: {{ $namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 spec:
   secretName: proctor-tls
   dnsNames:

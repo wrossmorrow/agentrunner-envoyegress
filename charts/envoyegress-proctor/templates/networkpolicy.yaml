@@ -18,7 +18,7 @@ metadata:
   name: {{ include "envoyegress-proctor.name" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 spec:
   podSelector:
     matchLabels:

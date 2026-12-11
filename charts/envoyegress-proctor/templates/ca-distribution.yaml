@@ -22,7 +22,7 @@ metadata:
   name: {{ $distName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
@@ -35,7 +35,7 @@ metadata:
   name: {{ $distName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
@@ -52,7 +52,7 @@ metadata:
   name: {{ $distName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
@@ -74,15 +74,23 @@ metadata:
   name: {{ $distName }}
   namespace: {{ . }}
   labels:
-    {{- include "envoyegress-proctor.labels" $ | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" $) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
     "helm.sh/hook-delete-policy": before-hook-creation
 rules:
+  # Name-scoped: the job only ever touches ConfigMap/proctor-ca, and this
+  # Role stands in each caller namespace (a runner namespace hosting
+  # untrusted agent workloads) between hook runs. Only `create` is exempt
+  # from resourceNames scoping (the named object does not exist yet).
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["get", "create", "update", "patch"]
+    resourceNames: ["proctor-ca"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -90,7 +98,7 @@ metadata:
   name: {{ $distName }}
   namespace: {{ . }}
   labels:
-    {{- include "envoyegress-proctor.labels" $ | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" $) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
@@ -111,13 +119,17 @@ metadata:
   name: {{ $distName }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "0"
     "helm.sh/hook-delete-policy": before-hook-creation
 spec:
-  backoffLimit: {{ sub (int .Values.caDistribution.readyRetries) 1 }}
+  # No pod-level retries: the in-container loop already consumes the
+  # caDistribution.readyRetries wait budget (retries x 5s). Retrying the
+  # pod would re-run that whole wait per restart and pin `helm install`
+  # for hours on a cert-manager outage; fail once instead.
+  backoffLimit: 0
   ttlSecondsAfterFinished: 600
   template:
     metadata:

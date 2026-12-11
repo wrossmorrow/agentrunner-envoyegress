@@ -11,7 +11,7 @@ kind: ClusterRole
 metadata:
   name: {{ include "envoyegress-proctor.name" . }}-proctor
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 rules:
   # Grant writes (CRUD) — the admin write path validates invariants and
   # writes the CR only; the API server is the single source of truth.
@@ -47,10 +47,33 @@ kind: ClusterRole
 metadata:
   name: {{ include "envoyegress-proctor.name" . }}-admin
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
-    app.kubernetes.io/component: admin
+    {{- include "envoyegress-proctor.labels" (dict "ctx" . "component" "admin") | nindent 4 }}
 rules:
   - apiGroups: ["egress.agentrunner.dev"]
     resources: ["egressgrants"]
     verbs: ["get", "list", "create", "update", "patch"]
+{{- end }}
+{{- if .Values.serviceAccount.approver }}
+---
+{{/*
+In-cluster approver (issue #91, docs/PROCTOR-AUTH.md §3.3, mirrors
+deploy/rbac.yaml's agentrunner-envoyegress-approver): the custom
+approve/deny verbs the proctor's Approve/Deny RPCs check via
+SubjectAccessReview. UNBOUND BY DEFAULT — this chart ships no binding;
+bind this ClusterRole (cluster-wide) or a per-namespace Role copy to the
+approver app's ServiceAccount when you want in-cluster approvals. The
+verbs are custom, so the API server never honors them for direct CR
+writes: holding this role grants RPC approval authority ONLY through the
+proctor's validated write path.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}-approver
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" . "component" "approver") | nindent 4 }}
+rules:
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["approve", "deny"]
 {{- end }}

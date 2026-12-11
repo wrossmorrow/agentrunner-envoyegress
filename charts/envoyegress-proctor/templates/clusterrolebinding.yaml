@@ -9,7 +9,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ include "envoyegress-proctor.name" . }}-proctor
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -25,8 +25,7 @@ kind: ClusterRoleBinding
 metadata:
   name: {{ include "envoyegress-proctor.name" . }}-admin
   labels:
-    {{- include "envoyegress-proctor.labels" . | nindent 4 }}
-    app.kubernetes.io/component: admin
+    {{- include "envoyegress-proctor.labels" (dict "ctx" . "component" "admin") | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
