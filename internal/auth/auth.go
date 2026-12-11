@@ -1,10 +1,13 @@
 // Package auth authenticates callers of the proctor's gRPC surface
 // (docs/PROCTOR-AUTH.md §2, stage 2 of issue #88).
 //
-// Authentication is Kubernetes TokenReview: a gRPC unary interceptor
-// extracts `Authorization: Bearer <token>`, submits an
+// Authentication is Kubernetes TokenReview: a gRPC interceptor extracts
+// `Authorization: Bearer <token>`, submits an
 // authentication.k8s.io/v1 TokenReview scoped to the configured audience,
-// and only a verified token yields a caller identity. Authorization is
+// and only a verified token yields a caller identity. Unary and streaming
+// RPCs are both covered (StreamServerInterceptor mirrors
+// UnaryServerInterceptor), so no stream can slip past the token boundary.
+// Authorization is
 // delegated to Kubernetes RBAC via the SubjectAccessReview helper
 // CheckVerb, reserved for the later Approve/Deny RPCs.
 //
@@ -254,6 +257,47 @@ func UnaryServerInterceptor(a *Authenticator, mode Mode) grpc.UnaryServerInterce
 		return handler(withIdentity(ctx, id), req)
 	}
 }
+
+// StreamServerInterceptor returns the gRPC streaming interceptor enforcing
+// the same auth mode as UnaryServerInterceptor. Unary interceptors never
+// run for server-streaming RPCs, so without this the token boundary would
+// silently not apply to streams (e.g. grpc.health.v1.Health/Watch): under
+// mode required a tokenless stream would be served even though a tokenless
+// unary RPC is rejected. The check mirrors the unary interceptor exactly
+// (off passes through, optional verifies when a token is present, required
+// rejects tokenless and unverified streams, fail closed) and stores the
+// verified Identity in the stream context (IdentityFrom).
+func StreamServerInterceptor(a *Authenticator, mode Mode) grpc.StreamServerInterceptor {
+	return func(srv any, stream grpc.ServerStream, _ *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if mode == ModeOff {
+			return handler(srv, stream)
+		}
+		ctx := stream.Context()
+		token, hasToken := bearerToken(ctx)
+		if !hasToken {
+			if mode == ModeRequired {
+				return status.Error(codes.Unauthenticated, "missing bearer token")
+			}
+			// optional + no token: behave exactly as before auth existed.
+			return handler(srv, stream)
+		}
+		id, err := a.Verify(ctx, token)
+		if err != nil {
+			// Verify fails closed (bad token, denial, or API error).
+			return err
+		}
+		return handler(srv, &identityStream{ServerStream: stream, ctx: withIdentity(ctx, id)})
+	}
+}
+
+// identityStream wraps a ServerStream so the verified caller identity rides
+// on stream.Context() for downstream handlers.
+type identityStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *identityStream) Context() context.Context { return s.ctx }
 
 // IdentityFrom returns the TokenReview-verified identity stored by the
 // interceptor, if any. optional mode without a token yields no identity.

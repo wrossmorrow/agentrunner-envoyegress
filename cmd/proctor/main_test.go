@@ -492,3 +492,55 @@ func TestBoundedGracefulStop(t *testing.T) {
 		}
 	})
 }
+
+// stuckDrainServer is a grpcDrainStopper whose GracefulStop never returns:
+// it stands in for the PR #104 review's pathological case where GracefulStop
+// wedges in handlersWG.Wait() (a handler ignoring ctx cancellation), which on
+// grpc-go v1.83.0 can hold the server mutex such that even Stop() may block
+// behind it — so the wait after the forced Stop() must itself be bounded.
+type stuckDrainServer struct {
+	gracefulCalled chan struct{}
+	stopCalled     chan struct{}
+}
+
+func (s *stuckDrainServer) GracefulStop() { close(s.gracefulCalled); select {} }
+func (s *stuckDrainServer) Stop()         { close(s.stopCalled) }
+
+// TestBoundedGracefulStopPostForceBound covers the PR #104 review fix (prior
+// thread PRRT_kwDOWLzbTM7C8Nta): after the drain timeout forces Stop(), the
+// wait on the GracefulStop goroutine is no longer unbounded — if the
+// goroutine still has not returned within forcedStopWait, boundedGracefulStop
+// returns anyway (the process exits; the lingering goroutine dies with it).
+func TestBoundedGracefulStopPostForceBound(t *testing.T) {
+	t.Setenv("GRPC_PROXY", "")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	st := &stuckDrainServer{
+		gracefulCalled: make(chan struct{}),
+		stopCalled:     make(chan struct{}),
+	}
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		boundedGracefulStop(st, 100*time.Millisecond, logger)
+		close(done)
+	}()
+	select {
+	case <-done:
+		elapsed := time.Since(start)
+		// Want: drain timeout (100ms) + forcedStopWait (2s) + slack, and
+		// well under the pre-fix behavior (hang forever).
+		if elapsed < forcedStopWait {
+			t.Errorf("boundedGracefulStop returned after %v; want it to wait at least forcedStopWait (%v) after the forced stop", elapsed, forcedStopWait)
+		}
+		if elapsed > forcedStopWait+2*time.Second {
+			t.Errorf("boundedGracefulStop took %v; want it to give up at forcedStopWait (%v) after the forced stop", elapsed, forcedStopWait)
+		}
+		select {
+		case <-st.stopCalled:
+		default:
+			t.Error("forced Stop() was never called after the drain timeout")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("boundedGracefulStop hung; the post-force wait is not bounded")
+	}
+}

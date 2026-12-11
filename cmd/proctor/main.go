@@ -201,7 +201,15 @@ func serve(args []string, logger *slog.Logger) error {
 			return fmt.Errorf("kubernetes clientset: %w", err)
 		}
 		authn := auth.NewAuthenticator(clientset.AuthenticationV1().TokenReviews(), *authAudience, auth.DefaultCacheTTL)
-		grpcOpts = append(grpcOpts, grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, auth.Mode(*authMode))))
+		// Unary interceptor covers the RPCs; the stream interceptor mirrors it
+		// for server-streaming RPCs (PR #104 review): grpc.UnaryInterceptor
+		// never runs for streams, so without the mirror a tokenless
+		// Health/Watch would slip past the boundary Health/Check enforces.
+		mode := auth.Mode(*authMode)
+		grpcOpts = append(grpcOpts,
+			grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, mode)),
+			grpc.StreamInterceptor(auth.StreamServerInterceptor(authn, mode)),
+		)
 		// Approve/Deny RPC authorization (issue #91): per-RPC
 		// SubjectAccessReview for the `approve`/`deny` verbs — the rule
 		// ships here because this is the PR that wires CheckVerb's only
@@ -218,8 +226,9 @@ func serve(args []string, logger *slog.Logger) error {
 	// Standard gRPC health service (issue #102): a protocol-level readiness
 	// signal beside the plain-HTTP /healthz copies, mirroring the
 	// decision-point's ext_proc health server. Registered unconditionally;
-	// under --auth-mode=required a tokenless Check returns Unauthenticated
-	// by design (no interceptor exemption).
+	// under --auth-mode=required a tokenless Check or Watch returns
+	// Unauthenticated by design (the auth interceptors — unary and stream —
+	// both enforce the token; no interceptor exemption).
 	hs := health.NewServer()
 	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
 	hs.SetServingStatus("grpc.health.v1.Health", healthpb.HealthCheckResponse_SERVING)
@@ -343,14 +352,28 @@ func drainTimeoutFor(approvalWait time.Duration) time.Duration {
 	}
 }
 
+// forcedStopWait bounds the wait on the GracefulStop goroutine after
+// grpcServer.Stop() has been called (PR #104 review): on grpc-go v1.83.0,
+// stop(graceful=true) holds the server mutex across handlersWG.Wait(), so
+// Stop() itself can block on that mutex before force-closing transports,
+// and a handler that ignores context cancellation wedges the wait forever.
+// Once the bound elapses the process exits; the lingering GracefulStop
+// goroutine dies with it. The shutdown path thus has a hard bound regardless
+// of handler behavior or grpc-go version.
+const forcedStopWait = 2 * time.Second
+
 // boundedGracefulStop runs grpcServer.GracefulStop in a goroutine and forces
 // grpcServer.Stop() if the drain does not complete within timeout (review on
 // PR #104, issue #102): the health service adds a long-lived streaming RPC
 // (Health/Watch) that GracefulStop waits on forever, so the drain must fall
 // back to a forced stop instead of holding SIGTERM past the pod's
 // terminationGracePeriodSeconds. Mirrors the decision-point's bounded drain
-// (TerminationGracePeriodSeconds, then grpcServer.Stop()).
-func boundedGracefulStop(grpcServer *grpc.Server, timeout time.Duration, logger *slog.Logger) {
+// (TerminationGracePeriodSeconds, then grpcServer.Stop()). The post-force
+// wait is itself bounded (forcedStopWait): on grpc-go v1.83.0 Stop() can
+// block behind the GracefulStop goroutine's mutex, so the final wait on
+// stopped is capped rather than unbounded — after the cap the function
+// returns and the process exits, killing the lingering goroutine.
+func boundedGracefulStop(grpcServer grpcDrainStopper, timeout time.Duration, logger *slog.Logger) {
 	stopped := make(chan struct{})
 	go func() {
 		defer close(stopped)
@@ -361,8 +384,19 @@ func boundedGracefulStop(grpcServer *grpc.Server, timeout time.Duration, logger 
 	case <-time.After(timeout):
 		logger.Warn("grpc drain timed out; forcing stop")
 		grpcServer.Stop()
-		<-stopped
+		select {
+		case <-stopped:
+		case <-time.After(forcedStopWait):
+			logger.Warn("graceful stop did not return after forced stop; exiting anyway")
+		}
 	}
+}
+
+// grpcDrainStopper is the grpc.Server surface boundedGracefulStop needs
+// (a test seam: *grpc.Server satisfies it).
+type grpcDrainStopper interface {
+	GracefulStop()
+	Stop()
 }
 
 // reloadCertLoader serves the --tls-cert/--tls-key pair through

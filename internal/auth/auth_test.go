@@ -490,3 +490,97 @@ func TestCheckVerb(t *testing.T) {
 // Compile-time guard: the interceptor must satisfy the gRPC signature used
 // by grpc.NewServer.
 var _ grpc.UnaryServerInterceptor = UnaryServerInterceptor(&Authenticator{}, ModeOff)
+
+// fakeServerStream is a minimal grpc.ServerStream for exercising the stream
+// interceptor; only Context() is consulted by the interceptor and handlers.
+type fakeServerStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *fakeServerStream) Context() context.Context { return s.ctx }
+
+func streamPassthroughHandler(_ any, stream grpc.ServerStream) error {
+	if id, ok := IdentityFrom(stream.Context()); ok {
+		if id.User == "" {
+			return fmt.Errorf("identity user = %q", id.User)
+		}
+	}
+	return nil
+}
+
+// TestStreamInterceptorRequiredRejectsTokenlessStream covers the PR #104
+// review fix: grpc.UnaryInterceptor never runs for server-streaming RPCs, so
+// Health/Watch must be gated by a stream interceptor mirroring the unary
+// token check — a tokenless Watch must be rejected, not silently served.
+func TestStreamInterceptorRequiredRejectsTokenlessStream(t *testing.T) {
+	r := &fakeReviewer{resp: authenticatedReview("u", nil, nil)}
+	a := newTestAuthenticator(r)
+	si := StreamServerInterceptor(a, ModeRequired)
+	err := si(nil, &fakeServerStream{ctx: context.Background()}, nil, streamPassthroughHandler)
+	if status.Code(err) != codes.Unauthenticated {
+		t.Fatalf("required tokenless stream: err = %v, want Unauthenticated", err)
+	}
+	if len(r.requests) != 0 {
+		t.Fatalf("tokenless stream must not reach the API server, got %d reviews", len(r.requests))
+	}
+}
+
+func TestStreamInterceptorOptionalNoTokenPassesThrough(t *testing.T) {
+	r := &fakeReviewer{}
+	a := newTestAuthenticator(r)
+	si := StreamServerInterceptor(a, ModeOptional)
+	if err := si(nil, &fakeServerStream{ctx: context.Background()}, nil, streamPassthroughHandler); err != nil {
+		t.Fatalf("optional tokenless stream: %v", err)
+	}
+	if len(r.requests) != 0 {
+		t.Fatalf("optional tokenless stream must not submit TokenReviews, got %d", len(r.requests))
+	}
+}
+
+func TestStreamInterceptorVerifiesBearerAndPropagatesIdentity(t *testing.T) {
+	r := &fakeReviewer{resp: authenticatedReview("system:serviceaccount:runners:dp", nil, nil)}
+	a := newTestAuthenticator(r)
+	si := StreamServerInterceptor(a, ModeOptional)
+	var seen string
+	capture := func(_ any, stream grpc.ServerStream) error {
+		id, ok := IdentityFrom(stream.Context())
+		if !ok {
+			return fmt.Errorf("verified token must carry an identity in the stream context")
+		}
+		seen = id.User
+		return nil
+	}
+	if err := si(nil, &fakeServerStream{ctx: withBearer("tok")}, nil, capture); err != nil {
+		t.Fatalf("optional stream with valid token: %v", err)
+	}
+	if seen != "system:serviceaccount:runners:dp" {
+		t.Fatalf("identity user = %q", seen)
+	}
+}
+
+func TestStreamInterceptorFailsClosed(t *testing.T) {
+	r := &fakeReviewer{resp: deniedReview()}
+	a := newTestAuthenticator(r)
+	for _, mode := range []Mode{ModeOptional, ModeRequired} {
+		si := StreamServerInterceptor(a, mode)
+		err := si(nil, &fakeServerStream{ctx: withBearer("tok")}, nil, streamPassthroughHandler)
+		if status.Code(err) != codes.Unauthenticated {
+			t.Fatalf("%s denied stream: err = %v, want Unauthenticated (fail closed)", mode, err)
+		}
+	}
+}
+
+// TestStreamInterceptorOffPassesThrough: mode off installs nothing in
+// cmd/proctor serve, but the interceptor itself must be a no-op pass-through.
+func TestStreamInterceptorOffPassesThrough(t *testing.T) {
+	r := &fakeReviewer{}
+	a := newTestAuthenticator(r)
+	si := StreamServerInterceptor(a, ModeOff)
+	if err := si(nil, &fakeServerStream{ctx: context.Background()}, nil, streamPassthroughHandler); err != nil {
+		t.Fatalf("off stream: %v", err)
+	}
+	if len(r.requests) != 0 {
+		t.Fatalf("off mode must not submit TokenReviews, got %d", len(r.requests))
+	}
+}
