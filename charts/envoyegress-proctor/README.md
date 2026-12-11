@@ -1,0 +1,106 @@
+# envoyegress-proctor
+
+Helm chart for the **central proctor** (`cmd/proctor`) of
+[agentrunner-envoyegress](https://github.com/wrossmorrow/agentrunner-envoyegress):
+the escalation-intake control plane that commits `EgressGrant` CRs, serves
+`EgressService/Resolve` as **TLS gRPC on :8443 with mandatory TokenReview
+auth** (issue #93 closing #33), and reaps lapsed pending escalations.
+
+This chart **mirrors** the settled reference manifests under `deploy/`
+(`proctor-deployment.yaml`, `rbac.yaml`, `networkpolicy.yaml`,
+`proctor-service.yaml`, `cert-manager.yaml`); the defaults reproduce the
+reference-manifest behavior. `deploy/` + `deploy/install-proctor.sh` remain
+the operational source of truth until this chart has proven successful
+usage (issue #45 decision — chart-canonical migration is a follow-up).
+
+Deliberately **not** in this chart (issue #106 scope): the decision-point
+sidecar (agentrunner renders it per-pod; `deploy/decision-point.yaml` stays
+reference-only), the Envoy bootstrap, and `smoke-test/` manifests.
+
+> **NOTE:** `charts/**` is in `.github/automerge-policy.json` `blockedPaths`
+> — changes here require human review by design.
+
+## Prerequisites (mandatory, in order)
+
+1. **CRD** — the chart does not ship a `crds/` directory (Helm `crds/` never
+   upgrades; v1alpha1 CEL churn). Apply the CRD with `kubectl` first:
+
+   ```sh
+   kubectl apply -f config/crd/egress.agentrunner.dev_egressgrants.yaml
+   ```
+
+2. **cert-manager** installed in the cluster (cluster prerequisite, matching
+   `deploy/install-proctor.sh`). The chart's PKI (`pki.enabled=true`, the
+   default) issues the serving leaf `Certificate/proctor-tls` that the
+   Deployment mounts. There is **no plaintext path** — do not install the
+   proctor without cert-manager unless you provide `Secret/proctor-tls`
+   out of band (`pki.enabled=false`).
+
+3. **API server CIDR** — `apiServerCidr` defaults to an unroutable
+   placeholder (`192.0.2.1/32`) that **fails closed**: applied unedited the
+   proctor cannot reach the Kubernetes API and grant writes fail (deny by
+   absence). Set it to your cluster's control-plane/API load-balancer CIDR
+   (the installer auto-discovers it — see `API_SERVER_CIDR` in
+   `deploy/install-proctor.sh`).
+
+## Install
+
+```sh
+helm install agentrunner-egress ./charts/envoyegress-proctor \
+  --namespace agentrunner-egress --create-namespace \
+  --set image.tag=<pinned-sha-or-release> \
+  --set apiServerCidr=<your-api-server-cidr>/32
+```
+
+For caller namespaces that need the CA (`ConfigMap/proctor-ca`, key
+`ca.crt`, mounted for `--proctor-ca`), list them in
+`tlsDistributionNamespaces`; a post-install hook job then copies
+`Secret/proctor-ca` into each (mirroring `TLS_DISTRIBUTION_NAMESPACES` in
+`deploy/install-proctor.sh`).
+
+## TLS + auth are mandatory
+
+Since issue #93 the escalation channel is mandatorily authenticated
+(docs/PROCTOR-AUTH.md §4 Stage 6): the Deployment always renders
+`--tls-cert`/`--tls-key` (from `Secret/proctor-tls`) + `--auth-mode=required`,
+and the chart offers **no** plaintext or auth-off mode. Callers
+(decision-points) must dial with TLS (pinned CA) + a projected SA token with
+audience `agentrunner-egress-proctor` (`authAudience`).
+
+The :8080 health/debug listener is **not** exposed by the NetworkPolicy
+(issue #95: no any-source 8080 ingress ships). Kubelet probes are
+host-originated — ensure your CNI exempts them, or liveness/readiness will
+fail and stall the rollout (same caveat as `deploy/networkpolicy.yaml`).
+
+## Values
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `nameOverride` | `agentrunner-envoyegress` | Base resource name (mirrors deploy/ manifests). |
+| `image.repository` | `ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor` | Proctor image. |
+| `image.tag` | `0.0.0` | **Pinned** tag; release promotion moves this pin. Never `latest`. |
+| `image.pullPolicy` | `IfNotPresent` | |
+| `replicas` | `2` | |
+| `resources` | 50m/64Mi → 500m/128Mi | Container resource bounds. |
+| `pendingTTL` | `24h` | `--pending-ttl`: TTL stamped on pending escalation CRs (≤ 168h, CEL-capped by the CRD). |
+| `reapInterval` | `1h` | `--reap-interval`: how often lapsed pending CRs are reaped; `0s` disables. |
+| `resolveConcurrency` | `32` | `--resolve-concurrency`: max in-flight Resolve calls committing CRs. |
+| `approvalWait` | `25s` | `--approval-wait`: approve-during-hold watch window; `0s` disables. |
+| `authAudience` | `agentrunner-egress-proctor` | `--auth-audience`: TokenReview audience for caller tokens. |
+| `apiServerCidr` | `192.0.2.1/32` | **Set this** — fail-closed placeholder until edited (see prerequisites). |
+| `apiServerPort` | `443` | API server port for the egress rule. |
+| `tlsDistributionNamespaces` | `[]` | Namespaces receiving `ConfigMap/proctor-ca` via a post-install hook job (mirrors `TLS_DISTRIBUTION_NAMESPACES`). |
+| `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
+| `serviceAccount.name` | `proctor` | Grant-writer SA. |
+| `serviceAccount.adminName` | `egress-admin` | Admin write-path SA + deliberately cluster-scoped get/list + create/update/patch ClusterRole. Bound only to admin-credential identities — never to `proctor`/`decision-point`. `""` skips it. |
+| `serviceAccount.approver` | `true` | Unbound-by-default `<name>-approver` ClusterRole (mirrors deploy/rbac.yaml): custom `approve`/`deny` verbs the Approve/Deny RPCs check via SubjectAccessReview (docs/PROCTOR-AUTH.md §3.3). No binding ships — bind it to approver apps explicitly. |
+| `pki.enabled` | `true` | cert-manager PKI: bootstrap Issuer → `proctor-ca` CA → `Certificate/proctor-tls`. |
+| `caDistribution.image` | `dtzar/helm-kubectl:3.17` + pinned digest | Image for the CA-distribution hook job (needs kubectl + `/bin/sh`). Pinned **by @sha256 digest** (the job holds a token that can read `Secret/proctor-ca`); the digest is required — the render fails without it. Bump tag+digest together or swap for an in-house image. |
+| `caDistribution.readyRetries` | `60` | Retries (5s apart) waiting for `Secret/proctor-ca` to be issued (in-container wait budget; the hook Job itself has `backoffLimit: 0`). |
+
+## Verifying locally
+
+```sh
+helm lint charts/envoyegress-proctor
+helm template agentrunner-egress charts/envoyegress-proctor --namespace agentrunner-egress
+```

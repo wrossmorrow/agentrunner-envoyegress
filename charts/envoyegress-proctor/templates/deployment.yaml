@@ -1,0 +1,147 @@
+{{/*
+Central proctor Deployment, mirroring deploy/proctor-deployment.yaml.
+
+TLS + required auth are MANDATORY (issue #93 closing #33, docs/PROCTOR-AUTH.md
+§4 Stage 6): this template never offers a plaintext or auth-off mode —
+--tls-cert/--tls-key (Secret/proctor-tls, issued by the cert-manager PKI in
+pki.yaml) and --auth-mode=required always render. cmd/proctor reloads the
+leaf pair live via tls.Config.GetCertificate, so cert-manager's 90-day
+rotation needs no restarts.
+
+The projected kube-api-token volume carries the full client-go InClusterConfig
+trio — token + ca.crt (kube-root-ca.crt ConfigMap) + namespace (downwardAPI);
+a token-only projection leaves the grant-write path unable to reach the API
+at all (InClusterConfig fails before any request). automountServiceAccountToken
+is false: the projection IS the API credential, kept at the cluster default
+audience, distinct from the caller-facing agentrunner-egress-proctor tokens
+decision-points present.
+
+Probes ride the plain-HTTP :8080 health listener: kubelet httpGet is plain
+HTTP and fails against the TLS-only :8443 listener (docs/PROCTOR-AUTH.md
+§3.2). The NetworkPolicy deliberately ships no :8080 ingress (issue #95),
+so host-originated kubelet traffic must be exempt in your CNI.
+*/}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      {{- include "envoyegress-proctor.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      labels:
+        {{- include "envoyegress-proctor.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: proctor
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: proctor
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # :8443 is a TLS gRPC-only escalation listener (EgressService);
+          # probes and scraping ride the plain-HTTP :8080 health listener
+          # (explicit --health-addr since issue #93). There is deliberately
+          # no plaintext/auth-off variant: TLS + required auth is mandatory
+          # (issue #93 closing #33).
+          args:
+            - --addr=:8443
+            - --tls-cert=/etc/proctor/tls/tls.crt
+            - --tls-key=/etc/proctor/tls/tls.key
+            - --auth-mode=required
+            - --health-addr=:8080
+            {{- with .Values.authAudience }}
+            - --auth-audience={{ . }}
+            {{- end }}
+            {{- with .Values.pendingTTL }}
+            - --pending-ttl={{ . }}
+            {{- end }}
+            {{- with .Values.reapInterval }}
+            - --reap-interval={{ . }}
+            {{- end }}
+            {{- with .Values.resolveConcurrency }}
+            - --resolve-concurrency={{ . }}
+            {{- end }}
+            {{- with .Values.approvalWait }}
+            - --approval-wait={{ . }}
+            {{- end }}
+          ports:
+            - name: escalation
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8080
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          # Probes ride the plain-HTTP health listener (see header).
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: kube-api-token
+              mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+              readOnly: true
+            - name: proctor-tls
+              mountPath: /etc/proctor/tls
+              readOnly: true
+      volumes:
+        - name: kube-api-token
+          projected:
+            sources:
+              # All three files client-go's InClusterConfig() reads out of
+              # the mount directory — not just the token (see header).
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        fieldPath: metadata.namespace
+        - name: proctor-tls
+          secret:
+            secretName: proctor-tls

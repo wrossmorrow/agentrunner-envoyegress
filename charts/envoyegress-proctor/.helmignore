@@ -1,0 +1,12 @@
+# Patterns to ignore when building packages.
+.DS_Store
+.git/
+.gitignore
+*.tmproj
+.idea/
+.vscode/
+*.orig
+*.bak
+# Test files are not part of the shipped chart package.
+*_test.go
+/*_test.go

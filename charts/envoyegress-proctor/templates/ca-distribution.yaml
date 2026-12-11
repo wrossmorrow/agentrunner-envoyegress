@@ -1,0 +1,207 @@
+{{/*
+CA distribution (mirrors install-proctor.sh's TLS_DISTRIBUTION_NAMESPACES
+loop): a post-install/post-upgrade hook job copies Secret/proctor-ca (the CA
+leaf, tls.crt) into ConfigMap/proctor-ca (key ca.crt) in each namespace listed
+in tlsDistributionNamespaces, so decision-point callers can mount it for
+--proctor-ca. Idempotent (create --dry-run | apply). The job waits for
+cert-manager to issue the CA asynchronously before copying.
+
+Requires pki.enabled (reads Secret/proctor-ca). Skipped entirely when
+tlsDistributionNamespaces is empty — distribute manually instead, see the
+chart README and deploy/cert-manager.yaml (a trust-manager Bundle can
+replace this where trust-manager is installed).
+
+This chart does NOT assume trust-manager: the commented Bundle in
+deploy/cert-manager.yaml stays out of the chart.
+
+The RBAC hook resources (SA/Role/RoleBinding) carry hook-delete-policy
+`before-hook-creation,hook-succeeded`: helm deletes them after a fully
+successful hook run (deletion happens only after *all* hooks for the event
+succeed, so the Job still sees them), so the CA-write grant has the same
+short lifetime as the job and does not stand in caller namespaces between
+runs. `before-hook-creation` recreates them on the next upgrade.
+*/}}
+{{- if and .Values.pki.enabled .Values.tlsDistributionNamespaces }}
+{{- $distName := include "envoyegress-proctor.caDistName" . }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $distName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+---
+# Read the CA secret in the release namespace only (resource-name-scoped).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $distName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["proctor-ca"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $distName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $distName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $distName }}
+    namespace: {{ .Release.Namespace }}
+{{- range .Values.tlsDistributionNamespaces }}
+---
+# Write ConfigMap/proctor-ca in each caller namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $distName }}
+  namespace: {{ . }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" $) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+rules:
+  # Name-scoped: the job only ever touches ConfigMap/proctor-ca, and this
+  # Role stands in each caller namespace (a runner namespace hosting
+  # untrusted agent workloads) between hook runs. Only `create` is exempt
+  # from resourceNames scoping (the named object does not exist yet).
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["proctor-ca"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $distName }}
+  namespace: {{ . }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" $) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "-5"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $distName }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $distName }}
+    namespace: {{ $.Release.Namespace }}
+{{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $distName }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  # No pod-level retries: the in-container loop already consumes the
+  # caDistribution.readyRetries wait budget (retries x 5s). Retrying the
+  # pod would re-run that whole wait per restart and pin `helm install`
+  # for hours on a cert-manager outage; fail once instead.
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        {{- include "envoyegress-proctor.selectorLabels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $distName }}
+      automountServiceAccountToken: true
+      restartPolicy: Never
+      securityContext:
+        # uid 1001: run the kubectl helper non-root even though its image
+        # defaults to root (the proctor image's 65532 does not apply here).
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ca-dist
+          # Pinned by @sha256 digest: this job holds a token that can read
+          # Secret/proctor-ca (CA key material); a mutable tag would let a
+          # re-pushed upstream image execute with it. The digest is the
+          # content pin; the tag is informational only.
+          image: "{{ .Values.caDistribution.image.repository }}:{{ .Values.caDistribution.image.tag }}@{{ required "caDistribution.image.digest is required: pin the CA-distribution hook image by @sha256 digest (it holds a CA-key-read ServiceAccount token; a mutable tag is a supply-chain exposure)" .Values.caDistribution.image.digest }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            # kubectl caches API discovery under $HOME; point it at the
+            # writable emptyDir so the read-only root FS stays intact.
+            - name: HOME
+              value: /tmp
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              ns='{{ .Release.Namespace }}'
+              retries={{ .Values.caDistribution.readyRetries }}
+              i=0
+              ca=""
+              # Wait for cert-manager to issue Secret/proctor-ca (async).
+              while [ "$i" -lt "$retries" ]; do
+                if ca="$(kubectl -n "$ns" get secret proctor-ca -o jsonpath='{.data.tls\.crt}' | base64 -d)" && [ -n "$ca" ]; then
+                  break
+                fi
+                ca=""
+                i=$((i + 1))
+                sleep 5
+              done
+              if [ -z "$ca" ]; then
+                echo "proctor-ca secret not ready after $retries retries; is cert-manager healthy?" >&2
+                exit 1
+              fi
+              {{- range .Values.tlsDistributionNamespaces }}
+              printf '%s' "$ca" > /tmp/ca.crt
+              kubectl -n {{ . }} create configmap proctor-ca --from-file=ca.crt=/tmp/ca.crt --dry-run=client -o yaml | kubectl apply -f -
+              echo "distributed proctor-ca to namespace {{ . }}"
+              {{- end }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}

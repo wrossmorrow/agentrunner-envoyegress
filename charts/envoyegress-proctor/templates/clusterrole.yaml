@@ -1,0 +1,79 @@
+{{/*
+ClusterRoles mirroring deploy/rbac.yaml. Both are cluster-scoped ON PURPOSE:
+an EgressGrant authorizes the namespace its object lives in, grants must be
+writable/creatable in runner namespaces that are unknown at manifest time.
+*/}}
+# Central proctor: grant writer (the admin write path validates invariants,
+# then writes the CR only; the Kubernetes API is the single source of truth —
+# no private grant store). Full CRUD + status writes on egressgrants.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}-proctor
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+rules:
+  # Grant writes (CRUD) — the admin write path validates invariants and
+  # writes the CR only; the API server is the single source of truth.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["create", "delete", "get", "list", "patch", "update", "watch"]
+  # Status writes for grant lifecycle observation.
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants/status"]
+    verbs: ["get", "update", "patch"]
+  # Caller authentication (issue #88, docs/PROCTOR-AUTH.md §3.3): the
+  # --auth-mode interceptor verifies Bearer tokens via TokenReview. Create
+  # only — the resource is not readable, listable, or writable.
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+  # Approve/Deny RPC authorization (issue #91, docs/PROCTOR-AUTH.md §3.3):
+  # per-RPC SubjectAccessReview for the custom approve/deny verbs. Create
+  # only — approver membership stays pure RBAC data (zero hardcoded SA
+  # names in the proctor).
+  - apiGroups: ["authorization.k8s.io"]
+    resources: ["subjectaccessreviews"]
+    verbs: ["create"]
+---
+{{- if .Values.serviceAccount.adminName }}
+# Admin write path: get/list + create/update/patch on egressgrants only
+# (no watch, no delete, no pod access, no secrets). `get` is the approval
+# flow's mandatory pre-read (`proctor approve` validates the pending CR
+# before writing it) and `list` supports the cross-door covering-denial
+# scan (issue #48). Cluster-scoped on purpose (see header).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}-admin
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" . "component" "admin") | nindent 4 }}
+rules:
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["get", "list", "create", "update", "patch"]
+{{- end }}
+{{- if .Values.serviceAccount.approver }}
+---
+{{/*
+In-cluster approver (issue #91, docs/PROCTOR-AUTH.md §3.3, mirrors
+deploy/rbac.yaml's agentrunner-envoyegress-approver): the custom
+approve/deny verbs the proctor's Approve/Deny RPCs check via
+SubjectAccessReview. UNBOUND BY DEFAULT — this chart ships no binding;
+bind this ClusterRole (cluster-wide) or a per-namespace Role copy to the
+approver app's ServiceAccount when you want in-cluster approvals. The
+verbs are custom, so the API server never honors them for direct CR
+writes: holding this role grants RPC approval authority ONLY through the
+proctor's validated write path.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}-approver
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" . "component" "approver") | nindent 4 }}
+rules:
+  - apiGroups: ["egress.agentrunner.dev"]
+    resources: ["egressgrants"]
+    verbs: ["approve", "deny"]
+{{- end }}

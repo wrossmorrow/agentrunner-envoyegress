@@ -1,0 +1,22 @@
+{{/*
+Service in front of the central proctor, mirroring deploy/proctor-service.yaml:
+the escalation intake gRPC server (EgressService/Resolve) on 8443 (TLS gRPC
+only since issue #93). Only this port is exposed; probes/scraping ride the
+pod-local :8080 health listener, which the NetworkPolicy leaves closed.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "envoyegress-proctor.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "envoyegress-proctor.labels" (dict "ctx" .) | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "envoyegress-proctor.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: grpc-escalation
+      port: 8443
+      targetPort: 8443
+      protocol: TCP
