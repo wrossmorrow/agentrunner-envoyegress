@@ -279,9 +279,33 @@ func (cfg ProctorTLS) dialOptions() ([]grpc.DialOption, error) {
 	}
 	opts := []grpc.DialOption{grpc.WithTransportCredentials(&caTransportCredentials{provider: provider})}
 	if cfg.TokenFile != "" {
+		// Symmetric startup validation of the bearer file (the CA is
+		// validated eagerly above): a missing/empty/unreadable token path
+		// fails startup fast instead of turning the escalation path
+		// silently dead with per-RPC 'read proctor token file' errors.
+		// This one-time read does not displace kubelet rotation: fileBearer
+		// still re-reads the file per RPC as the source of truth.
+		if err := validateTokenFile(cfg.TokenFile); err != nil {
+			return nil, fmt.Errorf("proctor TLS dial: %w", err)
+		}
 		// Bearer only ever rides the TLS transport (fileBearer's
 		// RequireTransportSecurity makes that a hard contract too).
 		opts = append(opts, grpc.WithPerRPCCredentials(&fileBearer{path: cfg.TokenFile}))
 	}
 	return opts, nil
+}
+
+// validateTokenFile performs the one-time startup read of the bearer token
+// file, mirroring fileBearer's per-RPC checks (existence + non-empty after
+// trim) without echoing the token contents. Returns an error suitable for
+// wrapping, never the token itself.
+func validateTokenFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read proctor token file %q: %w", path, err)
+	}
+	if strings.TrimSpace(string(raw)) == "" {
+		return fmt.Errorf("proctor token file %q is empty", path)
+	}
+	return nil
 }

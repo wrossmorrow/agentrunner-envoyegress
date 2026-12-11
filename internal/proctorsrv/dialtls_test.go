@@ -366,33 +366,37 @@ func TestDialProctorCAFileReload(t *testing.T) {
 	}
 }
 
-// TestDialProctorMissingTokenFileFailsClosed: an unreadable token file fails
-// the RPC (the hold degrades to the ordinary structured 403) and no request
-// reaches the proctor.
-func TestDialProctorMissingTokenFileFailsClosed(t *testing.T) {
+// TestDialProctorMissingTokenFileFailsFastAtStartup: a missing or empty
+// token file aborts dial setup (symmetric with the eager CA validation) so a
+// deterministic token misconfig surfaces at startup instead of silently
+// killing the escalation path with per-RPC errors. No request ever reaches
+// the proctor.
+func TestDialProctorMissingTokenFileFailsFastAtStartup(t *testing.T) {
 	ca := newTestCA(t)
 	serving := ca.leaf(t, proctorServiceDNSNames, true)
 	addr, rec := startProctor(t, &serving)
 
-	resolver, closeProctor, err := DialProctor(context.Background(), addr, ProctorTLS{
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if _, _, err := DialProctor(context.Background(), addr, ProctorTLS{
 		CAFile:    writeCAFile(t, t.TempDir(), ca.PEM),
-		TokenFile: filepath.Join(t.TempDir(), "does-not-exist"),
-	})
-	if err != nil {
-		t.Fatalf("DialProctor: %v", err)
+		TokenFile: missing,
+	}); err == nil {
+		t.Error("DialProctor accepted a missing token file, want a startup error")
 	}
-	defer closeProctor() //nolint:errcheck
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := resolver.Resolve(ctx, &egressv1.ResolveRequest{Host: "pypi.org"}); err == nil {
-		t.Error("Resolve with a missing token file succeeded, want an error (fail closed)")
+	empty := writeTokenFile(t, t.TempDir(), "\n")
+	if _, _, err := DialProctor(context.Background(), addr, ProctorTLS{
+		CAFile:    writeCAFile(t, t.TempDir(), ca.PEM),
+		TokenFile: empty,
+	}); err == nil {
+		t.Error("DialProctor accepted an empty token file, want a startup error")
 	}
+
 	rec.mu.Lock()
 	got := len(rec.authed)
 	rec.mu.Unlock()
 	if got != 0 {
-		t.Errorf("missing-token dial delivered %d request(s) to the server, want 0", got)
+		t.Errorf("missing/empty-token dial delivered %d request(s) to the server, want 0", got)
 	}
 }
 

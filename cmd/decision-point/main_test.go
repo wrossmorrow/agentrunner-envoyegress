@@ -3,10 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"os"
@@ -105,6 +112,65 @@ func TestRunFailsFastOnUnusableProctorCA(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), "--proctor-ca") {
 			t.Errorf("%s CA: run() error %v does not mention --proctor-ca", name, err)
+		}
+	}
+}
+
+// writeSelfSignedCA writes a throwaway self-signed CA bundle and returns
+// its path (valid enough for the eager CA validation; no handshake happens
+// in these startup tests).
+func writeSelfSignedCA(t *testing.T) string {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test-ca"},
+		IsCA:         true,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write CA: %v", err)
+	}
+	return path
+}
+
+// TestRunFailsFastOnUnusableProctorToken: with a valid CA and a
+// missing/empty --proctor-token path, the startup token validation in
+// DialProctor (symmetric with the eager CA read) must fail run() before any
+// listener binds, instead of serving green with the escalation path silently
+// dead behind per-RPC token-read errors.
+func TestRunFailsFastOnUnusableProctorToken(t *testing.T) {
+	caFile := writeSelfSignedCA(t)
+	dir := t.TempDir()
+	empty := filepath.Join(dir, "empty-token")
+	if err := os.WriteFile(empty, []byte("  \n"), 0o600); err != nil {
+		t.Fatalf("write empty token: %v", err)
+	}
+
+	for name, tokenFile := range map[string]string{
+		"missing": filepath.Join(dir, "does-not-exist"),
+		"empty":   empty,
+	} {
+		err := run([]string{
+			"--proctor-address=proctor.egress.svc:8443",
+			"--proctor-ca=" + caFile,
+			"--proctor-token=" + tokenFile,
+			"--health-addr=127.0.0.1:0",
+		})
+		if err == nil {
+			t.Fatalf("%s token: run() succeeded, want a fail-fast startup error", name)
+		}
+		if !strings.Contains(err.Error(), "--proctor-token") {
+			t.Errorf("%s token: run() error %v does not mention --proctor-token", name, err)
 		}
 	}
 }
