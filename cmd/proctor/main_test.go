@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -24,6 +25,9 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
@@ -310,5 +314,64 @@ func TestServeAuthModeFlags(t *testing.T) {
 		if err != nil && strings.Contains(err.Error(), "--auth-mode") {
 			t.Fatalf("%s with TLS pair must clear the auth gates, got %v", mode, err)
 		}
+	}
+}
+
+// TestHealthServiceOnEscalationListener verifies issue #102: the escalation
+// gRPC listener serves the standard grpc.health.v1.Health service alongside
+// EgressService, so protocol-level gRPC health clients get a readiness
+// signal instead of UNIMPLEMENTED — and the drain path (hs.Shutdown() before
+// GracefulStop) flips Check to NOT_SERVING, mirroring the decision-point's
+// MarkUnready() pattern.
+//
+// The health server is wired exactly as serve() does it and served over the
+// same h2c wrapper on an ephemeral port, then dialed with an insecure gRPC
+// client the way a decision-point health client would.
+func TestHealthServiceOnEscalationListener(t *testing.T) {
+	// Neutralize any proxy env pickup in the test environment (gRPC's proxy
+	// resolution honors HTTP(S)_PROXY) so the client reaches the listener
+	// directly.
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "GRPC_PROXY"} {
+		t.Setenv(k, "")
+	}
+
+	grpcServer := grpc.NewServer()
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus("grpc.health.v1.Health", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
+	t.Cleanup(grpcServer.Stop)
+
+	srv := httptest.NewServer(h2c.NewHandler(grpcServer, &http2.Server{}))
+	defer srv.Close()
+	tpcAddr := strings.TrimPrefix(srv.URL, "http://")
+
+	conn, err := grpc.NewClient("dns:///"+tpcAddr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	client := healthpb.NewHealthClient(conn)
+	for _, svc := range []string{"", "grpc.health.v1.Health"} {
+		resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{Service: svc})
+		if err != nil {
+			t.Fatalf("Health/Check(%q): %v", svc, err)
+		}
+		if got := resp.GetStatus(); got != healthpb.HealthCheckResponse_SERVING {
+			t.Errorf("Health/Check(%q) = %v, want SERVING", svc, got)
+		}
+	}
+
+	// Drain hygiene: hs.Shutdown() (called before GracefulStop in serve())
+	// must make Check report NOT_SERVING rather than keep claiming SERVING.
+	hs.Shutdown()
+	resp, err := client.Check(context.Background(), &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("Health/Check after Shutdown: %v", err)
+	}
+	if got := resp.GetStatus(); got != healthpb.HealthCheckResponse_NOT_SERVING {
+		t.Errorf("Health/Check after Shutdown = %v, want NOT_SERVING", got)
 	}
 }

@@ -76,6 +76,8 @@ import (
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/h2c"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/auth"
@@ -213,6 +215,15 @@ func serve(args []string, logger *slog.Logger) error {
 
 	grpcServer := grpc.NewServer(grpcOpts...)
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)
+	// Standard gRPC health service (issue #102): a protocol-level readiness
+	// signal beside the plain-HTTP /healthz copies, mirroring the
+	// decision-point's ext_proc health server. Registered unconditionally;
+	// under --auth-mode=required a tokenless Check returns Unauthenticated
+	// by design (no interceptor exemption).
+	hs := health.NewServer()
+	hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+	hs.SetServingStatus("grpc.health.v1.Health", healthpb.HealthCheckResponse_SERVING)
+	healthpb.RegisterHealthServer(grpcServer, hs)
 
 	// The escalation listener serves the gRPC surface only: "/" -> gRPC,
 	// anything else 404s. The /healthz + /metrics copies that shared this
@@ -283,6 +294,10 @@ func serve(args []string, logger *slog.Logger) error {
 
 	<-ctx.Done()
 	logger.Info("proctor (central) shutting down")
+	// Drain hygiene (issue #102): mark the health service not-serving before
+	// draining in-flight RPCs so standard gRPC health clients observe the
+	// drain (mirrors the decision-point's MarkUnready() pattern).
+	hs.Shutdown()
 	grpcServer.GracefulStop()
 	return nil
 }
