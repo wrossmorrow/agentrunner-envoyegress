@@ -26,7 +26,7 @@ escalation gRPC surface).
 | `proctor-deployment.yaml` | Central proctor Deployment (escalation intake gRPC + `/healthz` + `/metrics` on the `:8443` debug listener; projected SA token, hardened securityContext) |
 | `proctor-service.yaml` | ClusterIP Service on 8443 — escalation-gRPC surface (`EgressService/Resolve`) |
 | `decision-point.yaml` | **Reference only, not installed**: the decision-point sidecar shape agentrunner's envoyEgress render emits (session C) |
-| `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar on `127.0.0.1:8443`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
+| `envoy/proctor-bootstrap.yaml` | Envoy bootstrap template: ext_proc → local decision-point sidecar over the pod-private Unix domain socket `/var/run/decision-point/extproc.sock`, explicit HTTP_PROXY/HTTPS_PROXY forward proxy (CONNECT via dynamic_forward_proxy) |
 | `smoke-test/gke-smoke-test.yaml`, `smoke-test/smoke-test.sh` | GKE Autopilot end-to-end smoke-test manifest and runner script |
 | `../images/proctor/Dockerfile` | Central proctor image (`./cmd/proctor`), multi-stage, distroless, non-root |
 | `../images/decision-point/Dockerfile` | Decision-point image (`./cmd/decision-point`), same shape |

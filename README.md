@@ -19,11 +19,11 @@ Runner Pod                                     Central Control Plane (agentrunne
 | envoy sidecar                           |    +------------------------------------------+
 |   127.0.0.1:10000                       |          ^                       |
 |   CONNECT + dynamic_forward_proxy       |          | gRPC Resolve          | CR writes
-|         | ext_proc (h2c)                |          | (deny-only /          | (single source
+|         | ext_proc (gRPC/h2c) via UDS   |          | (deny-only /          | (single source
 |         v                               |          |  escalation intake)   |  of truth)
 | decision-point sidecar                  |          |                       v
 |   (cmd/decision-point)                  |    +------------------------------------------+
-|   127.0.0.1:8443 ext_proc               |    | Kubernetes API                           |
+|   /var/run/decision-point/extproc.sock  |    | Kubernetes API                           |
 |   :8080 /healthz                        |    |   EgressGrant CRs                        |
 |   read-only namespace EgressGrant watch +--->|   (egress.agentrunner.dev/v1alpha1)      |
 +-----------------------------------------+    +------------------------------------------+
@@ -32,7 +32,7 @@ Runner Pod                                     Central Control Plane (agentrunne
 The system splits responsibilities across two binaries in one Go module:
 
 - **`cmd/proctor` (central control plane):** Runs the `EgressService/Resolve` gRPC intake server, `/healthz` + `/metrics` on `:8443`, the pending-escalation reaper, the `proctor approve` CLI write path, and `proctor watch-comments` for `/egress-request` PR/issue comments. The Kubernetes API is the single source of truth — there is no private proctor-side grant store.
-- **`cmd/decision-point` (per-runner sidecar):** Built on `wrossmorrow/envoy-extproc-sdk-go`. Makes **local** allow/deny decisions from static `--allow` rules plus a namespaced `EgressGrant` informer cache (`:8080 /healthz`, `:8443` `ext_proc`), with a bounded best-effort escalation hold and no per-request dependency on the central proctor for normal allows or denials.
+- **`cmd/decision-point` (per-runner sidecar):** Built on `wrossmorrow/envoy-extproc-sdk-go`. Makes **local** allow/deny decisions from static `--allow` rules plus a namespaced `EgressGrant` informer cache — ext_proc is served on the pod-private Unix domain socket `/var/run/decision-point/extproc.sock` (issue #78), with `/healthz` on `:8080` — with a bounded best-effort escalation hold and no per-request dependency on the central proctor for normal allows or denials.
 
 ## How it works
 
@@ -83,7 +83,7 @@ Denied requests return HTTP `403 Forbidden` with body `policy.Decision.DenyBody(
 
 Key bootstrap invariants:
 
-- **`cluster_name: decision-point`:** Targets `127.0.0.1:8443` with `STATIC` load assignment and h2c (`explicit_http_config.http2_protocol_options: {}`).
+- **`cluster_name: decision-point`:** Targets `pipe: /var/run/decision-point/extproc.sock` (the pod-private Unix domain socket from issue #78 — no loopback TCP listener) with `STATIC` load assignment and h2c spelled via `typed_extension_protocol_options` (`extension_protocol_options.http2_protocol_options: {}`, the non-deprecated form).
 - **`timeout: 45s` / `message_timeout: 45s`:** Must exceed `--escalation-hold` (`30s` default) with margin so escalation holds never degrade into `504` gateway timeouts.
 - **Header-only enforcement:** Body modes use `NONE` and header/trailer skip modes use `SKIP`; `failure_mode_allow: false` ensures sidecar errors fail closed.
 - **Filter ordering & DNS cache:** `ext_proc` runs before `dynamic_forward_proxy` in both HCMs (`egress` and `sni_ext_proc`), and both `dynamic_forward_proxy` filters share the identical `dns_cache_config` (`egress-dns-cache`, `V4_ONLY`) with `dynamic_forward_proxy_cluster`.
