@@ -47,14 +47,16 @@ func Example() {
 		// Fail-closed semantics: err != nil means the escalation was NOT
 		// approved by this call — never treat an error as success.
 		switch proctorclient.Code(err) {
-		case codes.NotFound:
-			fmt.Println("escalation no longer exists (approved, denied, or deleted elsewhere)")
 		case codes.PermissionDenied:
 			fmt.Println("this ServiceAccount lacks the 'approve' verb; check the approver RoleBinding")
 		case codes.FailedPrecondition:
-			fmt.Println("proctor is not locked down (TLS + --auth-mode=required); approvals are hard-gated off")
+			fmt.Println("proctor is locked down (TLS + --auth-mode=required), or the escalation is denied/lapsed/not pending, or a covering denial blocks the approval")
 		case codes.Unauthenticated:
 			fmt.Println("projected token rejected (expired or wrong audience); it will be retried automatically after kubelet rotates it")
+		case codes.Internal:
+			// The proctor never emits codes.NotFound: a deleted/missing
+			// escalation CR fails as an Internal store error.
+			fmt.Println("escalation no longer exists or the proctor failed to commit the approval; check the CR state")
 		default:
 			fmt.Printf("approve failed: %v\n", err)
 		}

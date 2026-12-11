@@ -40,7 +40,7 @@
 // Callers must treat every error as "the escalation was NOT approved/denied
 // by this call" — the client never retries and never fabricates success.
 // Errors are wrapped so both the status code and the underlying cause stay
-// inspectable (Code/StatusOf unwrap through fmt.Errorf %w chains); see the
+// inspectable (Code unwraps through fmt.Errorf %w chains); see the
 // method docs for the status codes external approvers should expect from
 // the proctor's hard-gated Approve/Deny path (docs/PROCTOR-AUTH.md §3.5).
 //
@@ -162,7 +162,8 @@ func (c *Client) Close() error {
 }
 
 // ApproveParams describes one Approve RPC. EscalationRef and ApprovedBy are
-// required; TTL must be positive and at most MaxTTL (the CRD's CEL cap).
+// required; TTL must be at least 1s (whole-second granularity) and at most
+// MaxTTL (the CRD's CEL cap).
 // Empty Hosts/AdminHosts/Source carry the escalation's own lists/provenance
 // through (see proto/egress/v1/egress.proto).
 type ApproveParams struct {
@@ -172,7 +173,9 @@ type ApproveParams struct {
 	// (the TokenReview-verified ServiceAccount is recorded by the proctor
 	// alongside it).
 	ApprovedBy string
-	// TTL is the grant duration; required, capped at MaxTTL (168h).
+	// TTL is the grant duration; required, whole-second granularity (the
+	// wire field is ttl_seconds; sub-second values are rejected up front),
+	// capped at MaxTTL (168h).
 	TTL time.Duration
 	// Hosts optionally overrides the agent-justifiable host list.
 	Hosts []string
@@ -189,21 +192,31 @@ type ApproveParams struct {
 // ApproveResponse.AlreadyApproved=true (idempotent), never an error.
 //
 // Expected status codes on error (inspect with Code):
-//   - codes.NotFound: no pending escalation with that ref;
+//   - codes.FailedPrecondition: the proctor is not serving TLS +
+//     --auth-mode=required (the write path is hard-gated off); the target
+//     escalation is denied, lapsed, or not pending; or a covering denial
+//     blocks the approval (an already-approved target answers OK with
+//     AlreadyApproved instead, never an error);
 //   - codes.PermissionDenied: the calling ServiceAccount lacks the `approve`
 //     verb on egressgrants for the target (SubjectAccessReview);
-//   - codes.FailedPrecondition: the proctor is not serving TLS +
-//     --auth-mode=required, so Approve is hard-gated off;
-//   - codes.InvalidArgument: e.g. TTL out of range or host lists rejected by
-//     the covering-denial scan;
-//   - codes.Unauthenticated: the bearer token is expired/invalid.
+//   - codes.InvalidArgument: e.g. TTL out of range, missing identity, or an
+//     empty effective host list (a missing escalation_ref surfaces as
+//     codes.Internal, never codes.NotFound);
+//   - codes.Unauthenticated: the bearer token is expired/invalid;
+//   - codes.Internal: store/commit failures — including a
+//     missing/deleted escalation CR (the proctor never emits
+//     codes.NotFound).
 func (c *Client) Approve(ctx context.Context, p ApproveParams) (*egressv1.ApproveResponse, error) {
 	ref, err := validateActor("Approve", p.EscalationRef, p.ApprovedBy)
 	if err != nil {
 		return nil, err
 	}
-	if p.TTL <= 0 {
-		return nil, fmt.Errorf("proctorclient: Approve %s: TTL is required and must be positive (grants have mandatory expiry)", ref)
+	if p.TTL < time.Second {
+		// The wire field is ttl_seconds: a positive sub-second TTL would
+		// truncate to 0 and be rejected server-side. Reject it here so the
+		// caller gets a clear local error (never round up — that would
+		// silently extend the grant's lifetime).
+		return nil, fmt.Errorf("proctorclient: Approve %s: TTL is required, at least 1s (whole-second granularity), and positive (grants have mandatory expiry)", ref)
 	}
 	if p.TTL > MaxTTL {
 		return nil, fmt.Errorf("proctorclient: Approve %s: TTL %s exceeds the maximum %s", ref, p.TTL, MaxTTL)
@@ -239,7 +252,10 @@ type DenyParams struct {
 // idempotent and answers successfully with no new commit.
 //
 // Expected status codes on error match Approve, with the `deny` verb in
-// place of `approve` (see Approve).
+// place of `approve` (see Approve). One difference: a codes.FailedPrecondition
+// on Deny also fires when the target escalation is already APPROVED
+// (approvals are terminal — denial is not a rewrite of history); repeat
+// denials of an already-denied escalation are idempotent OK.
 func (c *Client) Deny(ctx context.Context, p DenyParams) (*egressv1.DenyResponse, error) {
 	ref, err := validateActor("Deny", p.EscalationRef, p.DeniedBy)
 	if err != nil {
@@ -259,10 +275,11 @@ func (c *Client) Deny(ctx context.Context, p DenyParams) (*egressv1.DenyResponse
 // Code reports the gRPC status code of an error returned by this package
 // (it unwraps the fmt.Errorf %w chains the wrappers build), or
 // codes.Unknown when err carries no status at all. This is the single clean
-// classification point for callers; use it with codes.NotFound /
-// codes.PermissionDenied / codes.FailedPrecondition / codes.Unauthenticated
-// to distinguish "escalation already gone", "wrong RBAC", "proctor not
-// locked down", and "rotated token rejected".
+// classification point for callers; see the Approve method doc for what each
+// code means (codes.FailedPrecondition — gate/lapsed/denied/not-pending/covering
+// denial, codes.PermissionDenied — wrong RBAC, codes.Unauthenticated —
+// rotated token rejected, codes.Internal — store failures including a
+// deleted escalation; codes.NotFound is never emitted).
 func Code(err error) codes.Code {
 	if err == nil {
 		return codes.OK

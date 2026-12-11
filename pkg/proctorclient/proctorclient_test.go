@@ -347,7 +347,7 @@ func TestErrorMapping(t *testing.T) {
 		err  error
 		code codes.Code
 	}{
-		{"not found", status.Error(codes.NotFound, `egressgrant.egress.agentrunner.dev "grant-1" not found`), codes.NotFound},
+		{"internal (store/commit failure, incl. missing CR)", status.Error(codes.Internal, `intake: fetch escalation "grant-1": egressgrant "grant-1" not found`), codes.Internal},
 		{"permission denied", status.Error(codes.PermissionDenied, "caller lacks approve verb"), codes.PermissionDenied},
 		{"failed precondition", status.Error(codes.FailedPrecondition, "proctor must serve TLS with --auth-mode=required"), codes.FailedPrecondition},
 		{"unauthenticated", status.Error(codes.Unauthenticated, "TokenReview: token has expired"), codes.Unauthenticated},
@@ -408,6 +408,10 @@ func TestClientSideValidation(t *testing.T) {
 			_, e := client.Approve(ctx, proctorclient.ApproveParams{EscalationRef: "ns/grant-1", ApprovedBy: "octocat"})
 			return e
 		})},
+		{"approve: sub-second TTL (would truncate to ttl_seconds=0)", wrapCall(func() error {
+			_, e := client.Approve(ctx, proctorclient.ApproveParams{EscalationRef: "ns/grant-1", ApprovedBy: "octocat", TTL: 999 * time.Millisecond})
+			return e
+		})},
 		{"approve: TTL above CRD cap", wrapCall(func() error {
 			_, e := client.Approve(ctx, proctorclient.ApproveParams{EscalationRef: "ns/grant-1", ApprovedBy: "octocat", TTL: proctorclient.MaxTTL + time.Minute})
 			return e
@@ -440,3 +444,37 @@ func TestClientSideValidation(t *testing.T) {
 }
 
 func wrapCall(f func() error) error { return f() }
+
+// TestApproveSubSecondTTLValidation pins the whole-second-granularity
+// contract: a positive TTL below 1s is rejected client-side (the wire field
+// is ttl_seconds and would truncate to 0, which the proctor rejects with
+// InvalidArgument), while exactly 1s passes and reaches the server as
+// ttl_seconds=1.
+func TestApproveSubSecondTTLValidation(t *testing.T) {
+	fake := &fakeEgressServer{}
+	addr, caFile, tokenFile := startProctor(t, fake)
+	client := dialClient(t, addr, caFile, tokenFile)
+	ctx := context.Background()
+
+	_, err := client.Approve(ctx, proctorclient.ApproveParams{
+		EscalationRef: "ns/grant-1", ApprovedBy: "octocat", TTL: 500 * time.Millisecond,
+	})
+	if err == nil {
+		t.Fatal("sub-second TTL: want client-side validation error, got nil")
+	}
+	if !strings.Contains(err.Error(), "1s") {
+		t.Errorf("sub-second TTL error should explain the granularity: %v", err)
+	}
+
+	if _, err := client.Approve(ctx, proctorclient.ApproveParams{
+		EscalationRef: "ns/grant-1", ApprovedBy: "octocat", TTL: time.Second,
+	}); err != nil {
+		t.Fatalf("1s TTL at the boundary should pass client validation: %v", err)
+	}
+	fake.mu.Lock()
+	req := fake.approves[0]
+	fake.mu.Unlock()
+	if req.GetTtlSeconds() != 1 {
+		t.Errorf("ttl_seconds = %d, want 1", req.GetTtlSeconds())
+	}
+}
