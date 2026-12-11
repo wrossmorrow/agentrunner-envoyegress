@@ -31,6 +31,9 @@ jobs:
         with:
           setup_only: true
 
+      - name: Verify helm is available (enables charts/envoyegress-proctor render tests)
+        run: helm version
+
       - name: Run validation suite
         run: just check
 
