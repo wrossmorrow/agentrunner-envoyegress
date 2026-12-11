@@ -498,13 +498,16 @@ func TestBoundedGracefulStop(t *testing.T) {
 // wedges in handlersWG.Wait() (a handler ignoring ctx cancellation), which on
 // grpc-go v1.83.0 can hold the server mutex such that even Stop() may block
 // behind it — so the wait after the forced Stop() must itself be bounded.
+// Stop() blocks forever after signalling, mirroring the mutex wedge: this is
+// what catches a synchronous Stop() call in boundedGracefulStop (the bound
+// would be unreachable and the test would hang).
 type stuckDrainServer struct {
 	gracefulCalled chan struct{}
 	stopCalled     chan struct{}
 }
 
 func (s *stuckDrainServer) GracefulStop() { close(s.gracefulCalled); select {} }
-func (s *stuckDrainServer) Stop()         { close(s.stopCalled) }
+func (s *stuckDrainServer) Stop()         { close(s.stopCalled); select {} }
 
 // TestBoundedGracefulStopPostForceBound covers the PR #104 review fix (prior
 // thread PRRT_kwDOWLzbTM7C8Nta): after the drain timeout forces Stop(), the

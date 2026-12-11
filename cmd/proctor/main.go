@@ -372,7 +372,11 @@ const forcedStopWait = 2 * time.Second
 // wait is itself bounded (forcedStopWait): on grpc-go v1.83.0 Stop() can
 // block behind the GracefulStop goroutine's mutex, so the final wait on
 // stopped is capped rather than unbounded — after the cap the function
-// returns and the process exits, killing the lingering goroutine.
+// returns and the process exits, killing the lingering goroutine. For that
+// cap to be reachable, Stop() itself must run in its own goroutine (PR #104
+// review): when the wedged GracefulStop holds the grpc-go server mutex,
+// Stop() blocks on s.mu.Lock(), and an inline Stop() call would park
+// boundedGracefulStop before the bounded wait below.
 func boundedGracefulStop(grpcServer grpcDrainStopper, timeout time.Duration, logger *slog.Logger) {
 	stopped := make(chan struct{})
 	go func() {
@@ -383,7 +387,7 @@ func boundedGracefulStop(grpcServer grpcDrainStopper, timeout time.Duration, log
 	case <-stopped:
 	case <-time.After(timeout):
 		logger.Warn("grpc drain timed out; forcing stop")
-		grpcServer.Stop()
+		go grpcServer.Stop()
 		select {
 		case <-stopped:
 		case <-time.After(forcedStopWait):
