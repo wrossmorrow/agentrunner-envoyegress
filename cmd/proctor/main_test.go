@@ -273,6 +273,14 @@ func TestServeAuthModeFlags(t *testing.T) {
 			args:    []string{"--auth-mode=required"},
 			wantErr: "--auth-mode=required requires TLS",
 		},
+		{
+			// PR #97 review: optional must also refuse plaintext — a caller
+			// presenting a Bearer token would otherwise transmit it over the
+			// cleartext h2c listener.
+			name:    "optional without TLS",
+			args:    []string{"--auth-mode=optional"},
+			wantErr: "--auth-mode=optional requires TLS",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -283,11 +291,13 @@ func TestServeAuthModeFlags(t *testing.T) {
 		})
 	}
 
-	// required with a TLS pair passes the auth gates (it then proceeds to
-	// kube config, which the forced-bad --kubeconfig makes fail — not with
-	// an auth error, and never a hang).
-	err := serve([]string{"--auth-mode=required", "--tls-cert=/nonexistent.crt", "--tls-key=/nonexistent.key", "--kubeconfig=/nonexistent-kubeconfig"}, discard)
-	if err != nil && strings.Contains(err.Error(), "--auth-mode") {
-		t.Fatalf("required with TLS pair must clear the auth gates, got %v", err)
+	// required/optional with a TLS pair pass the auth gates (they then
+	// proceed to kube config, which the forced-bad --kubeconfig makes fail —
+	// not with an auth error, and never a hang).
+	for _, mode := range []string{"required", "optional"} {
+		err := serve([]string{"--auth-mode=" + mode, "--tls-cert=/nonexistent.crt", "--tls-key=/nonexistent.key", "--kubeconfig=/nonexistent-kubeconfig"}, discard)
+		if err != nil && strings.Contains(err.Error(), "--auth-mode") {
+			t.Fatalf("%s with TLS pair must clear the auth gates, got %v", mode, err)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -47,10 +48,10 @@ func (f *fakeSARReviewer) Create(_ context.Context, in *authorizationv1.SubjectA
 	return f.resp, nil
 }
 
-func authenticatedReview(user string, groups []string, extra map[string]string) *authenticationv1.TokenReview {
+func authenticatedReview(user string, groups []string, extra map[string][]string) *authenticationv1.TokenReview {
 	ev := map[string]authenticationv1.ExtraValue{}
 	for k, v := range extra {
-		ev[k] = authenticationv1.ExtraValue{v}
+		ev[k] = authenticationv1.ExtraValue(v)
 	}
 	return &authenticationv1.TokenReview{
 		Status: authenticationv1.TokenReviewStatus{
@@ -124,7 +125,7 @@ func TestInterceptorOptionalNoTokenBehavesAsToday(t *testing.T) {
 }
 
 func TestInterceptorVerifiesBearerAndPropagatesIdentity(t *testing.T) {
-	r := &fakeReviewer{resp: authenticatedReview("system:serviceaccount:runners:decision-point", []string{"system:authenticated"}, map[string]string{"authentication.kubernetes.io/pod-name": "dp-1"})}
+	r := &fakeReviewer{resp: authenticatedReview("system:serviceaccount:runners:decision-point", []string{"system:authenticated"}, map[string][]string{"authentication.kubernetes.io/pod-name": {"dp-1"}})}
 	a := newTestAuthenticator(r)
 	i := UnaryServerInterceptor(a, ModeOptional)
 
@@ -195,7 +196,7 @@ func TestInterceptorFailsClosed(t *testing.T) {
 }
 
 func TestVerifyCacheHitMissAndKeying(t *testing.T) {
-	r := &fakeReviewer{resp: authenticatedReview("u", []string{"g"}, map[string]string{"k": "v"})}
+	r := &fakeReviewer{resp: authenticatedReview("u", []string{"g"}, map[string][]string{"k": {"v"}})}
 	a := newTestAuthenticator(r)
 
 	for range 2 {
@@ -203,7 +204,7 @@ func TestVerifyCacheHitMissAndKeying(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Verify: %v", err)
 		}
-		if id.User != "u" || id.Extra["k"] != "v" {
+		if id.User != "u" || len(id.Extra["k"]) != 1 || id.Extra["k"][0] != "v" {
 			t.Fatalf("identity = %+v", id)
 		}
 	}
@@ -215,6 +216,24 @@ func TestVerifyCacheHitMissAndKeying(t *testing.T) {
 	}
 	if len(r.requests) != 2 {
 		t.Fatalf("a different token must miss the cache, got %d reviews", len(r.requests))
+	}
+}
+
+func TestVerifyPreservesMultiValuedExtras(t *testing.T) {
+	// PR #97 review: TokenReview claim values are []string and must stay
+	// []string in the identity — no join-and-rehydrate round trip.
+	r := &fakeReviewer{resp: authenticatedReview("u", []string{"g1", "g2"}, map[string][]string{"team": {"team-a", "team-b"}})}
+	a := newTestAuthenticator(r)
+	id, err := a.Verify(context.Background(), "tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"team-a", "team-b"}
+	if got := id.Extra["team"]; !slices.Equal(got, want) {
+		t.Fatalf("identity extra[team] = %v, want %v", got, want)
+	}
+	if got := id.Groups; !slices.Equal(got, []string{"g1", "g2"}) {
+		t.Fatalf("identity groups = %v", got)
 	}
 }
 
@@ -320,7 +339,7 @@ func TestCheckVerb(t *testing.T) {
 		r := &fakeSARReviewer{resp: allow}
 		z := NewAuthorizer(r, DefaultCacheTTL)
 		for range 2 {
-			ok, err := z.CheckVerb(context.Background(), "system:serviceaccount:hub:session-hub", []string{"system:authenticated"}, map[string]string{"pod": "h"}, apiGroup, resource, ns, name, verb)
+			ok, err := z.CheckVerb(context.Background(), "system:serviceaccount:hub:session-hub", []string{"system:authenticated"}, map[string][]string{"pod": {"h"}}, apiGroup, resource, ns, name, verb)
 			if err != nil || !ok {
 				t.Fatalf("CheckVerb = (%v, %v), want (true, nil)", ok, err)
 			}
@@ -389,6 +408,46 @@ func TestCheckVerb(t *testing.T) {
 		}
 		if len(r.requests) != 3 {
 			t.Fatalf("distinct SAR tuples must each be reviewed, got %d reviews", len(r.requests))
+		}
+	})
+
+	// PR #97 review: extra claims are multi-valued []string end-to-end —
+	// never comma-joined — and the cache key is length-prefixed so
+	// claim-derived strings containing commas or NUL bytes cannot shift
+	// tuple boundaries or collapse distinct claim sets.
+	t.Run("multi-valued extras reach the SAR verbatim", func(t *testing.T) {
+		r := &fakeSARReviewer{resp: deny}
+		z := NewAuthorizer(r, DefaultCacheTTL)
+		if _, err := z.CheckVerb(context.Background(), "u", nil, map[string][]string{"team": {"team-a", "team-b"}}, apiGroup, resource, ns, name, verb); err != nil {
+			t.Fatal(err)
+		}
+		got := r.requests[0].Spec.Extra["team"]
+		if len(got) != 2 || got[0] != "team-a" || got[1] != "team-b" {
+			t.Fatalf("SAR extra[team] = %v, want the individual values [team-a team-b] (no join round trip)", got)
+		}
+	})
+
+	t.Run("comma- and NUL-bearing claim sets are distinct", func(t *testing.T) {
+		r := &fakeSARReviewer{resp: deny}
+		z := NewAuthorizer(r, DefaultCacheTTL)
+		tuples := []struct {
+			groups []string
+			extra  map[string][]string
+		}{
+			{extra: map[string][]string{"team": {"a,b"}}},    // one value containing a comma
+			{extra: map[string][]string{"team": {"a", "b"}}}, // two values
+			{groups: []string{"a\x00b"}},                     // one group containing NUL
+			{groups: []string{"a", "b"}},                     // two groups
+			{extra: map[string][]string{"": {"v"}}},          // empty claim key
+			{extra: map[string][]string{"k": {""}}},          // empty claim value
+		}
+		for _, tc := range tuples {
+			if _, err := z.CheckVerb(context.Background(), "u", tc.groups, tc.extra, apiGroup, resource, ns, name, verb); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if len(r.requests) != len(tuples) {
+			t.Fatalf("distinct claim-derived tuples must each be reviewed, got %d reviews for %d tuples", len(r.requests), len(tuples))
 		}
 	})
 }

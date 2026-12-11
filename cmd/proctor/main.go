@@ -51,8 +51,8 @@
 // Caller authentication (issue #88, docs/PROCTOR-AUTH.md) is likewise
 // opt-in: --auth-mode=off|optional|required (default off) gates a TokenReview
 // unary interceptor on the gRPC surface, with --auth-audience setting the
-// projected-token audience. required refuses to start without TLS, since a
-// bearer token must never ride a plaintext channel.
+// projected-token audience. Both optional and required refuse to start
+// without TLS, since a bearer token must never ride a plaintext channel.
 package main
 
 import (
@@ -142,7 +142,7 @@ func serve(args []string, logger *slog.Logger) error {
 	approvalWait := fs.Duration("approval-wait", intake.DefaultApprovalWait, "how long Resolve watches a committed pending escalation for the pending->approved transition before answering deny (approve-during-hold, issue #57); the allow answer is a hint the decision point re-validates locally; the wait is clamped to the caller's remaining hold deadline minus a delivery margin (issue #71); 0 disables the wait")
 	tlsCert := fs.String("tls-cert", "", "path to the TLS certificate served on the escalation listener (opt-in, issue #87); must be set together with --tls-key; the pair reloads live from disk (cert-manager 90-day leaf rotation, no restarts); unset keeps plaintext h2c exactly as before")
 	tlsKey := fs.String("tls-key", "", "path to the TLS private key served on the escalation listener (opt-in, issue #87); must be set together with --tls-cert")
-	authMode := fs.String("auth-mode", string(auth.ModeOff), "caller authentication on the escalation gRPC surface (issue #88, docs/PROCTOR-AUTH.md): off (default, unchanged), optional (verify the caller via TokenReview when a Bearer token is present, otherwise behave exactly as today — never grants enforcement authority), or required (reject every call without a verified Bearer identity; requires --tls-cert/--tls-key)")
+	authMode := fs.String("auth-mode", string(auth.ModeOff), "caller authentication on the escalation gRPC surface (issue #88, docs/PROCTOR-AUTH.md): off (default, unchanged), optional (verify the caller via TokenReview when a Bearer token is present, otherwise behave exactly as today — never grants enforcement authority), or required (reject every call without a verified Bearer identity); both optional and required demand TLS (a bearer token must never ride a plaintext listener), so set --tls-cert/--tls-key")
 	authAudience := fs.String("auth-audience", auth.DefaultAudience, "TokenReview audience callers' projected ServiceAccount tokens must carry (TokenReview spec.audiences)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -153,8 +153,15 @@ func serve(args []string, logger *slog.Logger) error {
 	if err := auth.ValidateMode(*authMode); err != nil {
 		return err
 	}
-	if *authMode == string(auth.ModeRequired) && *tlsCert == "" {
-		return errors.New("--auth-mode=required requires TLS: set --tls-cert and --tls-key (a bearer token must never ride a plaintext listener)")
+	if *authMode != string(auth.ModeOff) && *tlsCert == "" {
+		// Any mode that verifies bearer tokens refuses plaintext: even
+		// optional mode would otherwise let a caller's Bearer token ride
+		// the cleartext h2c listener (a decision-point configured with a
+		// token but no TLS belief-set would leak its projected SA token).
+		// Tokenless calls on the plaintext surface remain reachable with
+		// --auth-mode=off; token verification is a TLS feature (issue #33
+		// bridge deploys optional together with --tls-cert/--tls-key).
+		return fmt.Errorf("--auth-mode=%s requires TLS: set --tls-cert and --tls-key (a bearer token must never ride a plaintext listener)", *authMode)
 	}
 
 	cfg, err := grants.RestConfig(*kubeconfig)

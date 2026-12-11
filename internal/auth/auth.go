@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +53,9 @@ const (
 	// (a bad or unverifiable token is still rejected) and passes
 	// tokenless calls through unchanged. It never grants enforcement
 	// authority: unauthenticated callers get the same deny-only behavior
-	// they get with ModeOff.
+	// they get with ModeOff. cmd/proctor serve refuses to start it
+	// without --tls-cert/--tls-key too: any caller that does present a
+	// token must never send it over a plaintext channel.
 	ModeOptional Mode = "optional"
 	// ModeRequired rejects every call without a verified Bearer identity.
 	// This mode is only safe over TLS; cmd/proctor serve refuses to start
@@ -90,7 +93,11 @@ type SubjectAccessReviewer interface {
 type Identity struct {
 	User   string
 	Groups []string
-	Extra  map[string]string
+	// Extra mirrors UserInfo.Extra: each claim keeps its full multi-valued
+	// []string shape (TokenReview claim values are never flattened or
+	// re-tokenized — a joined "a,b" would be indistinguishable from the
+	// distinct set ["a","b"] to any downstream authorization input).
+	Extra map[string][]string
 }
 
 // Authenticator verifies bearer tokens via TokenReview, with an allow-only
@@ -135,11 +142,11 @@ func (a *Authenticator) Verify(ctx context.Context, token string) (*Identity, er
 		// after rotation) must not stay rejected for a TTL.
 		return nil, status.Error(codes.Unauthenticated, "bearer token is not authenticated")
 	}
-	extra := map[string]string{}
+	extra := make(map[string][]string, len(st.User.Extra))
 	for k, v := range st.User.Extra {
-		extra[k] = strings.Join(v, ",")
+		extra[k] = slices.Clone(v)
 	}
-	id := &Identity{User: st.User.Username, Groups: st.User.Groups, Extra: extra}
+	id := &Identity{User: st.User.Username, Groups: slices.Clone(st.User.Groups), Extra: extra}
 	a.cache.set(key, id)
 	return id, nil
 }
@@ -163,7 +170,7 @@ func NewAuthorizer(reviews SubjectAccessReviewer, ttl time.Duration) *Authorizer
 // namespace/name, per the Kubernetes RBAC rules. Denials and errors are
 // never cached; only allowed=true is, so a RoleBinding fix takes effect
 // within one TTL.
-func (z *Authorizer) CheckVerb(ctx context.Context, user string, groups []string, extra map[string]string, apiGroup, resource, namespace, name, verb string) (bool, error) {
+func (z *Authorizer) CheckVerb(ctx context.Context, user string, groups []string, extra map[string][]string, apiGroup, resource, namespace, name, verb string) (bool, error) {
 	key := sarCacheKey(user, groups, extra, apiGroup, resource, namespace, name, verb)
 	if allowed, ok := z.cache.get(key); ok {
 		return allowed.(bool), nil
@@ -194,12 +201,13 @@ func (z *Authorizer) CheckVerb(ctx context.Context, user string, groups []string
 	return true, nil
 }
 
-// sarExtra converts a TokenReview extra map to the SubjectAccessReview
-// ExtraValue shape (map[string][]string).
-func sarExtra(extra map[string]string) map[string]authorizationv1.ExtraValue {
-	out := map[string]authorizationv1.ExtraValue{}
+// sarExtra passes the multi-valued extra map straight through to the
+// SubjectAccessReview ExtraValue shape (both are map[string][]string) —
+// every individual claim value reaches the authorizer verbatim.
+func sarExtra(extra map[string][]string) map[string]authorizationv1.ExtraValue {
+	out := make(map[string]authorizationv1.ExtraValue, len(extra))
 	for k, v := range extra {
-		out[k] = authorizationv1.ExtraValue{v}
+		out[k] = authorizationv1.ExtraValue(v)
 	}
 	return out
 }
@@ -284,34 +292,44 @@ func tokenCacheKey(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// sarCacheKey derives the cache key for a SubjectAccessReview check. Fields
-// are joined with NUL bytes (illegal in every component per gRPC/k8s
-// identifier rules) so distinct tuples cannot collide.
-func sarCacheKey(user string, groups []string, extra map[string]string, apiGroup, resource, namespace, name, verb string) string {
+// sarCacheKey derives the cache key for a SubjectAccessReview check. The
+// user/groups/extra strings are TokenReview/OIDC claim values and can carry
+// arbitrary bytes (including NUL and commas), so no separator-based encoding
+// is safe: every string is length-prefixed ("<len>:<bytes>") and every
+// list is count-prefixed, which makes the encoding injective — distinct
+// tuples (e.g. ["a\x00b"] vs ["a","b"], or ["a,b"] vs ["a","b"]) always
+// produce distinct keys.
+func sarCacheKey(user string, groups []string, extra map[string][]string, apiGroup, resource, namespace, name, verb string) string {
 	var b strings.Builder
-	b.WriteString(user)
-	b.WriteByte(0)
-	for _, g := range groups {
-		b.WriteString(g)
-		b.WriteByte(0)
-	}
-	b.WriteByte(0)
+	writeKeyField(&b, user)
+	writeKeyList(&b, groups)
 	for _, k := range slices.Sorted(maps.Keys(extra)) {
-		b.WriteString(k)
-		b.WriteByte(1)
-		b.WriteString(extra[k])
-		b.WriteByte(0)
+		writeKeyField(&b, k)
+		writeKeyList(&b, extra[k])
 	}
-	b.WriteString(apiGroup)
-	b.WriteByte(0)
-	b.WriteString(resource)
-	b.WriteByte(0)
-	b.WriteString(namespace)
-	b.WriteByte(0)
-	b.WriteString(name)
-	b.WriteByte(0)
-	b.WriteString(verb)
+	writeKeyField(&b, apiGroup)
+	writeKeyField(&b, resource)
+	writeKeyField(&b, namespace)
+	writeKeyField(&b, name)
+	writeKeyField(&b, verb)
 	return b.String()
+}
+
+// writeKeyField appends s as "<byte-length>:<bytes>".
+func writeKeyField(b *strings.Builder, s string) {
+	b.WriteString(strconv.Itoa(len(s)))
+	b.WriteByte(':')
+	b.WriteString(s)
+}
+
+// writeKeyList appends n (count) followed by each element as a length-
+// prefixed field, so the list length is part of the tuple boundary.
+func writeKeyList(b *strings.Builder, ss []string) {
+	b.WriteString(strconv.Itoa(len(ss)))
+	b.WriteByte(':')
+	for _, s := range ss {
+		writeKeyField(b, s)
+	}
 }
 
 // ttlCache is a tiny mutex-guarded, TTL-bounded, allow-only cache. Values
