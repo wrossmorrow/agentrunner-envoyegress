@@ -24,7 +24,19 @@
 #                     cert-manager in the cluster), waits for
 #                     Certificate/proctor-tls Ready, and injects the
 #                     --tls-cert/--tls-key args + Secret/proctor-tls mount
-#                     into the Deployment. Default: unset — plaintext h2c.
+#                     into the Deployment (kubelet probes move to the :8080
+#                     health port, since kubelet httpGet is plain HTTP and
+#                     would fail against the now TLS-only :8443). Default:
+#                     unset — plaintext h2c.
+#
+#                     WARNING: do NOT enable until caller-side TLS support
+#                     lands (docs/PROCTOR-AUTH.md caller stage): the in-tree
+#                     decision-point still dials the proctor with plaintext
+#                     credentials and has no --proctor-ca flag, so enabling
+#                     TLS today cuts off all in-cluster Resolve traffic
+#                     (fail-closed deny — an escalation outage, not a
+#                     security bypass). Distributing proctor-ca alone does
+#                     not fix this.
 #   TLS_DISTRIBUTION_NAMESPACES
 #                     Space-separated namespaces that receive the proctor-ca
 #                     ConfigMap (ca.crt) for callers, e.g. the runner
@@ -108,6 +120,7 @@ if [ "${TLS_ENABLED:-false}" = "true" ]; then
   # proctor-ca -> proctor-ca-issuer -> proctor-tls. Requires cert-manager in
   # the cluster; nothing here runs unless TLS_ENABLED=true, so default
   # installs stay on plaintext h2c.
+  echo "WARNING: TLS_ENABLED=true cuts off all in-cluster Resolve traffic until caller-side TLS support lands: the in-tree decision-point dials the proctor with plaintext credentials (no --proctor-ca yet, docs/PROCTOR-AUTH.md). Expect a fail-closed escalation outage, not a security bypass." >&2
   echo "==> TLS_ENABLED: applying cert-manager PKI (deploy/cert-manager.yaml)"
   kctl apply -f deploy/cert-manager.yaml
   kctl -n agentrunner-egress wait \
@@ -153,6 +166,13 @@ tls_args = (
 )
 assert text.count(args_anchor) == 1, "unexpected Deployment shape: --addr anchor missing or duplicated"
 text = text.replace(args_anchor, args_anchor + tls_args, 1)
+
+# kubelet httpGet probes are plain HTTP and fail against the now TLS-only
+# :8443; move both probes to the plain-HTTP :8080 health port
+# (docs/PROCTOR-AUTH.md §3.2 / Stage 1). Prometheus scraping in TLS mode
+# must target :8080/metrics for the same reason.
+assert text.count("              port: escalation\n") == 2, "unexpected Deployment shape: expected exactly two probes on port escalation"
+text = text.replace("              port: escalation\n", "              port: health\n")
 
 mount_anchor = (
     "            - name: kube-api-token\n"

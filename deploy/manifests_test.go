@@ -619,6 +619,78 @@ func TestCertManagerManifest(t *testing.T) {
 	}
 }
 
+// TestInstallerTLSInjection pins the TLS_ENABLED=true branch of
+// install-proctor.sh (issue #87, PR #96 review): it must inject the
+// --tls-cert/--tls-key args, the Secret/proctor-tls mount and volume, and
+// MUST move both kubelet probes off the (now TLS-only) :8443 escalation
+// port onto the plain-HTTP :8080 health port — kubelet httpGet probes are
+// plain HTTP and would fail against a TLS listener, stalling the rollout
+// (docs/PROCTOR-AUTH.md §3.2 / Stage 1). The test extracts the real
+// transform from the installer script and runs it against the reference
+// Deployment, so a drift in either file fails here rather than in a live
+// rollout.
+func TestInstallerTLSInjection(t *testing.T) {
+	script := mustRead(t, "deploy/install-proctor.sh")
+
+	// Extract the TLS-branch python heredoc that transforms the Deployment.
+	const startMarker = "python3 - deploy/proctor-deployment.yaml <<'PY'"
+	start := strings.Index(script, startMarker)
+	if start < 0 {
+		t.Fatal("install-proctor.sh must contain the TLS-branch Deployment transform (python3 - deploy/proctor-deployment.yaml <<'PY')")
+	}
+	rest := script[start+len(startMarker):]
+	// The heredoc opener line continues with `| kctl apply -f -`; skip to
+	// the start of the heredoc body.
+	bodyStart := strings.Index(rest, "\n")
+	if bodyStart < 0 {
+		t.Fatal("install-proctor.sh TLS-branch heredoc opener is unterminated")
+	}
+	rest = rest[bodyStart:]
+	end := strings.Index(rest, "\nPY\n")
+	if end < 0 {
+		t.Fatal("install-proctor.sh TLS-branch heredoc is not terminated by a PY line")
+	}
+	py := rest[:end]
+
+	python3, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available: cannot exercise the installer TLS transform")
+	}
+	cmd := exec.Command(python3, "-", "../deploy/proctor-deployment.yaml")
+	cmd.Env = append(os.Environ(), "IMAGE_TAG=sha-test1234")
+	cmd.Stdin = strings.NewReader(py)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("installer TLS transform failed: %v\n%s", err, out)
+	}
+	dep := string(out)
+
+	for _, want := range []string{
+		"- --tls-cert=/etc/proctor/tls/tls.crt",
+		"- --tls-key=/etc/proctor/tls/tls.key",
+		"- name: proctor-tls",
+		"secretName: proctor-tls",
+		"ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:sha-test1234",
+	} {
+		if !strings.Contains(dep, want) {
+			t.Errorf("TLS-injected Deployment missing %q", want)
+		}
+	}
+	// Both probes must move to the plain-HTTP :8080 health port: kubelet
+	// httpGet is plain HTTP and fails against the now TLS-only :8443.
+	if n := strings.Count(dep, "              port: health\n"); n != 2 {
+		t.Errorf("TLS-injected Deployment has %d probes on port health, want 2 (readiness + liveness must move off TLS-only :8443, docs/PROCTOR-AUTH.md §3.2)", n)
+	}
+	if strings.Contains(dep, "port: escalation") {
+		t.Error("TLS-injected Deployment must not keep either probe on port escalation (:8443 is TLS-only in this mode; plain-HTTP kubelet probes would fail and stall the rollout)")
+	}
+	// The :8443 container port declaration itself must survive (the
+	// escalation listener still serves TLS there; only probes move).
+	if !strings.Contains(dep, "containerPort: 8443") {
+		t.Error("TLS-injected Deployment must still declare the :8443 escalation containerPort")
+	}
+}
+
 func TestDecisionPointManifest(t *testing.T) {
 	dp := mustRead(t, "deploy/decision-point.yaml")
 

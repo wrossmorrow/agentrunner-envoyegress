@@ -167,6 +167,15 @@ kubectl apply -f proctor-service.yaml -f proctor-deployment.yaml
 
 ## Opt-in TLS on the escalation listener (issue #87)
 
+> **WARNING — not yet caller-ready.** Every decision-point in this repo
+> still dials the proctor with plaintext credentials (no `--proctor-ca`
+> flag exists yet; that lands in a later PROCTOR-AUTH caller stage).
+> Enabling `TLS_ENABLED=true` today therefore **cuts off all in-cluster
+> Resolve traffic** — decision points fail closed, so this is a full
+> escalation outage (not a security bypass), and distributing the
+> `proctor-ca` ConfigMap alone does not fix it. Do not enable TLS on the
+> escalation listener until the caller-side TLS stage has landed.
+
 The `:8443` escalation listener serves plaintext h2c by default. To serve
 TLS on it (design: `../docs/PROCTOR-AUTH.md` §3.1), opt in through the
 installer — `cert-manager.yaml` is never applied unless you do:
@@ -188,6 +197,11 @@ CA: either via a trust-manager `Bundle` (ships commented out in
 `cert-manager.yaml` — this repo does not assume trust-manager is installed)
 or by copying `Secret/proctor-ca`'s `ca.crt` into a `proctor-ca` ConfigMap
 in each caller namespace (what `TLS_DISTRIBUTION_NAMESPACES` automates).
+The installer also moves both kubelet probes off `:8443` onto the
+plain-HTTP `:8080` health port (`docs/PROCTOR-AUTH.md` §3.2): kubelet
+`httpGet` probes are plain HTTP and would fail against the now TLS-only
+`:8443`. Point Prometheus scrapes at `:8080/metrics` in TLS mode for the
+same reason.
 
 ## Smoke tests
 
