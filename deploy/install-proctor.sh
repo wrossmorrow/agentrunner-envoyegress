@@ -19,6 +19,18 @@
 #   API_SERVER_PORT   Cluster API server port (default: auto-discovered, else 443)
 #   KUBE_CONTEXT      kubectl context override (default: current context)
 #   ROLLOUT_TIMEOUT   kubectl rollout status timeout (default: 180s)
+#   TLS_ENABLED       "true" to opt in to TLS on the :8443 escalation listener
+#                     (issue #87): applies deploy/cert-manager.yaml (requires
+#                     cert-manager in the cluster), waits for
+#                     Certificate/proctor-tls Ready, and injects the
+#                     --tls-cert/--tls-key args + Secret/proctor-tls mount
+#                     into the Deployment. Default: unset — plaintext h2c.
+#   TLS_DISTRIBUTION_NAMESPACES
+#                     Space-separated namespaces that receive the proctor-ca
+#                     ConfigMap (ca.crt) for callers, e.g. the runner
+#                     namespaces (optional; with trust-manager installed a
+#                     Bundle can replace this — see deploy/cert-manager.yaml)
+#   TLS_READY_TIMEOUT kubectl wait timeout for Certificate/proctor-tls (default: 120s)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -91,7 +103,87 @@ PY
 
 kctl apply -f deploy/proctor-service.yaml
 
-sed -E "s|ghcr\.io/wrossmorrow/agentrunner-envoyegress-proctor:[A-Za-z0-9._-]+|ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:${IMAGE_TAG}|g" \
-  deploy/proctor-deployment.yaml | kctl apply -f -
+if [ "${TLS_ENABLED:-false}" = "true" ]; then
+  # Opt-in PKI (issue #87, docs/PROCTOR-AUTH.md §3.1): bootstrap Issuer ->
+  # proctor-ca -> proctor-ca-issuer -> proctor-tls. Requires cert-manager in
+  # the cluster; nothing here runs unless TLS_ENABLED=true, so default
+  # installs stay on plaintext h2c.
+  echo "==> TLS_ENABLED: applying cert-manager PKI (deploy/cert-manager.yaml)"
+  kctl apply -f deploy/cert-manager.yaml
+  kctl -n agentrunner-egress wait \
+    --for=jsonpath='{.status.conditions[?(@.type=="Ready")].status}'=True \
+    certificate/proctor-tls --timeout="${TLS_READY_TIMEOUT:-120s}"
+  for ns in ${TLS_DISTRIBUTION_NAMESPACES:-}; do
+    echo "==> TLS_ENABLED: distributing proctor-ca ConfigMap to namespace ${ns}"
+    ca_file="$(mktemp)"
+    trap 'rm -f "${ca_file}"' EXIT
+    kctl -n agentrunner-egress get secret proctor-ca -o jsonpath='{.data.tls\.crt}' | base64 -d > "${ca_file}"
+    kctl -n "${ns}" create configmap proctor-ca --from-file=ca.crt="${ca_file}" --dry-run=client -o yaml | kctl apply -f -
+    rm -f "${ca_file}"
+    trap - EXIT
+  done
+fi
+
+# When TLS is enabled, wire the cert paths into the Deployment as opt-in
+# args plus the Secret/proctor-tls mount (issue #87). The reference
+# manifest stays h2c (TLS flags unset) so default installs are unaffected.
+if [ "${TLS_ENABLED:-false}" = "true" ]; then
+  IMAGE_TAG="${IMAGE_TAG}" python3 - deploy/proctor-deployment.yaml <<'PY' | kctl apply -f -
+import os
+import re
+import sys
+
+tag = os.environ["IMAGE_TAG"]
+text = open(sys.argv[1], encoding="utf-8").read()
+
+# Same image-tag injection as the default (non-TLS) path below.
+text = re.sub(
+    r"ghcr\.io/wrossmorrow/agentrunner-envoyegress-proctor:[A-Za-z0-9._-]+",
+    f"ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:{tag}",
+    text,
+)
+
+# Opt-in TLS args (issue #87): --tls-cert/--tls-key reference the
+# Secret/proctor-tls mount injected below; cmd/proctor reloads the pair live
+# (GetCertificate), so cert-manager's 90-day leaf rotation needs no restarts.
+args_anchor = "            - --addr=:8443\n"
+tls_args = (
+    "            - --tls-cert=/etc/proctor/tls/tls.crt\n"
+    "            - --tls-key=/etc/proctor/tls/tls.key\n"
+)
+assert text.count(args_anchor) == 1, "unexpected Deployment shape: --addr anchor missing or duplicated"
+text = text.replace(args_anchor, args_anchor + tls_args, 1)
+
+mount_anchor = (
+    "            - name: kube-api-token\n"
+    "              mountPath: /var/run/secrets/kubernetes.io/serviceaccount\n"
+    "              readOnly: true\n"
+)
+tls_mount = (
+    "            - name: proctor-tls\n"
+    "              mountPath: /etc/proctor/tls\n"
+    "              readOnly: true\n"
+)
+assert text.count(mount_anchor) == 1, "unexpected Deployment shape: kube-api-token mount missing or duplicated"
+text = text.replace(mount_anchor, mount_anchor + tls_mount, 1)
+
+# The volumes list is the last section of the manifest; append the serving
+# secret there (fail loudly if the manifest shape moved).
+end_anchor = "                      fieldPath: metadata.namespace"
+assert text.rstrip("\n").endswith(end_anchor), "unexpected Deployment shape: expected the projected volume to end the manifest"
+if not text.endswith("\n"):
+    text += "\n"
+text += (
+    "        - name: proctor-tls\n"
+    "          secret:\n"
+    "            secretName: proctor-tls\n"
+)
+
+sys.stdout.write(text)
+PY
+else
+  sed -E "s|ghcr\.io/wrossmorrow/agentrunner-envoyegress-proctor:[A-Za-z0-9._-]+|ghcr.io/wrossmorrow/agentrunner-envoyegress-proctor:${IMAGE_TAG}|g" \
+    deploy/proctor-deployment.yaml | kctl apply -f -
+fi
 
 kctl -n agentrunner-egress rollout status deployment/agentrunner-envoyegress --timeout="${ROLLOUT_TIMEOUT:-180s}"

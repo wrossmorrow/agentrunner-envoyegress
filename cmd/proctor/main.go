@@ -21,7 +21,7 @@
 //
 // Usage:
 //
-//	proctor [serve] [--addr :8443] [--health-addr :8080] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
+//	proctor [serve] [--addr :8443] [--health-addr :8080] [--tls-cert path --tls-key path] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
 //	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
 //	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
 //	proctor watch-comments --repo <owner>/<name> [--repo ...] --namespace <ns>
@@ -39,18 +39,28 @@
 // serving GET /healthz + GET /metrics (issue #86). The :8443 copies exist so
 // image and manifest can roll out in either order; they are removed only in
 // the final transport-auth enforce issue.
+//
+// The escalation listener's TLS mode (issue #87) is opt-in: --tls-cert and
+// --tls-key (both required together) make :8443 serve TLS instead of
+// plaintext h2c, loading the pair through tls.Config.GetCertificate with
+// live reload so cert-manager's 90-day leaf rotation needs no restarts. Unset
+// (the default) keeps plaintext h2c exactly as before — no cluster is forced
+// onto TLS by this flag.
 package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -121,8 +131,13 @@ func serve(args []string, logger *slog.Logger) error {
 	reapInterval := fs.Duration("reap-interval", time.Hour, "how often to reap lapsed pending escalation CRs; 0 disables reaping")
 	resolveConcurrency := fs.Int("resolve-concurrency", intake.DefaultMaxConcurrentResolves, "max in-flight escalation Resolve calls committing CRs; over-cap calls queue and are denied without a recorded escalation when their context is done (bounds proctor-side footprint under cross-host storms)")
 	approvalWait := fs.Duration("approval-wait", intake.DefaultApprovalWait, "how long Resolve watches a committed pending escalation for the pending->approved transition before answering deny (approve-during-hold, issue #57); the allow answer is a hint the decision point re-validates locally; the wait is clamped to the caller's remaining hold deadline minus a delivery margin (issue #71); 0 disables the wait")
+	tlsCert := fs.String("tls-cert", "", "path to the TLS certificate served on the escalation listener (opt-in, issue #87); must be set together with --tls-key; the pair reloads live from disk (cert-manager 90-day leaf rotation, no restarts); unset keeps plaintext h2c exactly as before")
+	tlsKey := fs.String("tls-key", "", "path to the TLS private key served on the escalation listener (opt-in, issue #87); must be set together with --tls-cert")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if (*tlsCert == "") != (*tlsKey == "") {
+		return errors.New("--tls-cert and --tls-key must be set together (both or neither)")
 	}
 
 	cfg, err := grants.RestConfig(*kubeconfig)
@@ -150,23 +165,44 @@ func serve(args []string, logger *slog.Logger) error {
 	mux := debugMux(metrics)
 	mux.Handle("/", grpcServer) // gRPC over h2c; anything else falls through to gRPC's 404
 
-	// Decision points dial the escalation surface with insecure (h2c) gRPC,
-	// while /healthz and /metrics are plain HTTP/1.1. gRPC's ServeHTTP rides
-	// Go's standard HTTP/2 server, which a cleartext net/http listener does
-	// not enable by default; h2c.NewHandler accepts HTTP/2 prior-knowledge
-	// (gRPC) and passes HTTP/1.1 (health/metrics) through to the same mux.
-	handler := h2c.NewHandler(mux, &http2.Server{})
-
 	// Dedicated plain-HTTP health/debug listener (issue #86): GET /healthz +
 	// GET /metrics, exactly the endpoints probes and Prometheus need, with no
-	// gRPC surface on this port.
+	// gRPC surface on this port (and never TLS: it is the probe/scrape target).
 	healthLnAddr, stopHealth, err := healthz.StartWithHandler(*healthAddr, debugMux(metrics))
 	if err != nil {
 		return fmt.Errorf("bind %s: %w", *healthAddr, err)
 	}
 	defer stopHealth()
 
-	lnAddr, stop, err := healthz.StartWithHandler(*addr, handler)
+	var lnAddr net.Addr
+	var stop func()
+	if *tlsCert != "" {
+		// Opt-in TLS mode (issue #87): the escalation listener serves the
+		// same mux over TLS instead of plaintext h2c. The pair is loaded
+		// through tls.Config.GetCertificate, which re-reads the files when
+		// either changes on disk — cert-manager rotates the 90-day proctor-tls
+		// leaf without a pod restart. ALPN then negotiates h2 (gRPC) and
+		// http/1.1 (/healthz, /metrics) on the same port; the h2c wrapper is
+		// plaintext-only and stays on the unset path below.
+		loader := &reloadCertLoader{certFile: *tlsCert, keyFile: *tlsKey}
+		if err := loader.load(); err != nil {
+			return fmt.Errorf("load --tls-cert/--tls-key: %w", err)
+		}
+		tlsCfg := &tls.Config{
+			MinVersion:     tls.VersionTLS12,
+			GetCertificate: loader.getCertificate,
+		}
+		lnAddr, stop, err = healthz.StartTLS(*addr, mux, tlsCfg)
+	} else {
+		// Plaintext h2c (the default, unchanged): decision points dial the
+		// escalation surface with insecure (h2c) gRPC, while /healthz and
+		// /metrics are plain HTTP/1.1. gRPC's ServeHTTP rides Go's standard
+		// HTTP/2 server, which a cleartext net/http listener does not enable
+		// by default; h2c.NewHandler accepts HTTP/2 prior-knowledge (gRPC)
+		// and passes HTTP/1.1 (health/metrics) through to the same mux.
+		handler := h2c.NewHandler(mux, &http2.Server{})
+		lnAddr, stop, err = healthz.StartWithHandler(*addr, handler)
+	}
 	if err != nil {
 		return fmt.Errorf("bind %s: %w", *addr, err)
 	}
@@ -174,6 +210,7 @@ func serve(args []string, logger *slog.Logger) error {
 	logger.Info("proctor (central) listening",
 		"addr", lnAddr.String(),
 		"health_addr", healthLnAddr.String(),
+		"tls", *tlsCert != "",
 		"pending_ttl", *pendingTTL,
 		"reap_interval", *reapInterval)
 
@@ -191,6 +228,83 @@ func serve(args []string, logger *slog.Logger) error {
 	logger.Info("proctor (central) shutting down")
 	grpcServer.GracefulStop()
 	return nil
+}
+
+// reloadCertLoader serves the --tls-cert/--tls-key pair through
+// tls.Config.GetCertificate (issue #87), re-reading the files whenever
+// either one changes on disk (mtime or size): cert-manager rotates the
+// 90-day proctor-tls leaf via the projected secret, and kubelet swaps the
+// files under the mount without a pod restart. GetCertificate runs per TLS
+// handshake, so the stat check is the only cost between rotations; the pair
+// itself is cached until a change is seen.
+//
+// A failed re-read while a previous pair is already serving keeps serving
+// the previous pair (stale certs only fail closed as they expire — a
+// mid-rotation transient read must not drop the listener); with no pair
+// loaded yet, the error propagates and the handshake fails.
+type reloadCertLoader struct {
+	certFile string
+	keyFile  string
+
+	mu       sync.Mutex
+	cert     *tls.Certificate
+	certStat os.FileInfo
+	keyStat  os.FileInfo
+}
+
+// load reads the pair from disk and records the file stats it was read
+// from. serve() calls it once at startup so a bad path or malformed pair
+// fails the process fast instead of at the first handshake.
+func (l *reloadCertLoader) load() error {
+	cert, err := tls.LoadX509KeyPair(l.certFile, l.keyFile)
+	if err != nil {
+		return err
+	}
+	certInfo, err := os.Stat(l.certFile)
+	if err != nil {
+		return err
+	}
+	keyInfo, err := os.Stat(l.keyFile)
+	if err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cert = &cert
+	l.certStat, l.keyStat = certInfo, keyInfo
+	return nil
+}
+
+// getCertificate implements tls.Config.GetCertificate with live reload.
+func (l *reloadCertLoader) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	certInfo, certErr := os.Stat(l.certFile)
+	keyInfo, keyErr := os.Stat(l.keyFile)
+	if l.cert != nil && certErr == nil && keyErr == nil && !statChanged(l.certStat, certInfo) && !statChanged(l.keyStat, keyInfo) {
+		return l.cert, nil
+	}
+	cert, err := tls.LoadX509KeyPair(l.certFile, l.keyFile)
+	if err != nil {
+		if l.cert != nil {
+			return l.cert, nil // keep serving the previous pair (rotation in flight)
+		}
+		return nil, fmt.Errorf("load %s/%s: %w", l.certFile, l.keyFile, err)
+	}
+	l.cert = &cert
+	l.certStat, l.keyStat = certInfo, keyInfo
+	return l.cert, nil
+}
+
+// statChanged reports whether a re-stat shows a different file: mtime or
+// size moved, or there is no previous stat. kubelet's secret projection
+// swaps the file behind the mount path (new inode); a same-inode rewrite is
+// still caught by the mtime.
+func statChanged(prev, cur os.FileInfo) bool {
+	if prev == nil {
+		return true
+	}
+	return !prev.ModTime().Equal(cur.ModTime()) || prev.Size() != cur.Size()
 }
 
 // debugMux builds the plain-HTTP debug mux: GET /healthz (200 "ok") and
