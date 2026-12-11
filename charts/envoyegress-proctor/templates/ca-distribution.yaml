@@ -13,6 +13,13 @@ replace this where trust-manager is installed).
 
 This chart does NOT assume trust-manager: the commented Bundle in
 deploy/cert-manager.yaml stays out of the chart.
+
+The RBAC hook resources (SA/Role/RoleBinding) carry hook-delete-policy
+`before-hook-creation,hook-succeeded`: helm deletes them after a fully
+successful hook run (deletion happens only after *all* hooks for the event
+succeed, so the Job still sees them), so the CA-write grant has the same
+short lifetime as the job and does not stand in caller namespaces between
+runs. `before-hook-creation` recreates them on the next upgrade.
 */}}
 {{- if and .Values.pki.enabled .Values.tlsDistributionNamespaces }}
 {{- $distName := include "envoyegress-proctor.caDistName" . }}
@@ -26,7 +33,7 @@ metadata:
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 ---
 # Read the CA secret in the release namespace only (resource-name-scoped).
 apiVersion: rbac.authorization.k8s.io/v1
@@ -39,7 +46,7 @@ metadata:
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
@@ -56,7 +63,7 @@ metadata:
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -78,7 +85,7 @@ metadata:
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 rules:
   # Name-scoped: the job only ever touches ConfigMap/proctor-ca, and this
   # Role stands in each caller namespace (a runner namespace hosting
@@ -102,7 +109,7 @@ metadata:
   annotations:
     "helm.sh/hook": post-install,post-upgrade
     "helm.sh/hook-weight": "-5"
-    "helm.sh/hook-delete-policy": before-hook-creation
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

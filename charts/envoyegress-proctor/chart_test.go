@@ -552,6 +552,35 @@ func TestRenderCaDistribution(t *testing.T) {
 	if at < 0 || len(img)-at != len("@sha256:")+64 {
 		t.Errorf("hook image = %q, want repository:tag@sha256:<64 hex> (digest-pinned)", img)
 	}
+
+	// Hook RBAC lifecycle: the SA/Role/RoleBinding hook resources must carry
+	// hook-succeeded so helm deletes them after a successful run (the CA-write
+	// grant must not stand in caller namespaces between runs); before-hook-creation
+	// recreates them on the next upgrade. The Job keeps only before-hook-creation
+	// (its cleanup is ttlSecondsAfterFinished, keeping its logs readable).
+	rbacKinds := map[string]bool{"ServiceAccount": true, "Role": true, "RoleBinding": true}
+	for _, doc := range parseDocs(out) {
+		md, _ := doc["metadata"].(map[string]any)
+		if md["name"] != distName {
+			continue
+		}
+		kind, _ := doc["kind"].(string)
+		ann, _ := md["annotations"].(map[string]any)
+		policy, _ := ann["helm.sh/hook-delete-policy"].(string)
+		switch {
+		case rbacKinds[kind]:
+			if !strings.Contains(policy, "hook-succeeded") {
+				t.Errorf("%s/%s hook-delete-policy = %q, want it to include hook-succeeded (CA-write grant must not stand between hook runs)", kind, distName, policy)
+			}
+			if !strings.Contains(policy, "before-hook-creation") {
+				t.Errorf("%s/%s hook-delete-policy = %q, want it to include before-hook-creation (recreate on next upgrade)", kind, distName, policy)
+			}
+		case kind == "Job":
+			if strings.Contains(policy, "hook-succeeded") {
+				t.Errorf("Job/%s hook-delete-policy = %q, want only before-hook-creation (ttlSecondsAfterFinished owns Job cleanup)", kind, policy)
+			}
+		}
+	}
 }
 
 // TestRenderCaDistributionRequiresDigest guards the template-level digest
