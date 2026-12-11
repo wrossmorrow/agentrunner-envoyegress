@@ -149,7 +149,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: ca-dist
-          image: "{{ .Values.caDistribution.image.repository }}:{{ .Values.caDistribution.image.tag }}"
+          # Pinned by @sha256 digest: this job holds a token that can read
+          # Secret/proctor-ca (CA key material); a mutable tag would let a
+          # re-pushed upstream image execute with it. The digest is the
+          # content pin; the tag is informational only.
+          image: "{{ .Values.caDistribution.image.repository }}:{{ .Values.caDistribution.image.tag }}@{{ required "caDistribution.image.digest is required: pin the CA-distribution hook image by @sha256 digest (it holds a CA-key-read ServiceAccount token; a mutable tag is a supply-chain exposure)" .Values.caDistribution.image.digest }}"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

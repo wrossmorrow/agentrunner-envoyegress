@@ -105,11 +105,19 @@ pki:
 # loop). Only runs when tlsDistributionNamespaces is non-empty.
 caDistribution:
   # Needs kubectl + /bin/sh (the hook script waits for Secret/proctor-ca
-  # and copies it); pin both halves. Swap for an in-house kubectl image if
-  # you do not want a third-party helper image.
+  # and copies it). The job runs with a token that can read Secret/proctor-ca
+  # (CA key material) and write ConfigMap/proctor-ca in every distribution
+  # namespace, so the image is pinned BY DIGEST: the digest is the content
+  # pin, the tag is human-readable only and never trusted at pull time.
+  # Bump tag+digest together (`crane digest dtzar/helm-kubectl:<tag>`), or
+  # swap for an in-house kubectl image if you do not want a third-party
+  # helper image.
   image:
     repository: dtzar/helm-kubectl
     tag: "3.17"
+    # Multi-arch manifest-list digest; required — the template fails the
+    # render without it so a mutable-tag fallback cannot regress.
+    digest: "sha256:709f76a4b44bdbf7433f0e357e25d170a60f1230958c8da988bff1c045a06fba"
   # How many times (5s apart) the job waits for Secret/proctor-ca to exist
   # before failing (cert-manager issues it asynchronously).
   readyRetries: 60

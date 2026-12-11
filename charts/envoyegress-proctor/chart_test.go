@@ -117,6 +117,15 @@ func TestValuesDefaults(t *testing.T) {
 	if ns, ok := v["tlsDistributionNamespaces"].([]any); !ok || len(ns) != 0 {
 		t.Errorf("tlsDistributionNamespaces default = %v, want empty list", v["tlsDistributionNamespaces"])
 	}
+	// The CA-distribution hook job holds a token that can read
+	// Secret/proctor-ca (CA key material): its image must be pinned by
+	// @sha256 digest by default, never a mutable tag alone.
+	cd, _ := v["caDistribution"].(map[string]any)
+	cdImage, _ := cd["image"].(map[string]any)
+	digest, _ := cdImage["digest"].(string)
+	if !strings.HasPrefix(digest, "sha256:") || len(digest) != len("sha256:")+64 {
+		t.Errorf("caDistribution.image.digest default = %q, want a full sha256:<64 hex> pin", digest)
+	}
 }
 
 func toString(v any) string {
@@ -464,7 +473,7 @@ func TestRenderNoDuplicateLabelKeys(t *testing.T) {
 // posture: the caller-namespace Role is name-scoped to proctor-ca (except
 // create), and the Job has backoffLimit 0 regardless of readyRetries (the
 // in-container loop owns the wait budget; pod-level retries would multiply
-// it and pin helm install).
+// it and pin helm install), and the hook image is pinned by @sha256 digest.
 func TestRenderCaDistribution(t *testing.T) {
 	if !helmPresent() {
 		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
@@ -530,6 +539,37 @@ func TestRenderCaDistribution(t *testing.T) {
 	}
 	if bl := job["spec"].(map[string]any)["backoffLimit"]; bl != float64(0) {
 		t.Errorf("hook Job backoffLimit = %v, want 0 (in-container retry owns the wait budget)", bl)
+	}
+
+	// Hook image digest pin: the job container image must carry an
+	// @sha256: digest (the tag alone is a mutable upstream reference).
+	containers := job["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["containers"].([]any)
+	if len(containers) != 1 {
+		t.Fatalf("hook Job must have exactly one container, got %d", len(containers))
+	}
+	img, _ := containers[0].(map[string]any)["image"].(string)
+	at := strings.LastIndex(img, "@sha256:")
+	if at < 0 || len(img)-at != len("@sha256:")+64 {
+		t.Errorf("hook image = %q, want repository:tag@sha256:<64 hex> (digest-pinned)", img)
+	}
+}
+
+// TestRenderCaDistributionRequiresDigest guards the template-level digest
+// guard: an empty caDistribution.image.digest must fail the render rather
+// than silently fall back to a mutable tag for the CA-key-read hook job.
+func TestRenderCaDistributionRequiresDigest(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+	cmd := exec.Command("helm", "template", "test-release", chartDir, "--namespace", "agentrunner-egress",
+		"--set", "tlsDistributionNamespaces={agents}", "--set", "caDistribution.image.digest=")
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("helm template must fail when caDistribution.image.digest is empty (mutable-tag fallback)")
+	}
+	if !strings.Contains(stderr.String(), "caDistribution.image.digest") {
+		t.Errorf("render failure must name the missing digest value, got:\n%s", stderr.String())
 	}
 }
 

@@ -95,7 +95,7 @@ fail and stall the rollout (same caveat as `deploy/networkpolicy.yaml`).
 | `serviceAccount.adminName` | `egress-admin` | Admin write-path SA + deliberately cluster-scoped get/list + create/update/patch ClusterRole. Bound only to admin-credential identities — never to `proctor`/`decision-point`. `""` skips it. |
 | `serviceAccount.approver` | `true` | Unbound-by-default `<name>-approver` ClusterRole (mirrors deploy/rbac.yaml): custom `approve`/`deny` verbs the Approve/Deny RPCs check via SubjectAccessReview (docs/PROCTOR-AUTH.md §3.3). No binding ships — bind it to approver apps explicitly. |
 | `pki.enabled` | `true` | cert-manager PKI: bootstrap Issuer → `proctor-ca` CA → `Certificate/proctor-tls`. |
-| `caDistribution.image` | `dtzar/helm-kubectl:3.17` | Image for the CA-distribution hook job (needs kubectl + `/bin/sh`; swap for an in-house image if preferred). |
+| `caDistribution.image` | `dtzar/helm-kubectl:3.17` + pinned digest | Image for the CA-distribution hook job (needs kubectl + `/bin/sh`). Pinned **by @sha256 digest** (the job holds a token that can read `Secret/proctor-ca`); the digest is required — the render fails without it. Bump tag+digest together or swap for an in-house image. |
 | `caDistribution.readyRetries` | `60` | Retries (5s apart) waiting for `Secret/proctor-ca` to be issued (in-container wait budget; the hook Job itself has `backoffLimit: 0`). |
 
 ## Verifying locally
