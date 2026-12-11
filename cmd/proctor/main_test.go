@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math/big"
+	"net"
 
 	"net/http"
 	"net/http/httptest"
@@ -374,4 +375,80 @@ func TestHealthServiceOnEscalationListener(t *testing.T) {
 	if got := resp.GetStatus(); got != healthpb.HealthCheckResponse_NOT_SERVING {
 		t.Errorf("Health/Check after Shutdown = %v, want NOT_SERVING", got)
 	}
+}
+
+// TestBoundedGracefulStop verifies the PR #104 review fix: grpcGo's
+// GracefulStop blocks until every RPC drains, and a live
+// grpc.health.v1.Health/Watch stream (whose server handler keeps looping
+// after hs.Shutdown(), pushing NOT_SERVING but never closing) would hold the
+// drain open forever. boundedGracefulStop must force the stop after the
+// timeout in that case, and return immediately when nothing is in flight.
+func TestBoundedGracefulStop(t *testing.T) {
+	for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "GRPC_PROXY"} {
+		t.Setenv(k, "")
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	t.Run("idle server drains immediately", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		grpcServer := grpc.NewServer()
+		go grpcServer.Serve(lis)
+		start := time.Now()
+		boundedGracefulStop(grpcServer, 5*time.Second, logger)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Errorf("boundedGracefulStop took %v on an idle server; want immediate drain", elapsed)
+		}
+	})
+
+	t.Run("stuck Watch stream forces stop after timeout", func(t *testing.T) {
+		lis, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen: %v", err)
+		}
+		grpcServer := grpc.NewServer()
+		hs := health.NewServer()
+		hs.SetServingStatus("", healthpb.HealthCheckResponse_SERVING)
+		healthpb.RegisterHealthServer(grpcServer, hs)
+		go grpcServer.Serve(lis)
+
+		conn, err := grpc.NewClient("dns:///"+lis.Addr().String(),
+			grpc.WithTransportCredentials(insecure.NewCredentials()))
+		if err != nil {
+			t.Fatalf("grpc.NewClient: %v", err)
+		}
+		defer func() { _ = conn.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		stream, err := healthpb.NewHealthClient(conn).Watch(ctx, &healthpb.HealthCheckRequest{})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+		// Consume the initial status so the Watch handler is running
+		// server-side.
+		if _, err := stream.Recv(); err != nil {
+			t.Fatalf("Watch Recv: %v", err)
+		}
+		// Push the drain status; the Watch handler still keeps its stream open
+		// (grpc-go health Watch loops until the stream context ends), so a
+		// plain GracefulStop blocks here forever.
+		hs.Shutdown()
+
+		done := make(chan struct{})
+		start := time.Now()
+		go func() {
+			boundedGracefulStop(grpcServer, 100*time.Millisecond, logger)
+			close(done)
+		}()
+		select {
+		case <-done:
+			if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+				t.Errorf("boundedGracefulStop returned after %v; want it to wait out the timeout before forcing the stop", elapsed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("boundedGracefulStop hung; the forced Stop() did not terminate the stuck Watch stream")
+		}
+	})
 }

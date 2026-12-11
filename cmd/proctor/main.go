@@ -296,10 +296,43 @@ func serve(args []string, logger *slog.Logger) error {
 	logger.Info("proctor (central) shutting down")
 	// Drain hygiene (issue #102): mark the health service not-serving before
 	// draining in-flight RPCs so standard gRPC health clients observe the
-	// drain (mirrors the decision-point's MarkUnready() pattern).
+	// drain (mirrors the decision-point's MarkUnready() pattern). The drain
+	// itself is bounded (PR #104 review): Health/Watch streams outlive
+	// hs.Shutdown(), so a plain GracefulStop could hang SIGTERM forever.
 	hs.Shutdown()
-	grpcServer.GracefulStop()
+	boundedGracefulStop(grpcServer, drainTimeout, logger)
 	return nil
+}
+
+// drainTimeout bounds the graceful-stop wait on the escalation gRPC server.
+// It matches the longest request this server holds: the Resolve approval
+// window (intake.DefaultApprovalWait, 25s). hs.Shutdown() flips the health
+// status and notifies Watch streams, but the grpc.health.v1.Health/Watch
+// server handler loops until the stream context ends, so a watching client
+// keeps its connection open through a plain GracefulStop; without this bound
+// the proctor would hang on SIGTERM until kubelet SIGKILLs it.
+const drainTimeout = 25 * time.Second
+
+// boundedGracefulStop runs grpcServer.GracefulStop in a goroutine and forces
+// grpcServer.Stop() if the drain does not complete within timeout (review on
+// PR #104, issue #102): the health service adds a long-lived streaming RPC
+// (Health/Watch) that GracefulStop waits on forever, so the drain must fall
+// back to a forced stop instead of holding SIGTERM past the pod's
+// terminationGracePeriodSeconds. Mirrors the decision-point's bounded drain
+// (TerminationGracePeriodSeconds, then grpcServer.Stop()).
+func boundedGracefulStop(grpcServer *grpc.Server, timeout time.Duration, logger *slog.Logger) {
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		grpcServer.GracefulStop()
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(timeout):
+		logger.Warn("grpc drain timed out; forcing stop")
+		grpcServer.Stop()
+		<-stopped
+	}
 }
 
 // reloadCertLoader serves the --tls-cert/--tls-key pair through
