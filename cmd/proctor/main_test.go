@@ -377,6 +377,46 @@ func TestHealthServiceOnEscalationListener(t *testing.T) {
 	}
 }
 
+// TestDrainTimeoutFor verifies the PR #104 review fix for the hardcoded
+// 25s drain bound: the graceful-stop bound must follow the effective
+// --approval-wait (mirroring the intake.WithApprovalWait clamps) plus the
+// delivery margin, so a non-default approval hold is never force-stopped
+// mid-hold, and 0 (wait disabled) keeps a short idle bound.
+func TestDrainTimeoutFor(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		flag time.Duration
+		want time.Duration
+	}{
+		{
+			name: "default approval wait gets window plus margin",
+			flag: intake.DefaultApprovalWait,
+			want: intake.DefaultApprovalWait + drainTimeoutMargin,
+		},
+		{
+			name: "non-default approval wait is not truncated",
+			flag: 90 * time.Second,
+			want: 90*time.Second + drainTimeoutMargin,
+		},
+		{
+			name: "negative falls back to the default window (intake.WithApprovalWait clamp)",
+			flag: -time.Second,
+			want: intake.DefaultApprovalWait + drainTimeoutMargin,
+		},
+		{
+			name: "zero disables the wait and keeps the short idle bound",
+			flag: 0,
+			want: idleDrainTimeout,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := drainTimeoutFor(tc.flag); got != tc.want {
+				t.Errorf("drainTimeoutFor(%v) = %v, want %v", tc.flag, got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBoundedGracefulStop verifies the PR #104 review fix: grpcGo's
 // GracefulStop blocks until every RPC drains, and a live
 // grpc.health.v1.Health/Watch stream (whose server handler keeps looping

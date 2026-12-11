@@ -300,18 +300,48 @@ func serve(args []string, logger *slog.Logger) error {
 	// itself is bounded (PR #104 review): Health/Watch streams outlive
 	// hs.Shutdown(), so a plain GracefulStop could hang SIGTERM forever.
 	hs.Shutdown()
-	boundedGracefulStop(grpcServer, drainTimeout, logger)
+	boundedGracefulStop(grpcServer, drainTimeoutFor(*approvalWait), logger)
 	return nil
 }
 
-// drainTimeout bounds the graceful-stop wait on the escalation gRPC server.
-// It matches the longest request this server holds: the Resolve approval
-// window (intake.DefaultApprovalWait, 25s). hs.Shutdown() flips the health
-// status and notifies Watch streams, but the grpc.health.v1.Health/Watch
-// server handler loops until the stream context ends, so a watching client
-// keeps its connection open through a plain GracefulStop; without this bound
-// the proctor would hang on SIGTERM until kubelet SIGKILLs it.
-const drainTimeout = 25 * time.Second
+// drainTimeout bounds the graceful-stop wait on the escalation gRPC server
+// on top of the effective approval window. It covers a Resolve handler that
+// answers the instant its approval hold elapses, so the bound is the
+// configured approval-wait plus this small margin (issue #102 follow-up,
+// PR #104 review): a hardcoded 25s silently truncated non-default
+// --approval-wait holds (e.g. --approval-wait=90s force-stopped handlers
+// 65s into their hold).
+const drainTimeoutMargin = 5 * time.Second
+
+// idleDrainTimeout bounds the graceful drain when the approval wait is
+// disabled (--approval-wait=0): Resolve answers immediately, so the only
+// long-lived streams left are the Health/Watch ones, which
+// boundedGracefulStop force-stops rather than giving a full approval
+// window's worth of grace.
+const idleDrainTimeout = 5 * time.Second
+
+// drainTimeoutFor derives the graceful-stop bound for the escalation gRPC
+// server from the effective approval wait (PR #104 review): the longest
+// request this server holds is the Resolve approval hold, whose length is
+// operator-set via --approval-wait rather than pinned to
+// intake.DefaultApprovalWait. It mirrors the intake.WithApprovalWait clamps
+// (positive sets the window, 0 disables the wait, negative falls back to
+// intake.DefaultApprovalWait) so the drain never truncates a hold that the
+// server itself would have allowed. hs.Shutdown() flips the health status
+// and notifies Watch streams, but the grpc.health.v1.Health/Watch server
+// handler loops until the stream context ends, so a watching client keeps
+// its connection open through a plain GracefulStop; without this bound the
+// proctor would hang on SIGTERM until kubelet SIGKILLs it.
+func drainTimeoutFor(approvalWait time.Duration) time.Duration {
+	switch {
+	case approvalWait > 0:
+		return approvalWait + drainTimeoutMargin
+	case approvalWait < 0:
+		return intake.DefaultApprovalWait + drainTimeoutMargin
+	default:
+		return idleDrainTimeout
+	}
+}
 
 // boundedGracefulStop runs grpcServer.GracefulStop in a goroutine and forces
 // grpcServer.Stop() if the drain does not complete within timeout (review on
