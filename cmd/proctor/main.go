@@ -21,7 +21,8 @@
 //
 // Usage:
 //
-//	proctor [serve] [--addr :8443] [--health-addr :8080] [--tls-cert path --tls-key path] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
+//	proctor [serve] [--addr :8443] [--health-addr :8080] [--tls-cert path --tls-key path]
+//	    [--auth-mode off|optional|required] [--auth-audience <aud>] [--kubeconfig path] [--pending-ttl 24h] [--reap-interval 1h]
 //	proctor approve --escalation <namespace>/<name> --ttl <dur> --approved-by <operator>
 //	    [--host <h>]... [--admin-host <h>]... [--source <ref>] [--kubeconfig path]
 //	proctor watch-comments --repo <owner>/<name> [--repo ...] --namespace <ns>
@@ -46,6 +47,12 @@
 // live reload so cert-manager's 90-day leaf rotation needs no restarts. Unset
 // (the default) keeps plaintext h2c exactly as before — no cluster is forced
 // onto TLS by this flag.
+//
+// Caller authentication (issue #88, docs/PROCTOR-AUTH.md) is likewise
+// opt-in: --auth-mode=off|optional|required (default off) gates a TokenReview
+// unary interceptor on the gRPC surface, with --auth-audience setting the
+// projected-token audience. Both optional and required refuse to start
+// without TLS, since a bearer token must never ride a plaintext channel.
 package main
 
 import (
@@ -70,10 +77,12 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/wrossmorrow/agentrunner-envoyegress/gen/egress/v1"
+	"github.com/wrossmorrow/agentrunner-envoyegress/internal/auth"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/grants"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/healthz"
 	"github.com/wrossmorrow/agentrunner-envoyegress/internal/intake"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
 )
 
 // stringList collects repeatable flags.
@@ -133,11 +142,26 @@ func serve(args []string, logger *slog.Logger) error {
 	approvalWait := fs.Duration("approval-wait", intake.DefaultApprovalWait, "how long Resolve watches a committed pending escalation for the pending->approved transition before answering deny (approve-during-hold, issue #57); the allow answer is a hint the decision point re-validates locally; the wait is clamped to the caller's remaining hold deadline minus a delivery margin (issue #71); 0 disables the wait")
 	tlsCert := fs.String("tls-cert", "", "path to the TLS certificate served on the escalation listener (opt-in, issue #87); must be set together with --tls-key; the pair reloads live from disk (cert-manager 90-day leaf rotation, no restarts); unset keeps plaintext h2c exactly as before")
 	tlsKey := fs.String("tls-key", "", "path to the TLS private key served on the escalation listener (opt-in, issue #87); must be set together with --tls-cert")
+	authMode := fs.String("auth-mode", string(auth.ModeOff), "caller authentication on the escalation gRPC surface (issue #88, docs/PROCTOR-AUTH.md): off (default, unchanged), optional (verify the caller via TokenReview when a Bearer token is present, otherwise behave exactly as today — never grants enforcement authority), or required (reject every call without a verified Bearer identity); both optional and required demand TLS (a bearer token must never ride a plaintext listener), so set --tls-cert/--tls-key")
+	authAudience := fs.String("auth-audience", auth.DefaultAudience, "TokenReview audience callers' projected ServiceAccount tokens must carry (TokenReview spec.audiences)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if (*tlsCert == "") != (*tlsKey == "") {
 		return errors.New("--tls-cert and --tls-key must be set together (both or neither)")
+	}
+	if err := auth.ValidateMode(*authMode); err != nil {
+		return err
+	}
+	if *authMode != string(auth.ModeOff) && *tlsCert == "" {
+		// Any mode that verifies bearer tokens refuses plaintext: even
+		// optional mode would otherwise let a caller's Bearer token ride
+		// the cleartext h2c listener (a decision-point configured with a
+		// token but no TLS belief-set would leak its projected SA token).
+		// Tokenless calls on the plaintext surface remain reachable with
+		// --auth-mode=off; token verification is a TLS feature (issue #33
+		// bridge deploys optional together with --tls-cert/--tls-key).
+		return fmt.Errorf("--auth-mode=%s requires TLS: set --tls-cert and --tls-key (a bearer token must never ride a plaintext listener)", *authMode)
 	}
 
 	cfg, err := grants.RestConfig(*kubeconfig)
@@ -155,7 +179,22 @@ func serve(args []string, logger *slog.Logger) error {
 	srv := intake.NewServer(store, notifier, logger, intake.WithPendingTTL(*pendingTTL), intake.WithMaxConcurrentResolves(*resolveConcurrency), intake.WithApprovalWait(*approvalWait))
 	srv.SetMetrics(metrics)
 
-	grpcServer := grpc.NewServer()
+	// Opt-in caller authentication (issue #88): the TokenReview interceptor
+	// is installed only when --auth-mode is not off, so the default server
+	// is bit-for-bit the pre-auth server. The reviewer is the proctor's own
+	// ServiceAccount calling the Kubernetes API (tokenreviews/subjectaccessreviews
+	// create RBAC, deploy/rbac.yaml).
+	var grpcOpts []grpc.ServerOption
+	if *authMode != string(auth.ModeOff) {
+		clientset, err := kubernetes.NewForConfig(cfg)
+		if err != nil {
+			return fmt.Errorf("kubernetes clientset: %w", err)
+		}
+		authn := auth.NewAuthenticator(clientset.AuthenticationV1().TokenReviews(), *authAudience, auth.DefaultCacheTTL)
+		grpcOpts = append(grpcOpts, grpc.UnaryInterceptor(auth.UnaryServerInterceptor(authn, auth.Mode(*authMode))))
+	}
+
+	grpcServer := grpc.NewServer(grpcOpts...)
 	egressv1.RegisterEgressServiceServer(grpcServer, srv)
 
 	// Debug mux for the escalation listener: /healthz + /metrics plus the
@@ -211,6 +250,7 @@ func serve(args []string, logger *slog.Logger) error {
 		"addr", lnAddr.String(),
 		"health_addr", healthLnAddr.String(),
 		"tls", *tlsCert != "",
+		"auth_mode", *authMode,
 		"pending_ttl", *pendingTTL,
 		"reap_interval", *reapInterval)
 

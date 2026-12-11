@@ -251,3 +251,53 @@ func TestServeTLSFlagsPairing(t *testing.T) {
 		})
 	}
 }
+
+func TestServeAuthModeFlags(t *testing.T) {
+	// The --auth-mode gates (issue #88) run before any listener bind or
+	// kube config read, so they fail fast with a clear error in any
+	// environment. default (off) is never refused: an existing deployment
+	// without the flags must be untouched.
+	discard := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cases := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown mode",
+			args:    []string{"--auth-mode=bogus"},
+			wantErr: "--auth-mode must be one of off, optional, required",
+		},
+		{
+			name:    "required without TLS",
+			args:    []string{"--auth-mode=required"},
+			wantErr: "--auth-mode=required requires TLS",
+		},
+		{
+			// PR #97 review: optional must also refuse plaintext — a caller
+			// presenting a Bearer token would otherwise transmit it over the
+			// cleartext h2c listener.
+			name:    "optional without TLS",
+			args:    []string{"--auth-mode=optional"},
+			wantErr: "--auth-mode=optional requires TLS",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := serve(tc.args, discard)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("serve(%v) error = %v, want %q", tc.args, err, tc.wantErr)
+			}
+		})
+	}
+
+	// required/optional with a TLS pair pass the auth gates (they then
+	// proceed to kube config, which the forced-bad --kubeconfig makes fail —
+	// not with an auth error, and never a hang).
+	for _, mode := range []string{"required", "optional"} {
+		err := serve([]string{"--auth-mode=" + mode, "--tls-cert=/nonexistent.crt", "--tls-key=/nonexistent.key", "--kubeconfig=/nonexistent-kubeconfig"}, discard)
+		if err != nil && strings.Contains(err.Error(), "--auth-mode") {
+			t.Fatalf("%s with TLS pair must clear the auth gates, got %v", mode, err)
+		}
+	}
+}

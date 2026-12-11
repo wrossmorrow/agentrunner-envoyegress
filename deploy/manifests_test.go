@@ -28,9 +28,12 @@
 //     scan; still no watch, no delete, no pod access) and is
 //     cluster-scoped, because a grant only authorizes the namespace its
 //     object lives in and runner namespaces are unknown at manifest time —
-//     a namespaced admin Role could never serve them; nothing requests
-//     TokenReview create (caller identity comes from the pod's own
-//     ServiceAccount),
+//     a namespaced admin Role could never serve them; the only
+//     caller-auth grant is proctor-side TokenReview create for the opt-in
+//     --auth-mode interceptor (issue #88) — decision-point and admin never
+//     carry it, and nothing requests SubjectAccessReview create until the
+//     Approve/Deny RPCs that consume it land (every granted verb needs a
+//     live in-tree consumer),
 //   - the Envoy bootstrap is the explicit forward-proxy topology from
 //     issue #40 with the internal-listener SNI re-check from issue #76
 //     (HTTP_PROXY/HTTPS_PROXY + CONNECT + dynamic_forward_proxy; the outer
@@ -341,11 +344,33 @@ func TestRBACTrustDomains(t *testing.T) {
 		t.Error("admin ClusterRoleBinding must bind the egress-admin ServiceAccount in agentrunner-egress")
 	}
 
-	// No TokenReview rule anywhere: caller identity comes from the pod's own
-	// ServiceAccount; tokenreviews create returns only with the escalation
-	// identity threat model.
-	if strings.Contains(rbac, `resources: ["tokenreviews"]`) {
-		t.Error("rbac.yaml must not grant tokenreviews: nothing in code does TokenReview today")
+	// Caller-auth TokenReview (issue #88, docs/PROCTOR-AUTH.md §3.3): the
+	// opt-in --auth-mode interceptor needs tokenreviews create — on the
+	// proctor ClusterRole only. The decision-point and admin roles must
+	// never carry it (decision-point caller identity comes from the pod's
+	// own ServiceAccount).
+	wantRule := "apiGroups: [\"authentication.k8s.io\"]\n    resources: [\"tokenreviews\"]\n    verbs: [\"create\"]"
+	if !strings.Contains(proctorClusterRole, wantRule) {
+		t.Error("proctor ClusterRole must grant create on authentication.k8s.io tokenreviews for --auth-mode, create-only")
+	}
+	for _, doc := range []struct{ name, body string }{
+		{"decision-point Role", decisionPointRole},
+		{"admin ClusterRole", adminClusterRole},
+	} {
+		if strings.Contains(doc.body, "tokenreviews") {
+			t.Errorf("%s must not carry tokenreviews: auth TokenReview belongs to the proctor ClusterRole only", doc.name)
+		}
+	}
+	// SubjectAccessReview create must NOT be pre-granted: internal/auth's
+	// Authorizer/CheckVerb have no call sites yet (the Approve/Deny RPCs
+	// that consume them do not exist), and the repo's discipline is that
+	// every granted verb has a live in-tree consumer. That rule ships with
+	// the PR that wires CheckVerb (and this test with it). The match is on
+	// the rule shape so explanatory comments may still mention the resource.
+	for _, doc := range docs {
+		if strings.Contains(doc, `resources: ["subjectaccessreviews"]`) {
+			t.Error("no role may grant subjectaccessreviews until the Approve/Deny RPCs consume it (PR #97 review): every granted verb needs a live consumer")
+		}
 	}
 
 	// Admin path: get + list + create/update/patch only; no watch, no delete,
