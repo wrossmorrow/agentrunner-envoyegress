@@ -449,11 +449,19 @@ func TestProctorDeploymentHardening(t *testing.T) {
 		"containerPort: 8443",
 		"--addr=:8443",
 		"containerPort: 8080",
-		"--health-addr=:8080",
 	} {
 		if !strings.Contains(dep, want) {
 			t.Errorf("Deployment missing %q", want)
 		}
+	}
+	// The :8080 health listener must come from the --health-addr binary
+	// default, NOT an explicit flag: the image tag is mutable and pulled
+	// with IfNotPresent, so a node with the pre-#86 binary cached would
+	// exit 1 on the unknown flag, defeating the either-roll-order
+	// migration bridge. (decision-point has passed the flag since #80 and
+	// keeps its explicit expectation in TestDecisionPointManifest.)
+	if strings.Contains(dep, "- --health-addr") {
+		t.Error("proctor Deployment must rely on the --health-addr binary default: passing it explicitly breaks pre-#86 cached images (CrashLoopBackOff on old image + new manifest)")
 	}
 	if !strings.Contains(dep, "namespace: agentrunner-egress") {
 		t.Error("Deployment must run in the agentrunner-egress namespace")

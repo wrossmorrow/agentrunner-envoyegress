@@ -17,13 +17,15 @@
 #   - Ingress: TCP 8080 (health/debug: GET /healthz + GET /metrics, issue
 #     #86). Admitted from any source because kubelet probes dial the pod IP
 #     from node addresses a NetworkPolicy cannot select on, and the
-#     Prometheus scraping source is not pinned yet. OPERATOR DECISION
+#     Prometheus scraping source is not pinned yet (on most CNIs kubelet
+#     probe traffic does not in fact need an ingress rule). OPERATOR DECISION
 #     (documented here, not shipped): once the scrape path is settled, narrow
 #     this rule — either keep pod-annotation scraping (prometheus.io/scrape
 #     + prometheus.io/port: "8080" annotations on the Deployment pod template
 #     and restrict ingress to the monitoring namespace) or expose 8080 as a
 #     named Service port in deploy/proctor-service.yaml and select the
-#     scraper by label instead.
+#     scraper by label instead. TRACKED: issue #95 — do not let this
+#     any-source rule ride indefinitely.
 #   - Decision-point ingress (Envoy -> sidecar) does NOT belong here: it is
 #     emitted by the agentrunner envoyEgress render (session C) in each runner
 #     namespace, and its API egress (grant watch) gets a matching per-namespace
@@ -59,11 +61,12 @@ spec:
         - protocol: TCP
           port: 8443
     # Dedicated health/debug listener (issue #86): GET /healthz + GET /metrics.
-    # Admitted from any source: kubelet probes dial the pod IP from node
-    # addresses that cannot be selected on, and the Prometheus scrape source
+    # Admitted from any source: kubelet probe traffic does not in fact
+    # require an ingress rule on most CNIs, and the Prometheus scrape source
     # is not pinned yet. Narrow it (monitoring-namespace selector for
     # pod-annotation scraping, or a Service-port + scraper selector) once the
-    # scrape path is settled — see the operator note in the header.
+    # scrape path is settled — see the operator note in the header and
+    # tracking issue #95.
     - ports:
         - protocol: TCP
           port: 8080

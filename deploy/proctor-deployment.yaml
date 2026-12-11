@@ -20,12 +20,17 @@
 # sidecar-audience TokenReview.
 #
 # Health/debug listener (issue #86): the binary also serves GET /healthz +
-# GET /metrics on a dedicated plain-HTTP --health-addr=:8080 listener (the
-# container port below, matching cmd/decision-point). During the migration
-# bridge the :8443 listener serves the same two endpoints as well, so the
-# probes (still on :8443 here) keep working in either image/manifest roll
-# order; probes and Prometheus scraping may move to :8080 once every rollout
-# has landed (see deploy/networkpolicy.yaml).
+# GET /metrics on a dedicated plain-HTTP listener on :8080 (the container
+# port below, matching cmd/decision-point), taken from the --health-addr
+# binary default — this Deployment intentionally does NOT pass the flag:
+# the image tag below is mutable with IfNotPresent, and a node with the
+# pre-#86 binary cached would exit 1 on the unknown flag, defeating the
+# either-roll-order migration bridge (new binary defaults to :8080; old
+# binary ignores it entirely). During the migration bridge the :8443
+# listener serves the same two endpoints as well, so the probes (still on
+# :8443 here) keep working in either image/manifest roll order; probes and
+# Prometheus scraping may move to :8080 once every rollout has landed (see
+# deploy/networkpolicy.yaml).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -60,11 +65,12 @@ spec:
           # Debug listener: escalation intake gRPC (h2c) + GET /healthz +
           # GET /metrics, all on :8443 (the settled escalation port; the
           # /healthz + /metrics copies are the issue #86 migration bridge).
-          # Dedicated plain-HTTP health/debug listener on :8080 (issue #86).
-          # The binary defaults to both; stated explicitly for operators.
+          # The dedicated plain-HTTP health/debug listener on :8080
+          # (issue #86) runs on the --health-addr binary default; do NOT
+          # pass the flag here (pre-#86 cached images would reject it and
+          # CrashLoopBackOff — see the header comment).
           args:
             - --addr=:8443
-            - --health-addr=:8080
           ports:
             - name: escalation
               containerPort: 8443
