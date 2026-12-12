@@ -67,10 +67,48 @@ and the chart offers **no** plaintext or auth-off mode. Callers
 (decision-points) must dial with TLS (pinned CA) + a projected SA token with
 audience `agentrunner-egress-proctor` (`authAudience`).
 
-The :8080 health/debug listener is **not** exposed by the NetworkPolicy
-(issue #95: no any-source 8080 ingress ships). Kubelet probes are
-host-originated — ensure your CNI exempts them, or liveness/readiness will
-fail and stall the rollout (same caveat as `deploy/networkpolicy.yaml`).
+### :8080 health/debug listener and monitoring
+
+The :8080 health/debug listener is **not exposed** by the NetworkPolicy by
+**default** (issue #95: no any-source 8080 ingress ships — kubelet probes are
+host-originated; ensure your CNI exempts them, or liveness/readiness will
+fail and stall the rollout, same caveat as `deploy/networkpolicy.yaml`).
+
+If your monitoring stack needs :8080, opt in a **narrowed** rule via
+`healthIngress` (issue #124) — the default stays closed. The port is
+**hardcoded to 8080** (the Deployment's `--health-addr=:8080`; there is no
+port value), and any-source :8080 remains impossible: the render **fails**
+with zero peers and with empty/wildcard CIDRs (`""` and any /0 spelling,
+e.g. `0.0.0.0/0`, `::/0`, `0.0.0.0/00`).
+
+Enable it for a monitoring namespace:
+
+```sh
+helm upgrade --install agentrunner-egress ./charts/envoyegress-proctor \
+  --namespace agentrunner-egress \
+  --set healthIngress.enabled=true \
+  --set 'healthIngress.namespaceSelector.kubernetes\.io/metadata\.name=monitoring'
+```
+
+Selector semantics (matching the DNS-rule style): `namespaceSelector` and
+`podSelector` are **flat label maps**, wrapped in `matchLabels:` only when
+non-empty; setting **both** combines them into **one** peer (namespace *and*
+pod must match). Empty selector objects are never emitted — an empty
+selector means "match all" in Kubernetes. `podSelector` alone selects pods
+in the **release namespace only**. Each `ipBlockCidrs` entry becomes its own
+ipBlock peer (a known-CIDR out-of-cluster scraper).
+
+For pod-annotation scraping, point Prometheus at :8080 via the pod-template
+passthrough (no template change needed):
+
+```yaml
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "8080"
+```
+
+(A named :8080 port on `templates/service.yaml` for ServiceMonitor-based
+scraping is deliberately out of scope — candidate follow-up.)
 
 ## Values
 
@@ -89,6 +127,9 @@ fail and stall the rollout (same caveat as `deploy/networkpolicy.yaml`).
 | `authAudience` | `agentrunner-egress-proctor` | `--auth-audience`: TokenReview audience for caller tokens. |
 | `apiServerCidr` | `192.0.2.1/32` | **Set this** — fail-closed placeholder until edited (see prerequisites). |
 | `apiServerPort` | `443` | API server port for the egress rule. |
+| `healthIngress.enabled` | `false` | Opt-in NetworkPolicy ingress rule for the :8080 health/debug listener, narrowed to declared peers (issue #124). Default stays closed (issue #95). Port is hardcoded to 8080 — no port value. |
+| `healthIngress.namespaceSelector` / `healthIngress.podSelector` | `{}` / `{}` | Flat label maps, wrapped in `matchLabels:` only when non-empty; both set = one combined peer. `podSelector` alone = release namespace only. Never emitted empty (an empty selector would match all). |
+| `healthIngress.ipBlockCidrs` | `[]` | One ipBlock peer per CIDR (out-of-namespace scrapers). `""` and any /0 spelling (e.g. `0.0.0.0/0`, `::/0`, `0.0.0.0/00`) fail the render — any-source :8080 is impossible. |
 | `tlsDistributionNamespaces` | `[]` | Namespaces receiving `ConfigMap/proctor-ca` via a post-install hook job (mirrors `TLS_DISTRIBUTION_NAMESPACES`). |
 | `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
 | `serviceAccount.name` | `proctor` | Grant-writer SA. |

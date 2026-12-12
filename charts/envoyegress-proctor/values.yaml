@@ -60,6 +60,25 @@ authAudience: "agentrunner-egress-proctor"
 apiServerCidr: "192.0.2.1/32"
 apiServerPort: 443
 
+# Opt-in NetworkPolicy ingress for the proctor's :8080 health/debug listener
+# (/healthz + /metrics) — issue #124, default CLOSED (issue #95: no
+# legitimate in-cluster client until the scrape source is pinned). The port
+# is hardcoded to 8080 (the Deployment runs --health-addr=:8080 /
+# containerPort 8080), so there is deliberately no port value. The rendered
+# rule always requires at least one peer:
+#   - namespaceSelector / podSelector are flat label maps wrapped in
+#     matchLabels: only when non-empty; setting both combines them into ONE
+#     peer (namespace AND pod must match). An empty selector object would
+#     mean "match all", so empty selectors are never emitted.
+#   - ipBlockCidrs: one ipBlock peer per CIDR; "" and any /0 spelling
+#     (e.g. "0.0.0.0/0", "::/0", "0.0.0.0/00") fail the render (an any-source
+#     :8080 rule is refused).
+healthIngress:
+  enabled: false
+  namespaceSelector: {}
+  podSelector: {}
+  ipBlockCidrs: []
+
 # Namespaces that receive the proctor CA as ConfigMap/proctor-ca (ca.crt),
 # mirroring the installer's TLS_DISTRIBUTION_NAMESPACES: decision-point
 # callers dial the proctor with --proctor-ca pointing at that ConfigMap
