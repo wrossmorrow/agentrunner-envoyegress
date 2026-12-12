@@ -11,11 +11,15 @@
 // egress-gate wiring — plus the static allowlist-mode bootstrap live here
 // once, instead of being re-implemented per consumer.
 //
-// The package renders configuration only: Kubernetes object builders (pod,
-// NetworkPolicy, volumes) are intentionally out of scope (issue #110 part
-// 1b). Shared contract constants (socket paths, mount paths, ports,
-// audience defaults) are defined here so consumers and the 1b follow-up
-// agree on the same values.
+// The package renders the egress sidecar configuration AND the typed
+// k8s.io/api Kubernetes object builders (issue #110 part 1b, #111): the
+// decision-point + envoy native-sidecar container specs, the shared volume
+// set and mount discipline, the EGR-03 DNS lockdown, the runner proxy env,
+// and the egress NetworkPolicy rule builders consumers compose pod
+// selectors, ingress rules, and policyTypes around. Shared contract
+// constants (socket paths, mount paths, ports, audience defaults, volume
+// names) are defined here so consumers and the builders agree on the same
+// values.
 package egresswire
 
 // Topology and contract constants shared by consumers of this package.
@@ -74,6 +78,39 @@ const (
 	// (distroless nonroot, uid/gid 65532), pinned numerically for
 	// runAsNonRoot compliance.
 	DecisionPointSidecarUID = 65532
+
+	// DecisionPointServerOptionsMountPath is where the server-options
+	// ConfigMap (options.yaml) is mounted in the decision-point container;
+	// --server-options points at <path>/options.yaml and the proctor CA
+	// mount nests inside it.
+	DecisionPointServerOptionsMountPath = "/etc/envoyegress"
+	// DecisionPointKubeAPITokenMountPath is where the projected
+	// kube-api-token trio (token + ca.crt + namespace, the full client-go
+	// InClusterConfig set) is mounted in the decision-point container.
+	DecisionPointKubeAPITokenMountPath = "/var/run/secrets/kubernetes.io/serviceaccount"
+	// EnvoyConfigMountPath is where the envoy-bootstrap ConfigMap
+	// (envoy.yaml remapped to bootstrap.yaml) is mounted in the envoy
+	// container.
+	EnvoyConfigMountPath = "/etc/envoy"
+
+	// DefaultProctorCAConfigName is the default per-namespace ConfigMap
+	// name holding the pinned proctor CA bundle (key ca.crt), distributed
+	// by deploy/install-proctor.sh / deploy/cert-manager.yaml.
+	DefaultProctorCAConfigMapName = "proctor-ca"
+
+	// Volume names shared by the SidecarVolumes builder and the mount
+	// builders (invariants: the extproc dir is writable in decision-point /
+	// read-only in envoy and never in the agent container; proctor CA/token
+	// and kube-api-token only in decision-point; the gate volumes only in
+	// envoy).
+	VolumeNameServerOptions        = "server-options"
+	VolumeNameEnvoyBootstrap       = "envoy-bootstrap"
+	VolumeNameDecisionPointExtProc = "decision-point-extproc"
+	VolumeNameKubeAPIToken         = "kube-api-token"
+	VolumeNameProctorCA            = "proctor-ca"
+	VolumeNameProctorToken         = "proctor-token"
+	VolumeNameEgressGateToken      = "egress-gate-token"
+	VolumeNameEgressGateCA         = "egress-gate-ca"
 )
 
 // Egress-gate (EGR-01) contract constants: mount paths, SDS file names, and

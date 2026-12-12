@@ -35,6 +35,11 @@ type GateOptions struct {
 	// EgressGateCADir + "/" + EgressGateCAFile). Tests use the override to
 	// point validation at a real temporary bundle.
 	CAFilePath string
+	// Audience optionally overrides the projected ServiceAccount token
+	// audience for gate auth (default DefaultEgressGateAudience). Consumers
+	// project it into the egress-gate-token volume the Kubernetes builders
+	// emit when Enabled().
+	Audience string
 }
 
 // Enabled reports whether egress-gate tunneling (EGR-01) is configured.
@@ -89,6 +94,16 @@ func (g GateOptions) selectorNamespace() string {
 // arrival).
 func (g GateOptions) SNI() string {
 	return fmt.Sprintf("egress-gate.%s.svc", g.selectorNamespace())
+}
+
+// AudienceValue returns the projected ServiceAccount token audience for
+// gate auth: the configured Audience when set, otherwise
+// DefaultEgressGateAudience.
+func (g GateOptions) AudienceValue() string {
+	if ns := strings.TrimSpace(g.Audience); ns != "" {
+		return ns
+	}
+	return DefaultEgressGateAudience
 }
 
 // caFilePath returns the rendered trusted_ca filename.
