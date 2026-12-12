@@ -76,6 +76,14 @@ func TestGateOptionsSNI(t *testing.T) {
 		{"ipv6_address_falls_back", GateOptions{Address: "[fd00::1]:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
 		{"trailing_dot_ipv4_falls_back", GateOptions{Address: "10.96.5.4.:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
 		{"zone_scoped_ipv6_falls_back", GateOptions{Address: "[fe80::1%eth0]:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"zone_scoped_ipv6_falls_back", GateOptions{Address: "[fe80::1%eth0]:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"multi_trailing_dot_ipv4_falls_back", GateOptions{Address: "10.96.5.4..:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"leading_dot_host_falls_back", GateOptions{Address: ".:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"double_leading_dot_host_falls_back", GateOptions{Address: "..svc:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"leading_dash_label_falls_back", GateOptions{Address: "-gate.ns.svc:8443", CAConfigMap: "c"}, "egress-gate.ns.svc"},
+		{"leading_underscore_label_falls_back", GateOptions{Address: "_gate.ns.svc:8443", CAConfigMap: "c"}, "egress-gate.ns.svc"},
+		{"over_63_char_label_falls_back", GateOptions{Address: strings.Repeat("a", 64) + ".ns.svc:8443", CAConfigMap: "c"}, "egress-gate.ns.svc"},
+		{"valid_63_char_label_derives", GateOptions{Address: strings.Repeat("a", 63) + ".ns.svc:8443", CAConfigMap: "c"}, strings.Repeat("a", 63) + ".ns.svc"},
 		{"sni_override_wins", GateOptions{Address: "egress-gate.gate-ns.svc:9443", CAConfigMap: "c", SNIOverride: "custom-san.example.com"}, "custom-san.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,6 +92,39 @@ func TestGateOptionsSNI(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGatePodSelectorFallbacks(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		g    GateOptions
+		want string
+	}{
+		{"valid_host_derives", GateOptions{Address: "edge-proxy.gate-ns.svc:9443", CAConfigMap: "c"}, "edge-proxy"},
+		{"multi_trailing_dot_ipv4_falls_back", GateOptions{Address: "10.96.5.4..:8443", CAConfigMap: "c"}, DefaultEgressGateServiceName},
+		{"leading_dot_host_falls_back", GateOptions{Address: ".:8443", CAConfigMap: "c"}, DefaultEgressGateServiceName},
+		{"leading_underscore_label_falls_back", GateOptions{Address: "_gate.ns.svc:8443", CAConfigMap: "c"}, DefaultEgressGateServiceName},
+		{"over_63_char_label_falls_back", GateOptions{Address: strings.Repeat("b", 64) + ".ns.svc:8443", CAConfigMap: "c"}, DefaultEgressGateServiceName},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := tc.g.gatePodSelector()
+			if got := sel["app.kubernetes.io/name"]; got != tc.want {
+				t.Errorf("gatePodSelector()[app.kubernetes.io/name] = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("override_copied_verbatim", func(t *testing.T) {
+		g := GateOptions{Address: "edge-proxy.gate-ns.svc:9443", CAConfigMap: "c", GatePodSelector: map[string]string{"custom": "label"}}
+		sel := g.gatePodSelector()
+		if got := sel["custom"]; got != "label" {
+			t.Errorf("gatePodSelector()[custom] = %q, want %q", got, "label")
+		}
+		sel["custom"] = "mutated"
+		if g.GatePodSelector["custom"] != "label" {
+			t.Error("gatePodSelector did not copy the override map")
+		}
+	})
 }
 
 func TestClusterServiceNamespace(t *testing.T) {

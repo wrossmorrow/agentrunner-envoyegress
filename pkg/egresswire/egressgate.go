@@ -125,19 +125,52 @@ func (g GateOptions) SNI() string {
 // unparseable or the host is an IP address (neither case has a Service
 // name to derive: an IP host like 10.96.5.4 must not flow its first
 // dot-segment "10" into an SNI/podSelector that matches nothing). IP
-// hosts include the spellings net.ParseIP itself rejects — a trailing-dot
-// v4 literal (10.96.5.4.) and a zone-scoped v6 (fe80::1%eth0) — so the
-// host is normalized (trailing dot trimmed) before the ParseIP check, and
-// hosts containing ':' or '%' (never DNS Service-name characters) fall
-// back too. The label is the <svc> component of the cluster-service DNS
-// spellings clusterServiceNamespace/clusterServiceName parse.
+// hosts include the spellings net.ParseIP itself rejects — trailing-dot
+// v4 literals (10.96.5.4. and 10.96.5.4..) and zone-scoped v6
+// (fe80::1%eth0) — so the host is normalized (all trailing dots trimmed)
+// before the ParseIP check, and hosts containing ':' or '%' (never
+// DNS Service-name characters) fall back too. The derived label must also
+// be a valid Kubernetes label value (non-empty, <=63 chars, alphanumeric
+// start/end, interior [a-z0-9._-]); an invalid label would render a
+// podSelector matchLabels the API server rejects, so anything outside
+// those bounds falls back to DefaultEgressGateServiceName. The label is
+// the <svc> component of the cluster-service DNS spellings
+// clusterServiceNamespace/clusterServiceName parse.
 func (g GateOptions) gateServiceName() string {
 	host, _, err := g.ParseTarget()
-	host = strings.TrimSuffix(host, ".")
+	host = strings.TrimRight(host, ".")
 	if err != nil || net.ParseIP(host) != nil || strings.ContainsAny(host, ":%") {
 		return DefaultEgressGateServiceName
 	}
-	return clusterServiceName(host)
+	name := clusterServiceName(host)
+	if !validLabelValue(name) {
+		return DefaultEgressGateServiceName
+	}
+	return name
+}
+
+// validLabelValue reports whether s is a valid Kubernetes label value:
+// at most 63 characters, starting and ending alphanumeric, with only
+// [a-z0-9._-] in between (empty is invalid).
+func validLabelValue(s string) bool {
+	if s == "" || len(s) > 63 {
+		return false
+	}
+	alnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case i == 0 || i == len(s)-1:
+			if !alnum(c) {
+				return false
+			}
+		case !alnum(c) && c != '-' && c != '_' && c != '.':
+			return false
+		}
+	}
+	return true
 }
 
 // gatePodSelector returns the EgressGateRule podSelector MatchLabels:
