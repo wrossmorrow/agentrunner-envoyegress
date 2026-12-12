@@ -468,7 +468,11 @@ func connectAuthorityRegex(host string, extraPorts []int) string {
 //     pinned http:// endpoint ports;
 //   - when ONLY explicit non-80 http:// endpoint ports are declared (e.g.
 //     http://host:8080/ingest), an explicit declared port is REQUIRED so
-//     port 80 is not opened silently.
+//     port 80 is not opened silently;
+//   - when no usable port is declared at all (and no implicit :80), an
+//     unsatisfiable pattern is rendered so NO authority ever matches and
+//     the per-host 403 plain-HTTP deny route handles the request — port 80
+//     is never silently opened.
 //
 // An absolute-form request to any undeclared port — e.g. the host's
 // CONNECT-only :443 (http://host:443/) — fails this regex and falls through
@@ -498,8 +502,11 @@ func plainAuthorityRegex(host string, allowImplicit80 bool, httpPorts []int) str
 		parts = append(parts, ":"+strconv.Itoa(p))
 	}
 	if len(parts) == 0 {
-		// Defensive fallback if called with no ports: behave like implicit :80.
-		return "(?i)^" + hostPart + "(?::80)?$"
+		// No declared ports and no implicit :80: fail closed with an
+		// unsatisfiable pattern — no HTTP authority (which is never empty)
+		// matches, so the per-host 403 plain-HTTP deny route handles the
+		// request instead of silently opening the bare host / :80.
+		return "(?i)^$"
 	}
 	if has80 {
 		// Both bare-host ("host") and explicit ":80" (plus any extra pinned

@@ -112,6 +112,32 @@ func TestRenderStaticImplicit80OpensBareAndExplicit80(t *testing.T) {
 	}
 }
 
+func TestRenderStaticNoPortsPinFailsClosed(t *testing.T) {
+	// A PlainHTTP pin with no declared ports and Implicit80=false must
+	// render an unsatisfiable :authority regex so the allow route never
+	// matches: port 80 is never silently opened (fail closed, per-host 403
+	// deny route handles the request).
+	out := mustRenderStatic(t, StaticOptions{
+		Domains: []string{"sink.example.com"},
+		EndpointPins: EndpointPins{
+			PlainHTTP: map[string]PlainHTTPPortPin{"sink.example.com": {Implicit80: false}},
+		},
+	})
+	if !strings.Contains(out, `regex: '(?i)^$'`) {
+		t.Error("no-ports plain-HTTP pin must render an unsatisfiable authority regex")
+	}
+	if strings.Contains(out, `(?i)^sink\.example\.com(?::80)?$`) {
+		t.Error("no-ports plain-HTTP pin must not open bare host / :80 (fail-open regression)")
+	}
+	if !strings.Contains(out, "allow-sink.example.com-plain-http-deny") {
+		t.Error("per-host plain-HTTP deny route missing")
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("static bootstrap is not valid YAML: %v", err)
+	}
+}
+
 func TestRenderStaticGateWiring(t *testing.T) {
 	out := mustRenderStatic(t, StaticOptions{
 		Domains: []string{"github.com"},
@@ -184,7 +210,9 @@ func TestPlainAuthorityRegexVariants(t *testing.T) {
 		name         string
 		got, wantStr string
 	}{
-		{"no_ports_defensive", plainAuthorityRegex("h.example.com", false, nil), "(?i)^h\\.example\\.com(?::80)?$"},
+		{"no_ports_fail_closed", plainAuthorityRegex("h.example.com", false, nil), "(?i)^$"},
+		{"only_nonpositive_ports_fail_closed", plainAuthorityRegex("h.example.com", false, []int{0, -1}), "(?i)^$"},
+		{"implicit80_false_no_ports_never_opens_80", plainAuthorityRegex("h.example.com", false, []int{}), "(?i)^$"},
 		{"single_explicit", plainAuthorityRegex("h.example.com", false, []int{8080}), "(?i)^h\\.example\\.com:8080$"},
 		{"multi_explicit", plainAuthorityRegex("h.example.com", false, []int{8080, 9090}), "(?i)^h\\.example\\.com(?::8080|:9090)$"},
 		{"implicit80", plainAuthorityRegex("h.example.com", true, []int{8080}), "(?i)^h\\.example\\.com(?::80|:8080)?$"},
