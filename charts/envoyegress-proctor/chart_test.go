@@ -784,7 +784,9 @@ func TestRenderHealthIngress(t *testing.T) {
 	}
 	// Every /0 spelling is any-source and must fail the render guard, not
 	// just the exact "0.0.0.0/0"/"::/0" literals (all parse via netip).
-	for _, cidr := range []string{"0.0.0.0/0", "::/0", "", "::0/0", "0:0:0:0:0:0:0:0/0", "0000::/0", "::ffff:0.0.0.0/0"} {
+	// Multi-zero prefix lengths (00, 000) are accepted as /0 by the sloppy
+	// CIDR parsers (k8s.io/utils ParseCIDRSloppy/dtoi), so "/0+$" is required.
+	for _, cidr := range []string{"0.0.0.0/0", "::/0", "", "::0/0", "0:0:0:0:0:0:0:0/0", "0000::/0", "::ffff:0.0.0.0/0", "0.0.0.0/00", "::/00", "::ffff:0.0.0.0/00"} {
 		msg := mustFailRender("--set", "healthIngress.enabled=true", "--set", "healthIngress.ipBlockCidrs[0]="+cidr)
 		if !strings.Contains(msg, "wildcard") {
 			t.Errorf("ipBlockCidrs[0]=%q render failure must carry the wildcard-CIDR guard message, got:\n%s", cidr, msg)

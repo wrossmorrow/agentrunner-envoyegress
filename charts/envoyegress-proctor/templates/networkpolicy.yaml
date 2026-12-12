@@ -46,7 +46,7 @@ spec:
     {{- fail "healthIngress.enabled=true requires at least one peer: set healthIngress.namespaceSelector, healthIngress.podSelector, and/or healthIngress.ipBlockCidrs (an any-source :8080 rule is refused, issue #95/#124)" }}
     {{- end }}
     {{- range $cidrs }}
-    {{- if or (eq . "") (eq . "0.0.0.0/0") (eq . "::/0") (regexMatch "/0$" .) }}
+    {{- if or (eq . "") (eq . "0.0.0.0/0") (eq . "::/0") (regexMatch "/0+$" .) }}
     {{- fail (printf "healthIngress.ipBlockCidrs: %q is an empty or wildcard CIDR — refusing to render an any-source :8080 rule (issue #95/#124)" .) }}
     {{- end }}
     {{- end }}

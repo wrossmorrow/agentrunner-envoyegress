@@ -70,8 +70,9 @@ apiServerPort: 443
 #     matchLabels: only when non-empty; setting both combines them into ONE
 #     peer (namespace AND pod must match). An empty selector object would
 #     mean "match all", so empty selectors are never emitted.
-#   - ipBlockCidrs: one ipBlock peer per CIDR; "", "0.0.0.0/0", and "::/0"
-#     fail the render (an any-source :8080 rule is refused).
+#   - ipBlockCidrs: one ipBlock peer per CIDR; "" and any /0 spelling
+#     (e.g. "0.0.0.0/0", "::/0", "0.0.0.0/00") fail the render (an any-source
+#     :8080 rule is refused).
 healthIngress:
   enabled: false
   namespaceSelector: {}

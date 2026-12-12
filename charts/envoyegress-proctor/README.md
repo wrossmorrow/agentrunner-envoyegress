@@ -78,7 +78,8 @@ If your monitoring stack needs :8080, opt in a **narrowed** rule via
 `healthIngress` (issue #124) — the default stays closed. The port is
 **hardcoded to 8080** (the Deployment's `--health-addr=:8080`; there is no
 port value), and any-source :8080 remains impossible: the render **fails**
-with zero peers and with empty/wildcard CIDRs (`""`, `0.0.0.0/0`, `::/0`).
+with zero peers and with empty/wildcard CIDRs (`""` and any /0 spelling,
+e.g. `0.0.0.0/0`, `::/0`, `0.0.0.0/00`).
 
 Enable it for a monitoring namespace:
 
@@ -128,7 +129,7 @@ scraping is deliberately out of scope — candidate follow-up.)
 | `apiServerPort` | `443` | API server port for the egress rule. |
 | `healthIngress.enabled` | `false` | Opt-in NetworkPolicy ingress rule for the :8080 health/debug listener, narrowed to declared peers (issue #124). Default stays closed (issue #95). Port is hardcoded to 8080 — no port value. |
 | `healthIngress.namespaceSelector` / `healthIngress.podSelector` | `{}` / `{}` | Flat label maps, wrapped in `matchLabels:` only when non-empty; both set = one combined peer. `podSelector` alone = release namespace only. Never emitted empty (an empty selector would match all). |
-| `healthIngress.ipBlockCidrs` | `[]` | One ipBlock peer per CIDR (out-of-namespace scrapers). `""`, `0.0.0.0/0`, and `::/0` fail the render — any-source :8080 is impossible. |
+| `healthIngress.ipBlockCidrs` | `[]` | One ipBlock peer per CIDR (out-of-namespace scrapers). `""` and any /0 spelling (e.g. `0.0.0.0/0`, `::/0`, `0.0.0.0/00`) fail the render — any-source :8080 is impossible. |
 | `tlsDistributionNamespaces` | `[]` | Namespaces receiving `ConfigMap/proctor-ca` via a post-install hook job (mirrors `TLS_DISTRIBUTION_NAMESPACES`). |
 | `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
 | `serviceAccount.name` | `proctor` | Grant-writer SA. |
