@@ -283,6 +283,18 @@ func TestEgressGateRuleShape(t *testing.T) {
 	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
 		t.Fatalf("IP-addressed gate podSelector = %#v, want app.kubernetes.io/name: egress-gate", rule.To[0].PodSelector)
 	}
+	// Same fallback for IP spellings net.ParseIP itself rejects: a
+	// trailing-dot IPv4 literal and a zone-scoped IPv6 (neither may flow
+	// its first segment into the podSelector).
+	for _, addr := range []string{"10.96.5.4.:8443", "[fe80::1%eth0]:8443"} {
+		rule, ok := EgressGateRule(GateOptions{Address: addr, CAConfigMap: "ca"})
+		if !ok {
+			t.Fatalf("gate address %q must render a rule", addr)
+		}
+		if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
+			t.Fatalf("gate %q podSelector = %#v, want app.kubernetes.io/name: egress-gate", addr, rule.To[0].PodSelector)
+		}
+	}
 	// Invalid port: no rule.
 	if _, ok := EgressGateRule(GateOptions{Address: "egress-gate:abc", CAConfigMap: "ca"}); ok {
 		t.Fatal("invalid gate port must not render a rule")

@@ -111,8 +111,8 @@ func (g GateOptions) selectorNamespace() string {
 // cert SAN differs from the dial name. An unparseable Address (including
 // the empty address) falls back to
 // DefaultEgressGateServiceName.DefaultEgressGateNamespace; IP-addressed
-// gates (v4 or bare v6) fall back the same way, since an IP host has no
-// <svc> component to derive.
+// gates (v4, bare v6, trailing-dot v4, zone-scoped v6) fall back the same
+// way, since an IP host has no <svc> component to derive.
 func (g GateOptions) SNI() string {
 	if o := strings.TrimSpace(g.SNIOverride); o != "" {
 		return o
@@ -124,12 +124,17 @@ func (g GateOptions) SNI() string {
 // the Address host, or DefaultEgressGateServiceName when the Address is
 // unparseable or the host is an IP address (neither case has a Service
 // name to derive: an IP host like 10.96.5.4 must not flow its first
-// dot-segment "10" into an SNI/podSelector that matches nothing). The
-// label is the <svc> component of the cluster-service DNS spellings
-// clusterServiceNamespace/clusterServiceName parse.
+// dot-segment "10" into an SNI/podSelector that matches nothing). IP
+// hosts include the spellings net.ParseIP itself rejects — a trailing-dot
+// v4 literal (10.96.5.4.) and a zone-scoped v6 (fe80::1%eth0) — so the
+// host is normalized (trailing dot trimmed) before the ParseIP check, and
+// hosts containing ':' or '%' (never DNS Service-name characters) fall
+// back too. The label is the <svc> component of the cluster-service DNS
+// spellings clusterServiceNamespace/clusterServiceName parse.
 func (g GateOptions) gateServiceName() string {
 	host, _, err := g.ParseTarget()
-	if err != nil || net.ParseIP(host) != nil {
+	host = strings.TrimSuffix(host, ".")
+	if err != nil || net.ParseIP(host) != nil || strings.ContainsAny(host, ":%") {
 		return DefaultEgressGateServiceName
 	}
 	return clusterServiceName(host)
