@@ -1,7 +1,10 @@
 package egresswire
 
 import (
+	"fmt"
 	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -70,10 +73,70 @@ func TestParityDecisionPointServerOptions(t *testing.T) {
 		t.Errorf("embedded decision-point server options drifted from deploy/decision-point.yaml payload")
 		reportFirstDiff(t, got, want)
 	}
-	if !hasServerOptionsFields(got) {
+	if !hasServerOptionsFields(got, false) {
 		t.Errorf("server-options payload must spell out metrics_http_port, max_concurrent_streams, " +
 			"unready_propagation_delay_seconds, termination_grace_period_seconds and carry no extproc_port")
 	}
+}
+
+// TestParityServerOptionsTCPVariant guards the TCP-mode server-options
+// payload (issue #118): DecisionPointServerOptionsForTCP must render the
+// UDS field set plus exactly one extproc_port key at the requested port,
+// while the UDS payload stays verbatim (byte-identical to the template and
+// the deploy manifest, guarded above).
+func TestParityServerOptionsTCPVariant(t *testing.T) {
+	got, err := DecisionPointServerOptionsForTCP(ExtProcLoopbackPort)
+	if err != nil {
+		t.Fatalf("DecisionPointServerOptionsForTCP(%d): %v", ExtProcLoopbackPort, err)
+	}
+	if !hasServerOptionsFields(got, true) {
+		t.Errorf("TCP server-options payload must spell out every ServerOptions field and carry extproc_port")
+	}
+	// Exactly one extproc_port key, at the requested port.
+	wantKey := fmt.Sprintf("extproc_port: %d", ExtProcLoopbackPort)
+	count := 0
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "extproc_port") {
+			count++
+			if line != wantKey {
+				t.Errorf("extproc_port key = %q, want %q", line, wantKey)
+			}
+		}
+	}
+	if count != 1 {
+		t.Errorf("extproc_port key appears %d times, want exactly 1", count)
+	}
+	// Field parity: the TCP payload's YAML keys are exactly the UDS
+	// payload's keys plus extproc_port (comments excluded — the two
+	// payloads document different transports).
+	if gotKeys, wantKeys := yamlKeys(got), yamlKeys(DecisionPointServerOptions()); !reflect.DeepEqual(gotKeys, append([]string{"extproc_port: " + strconv.Itoa(ExtProcLoopbackPort)}, wantKeys...)) {
+		t.Errorf("TCP payload keys = %#v, want %#v", gotKeys, wantKeys)
+	}
+	// Port validation: the rendered port is parameterized, and invalid
+	// ports are refused rather than silently rendered.
+	custom, err := DecisionPointServerOptionsForTCP(9999)
+	if err != nil || !strings.Contains(custom, "extproc_port: 9999\n") {
+		t.Errorf("DecisionPointServerOptionsForTCP(9999) = %q, %v; want a payload pinning 9999", custom, err)
+	}
+	for _, bad := range []int{0, -1, 65536} {
+		if _, err := DecisionPointServerOptionsForTCP(bad); err == nil {
+			t.Errorf("DecisionPointServerOptionsForTCP(%d) must fail", bad)
+		}
+	}
+}
+
+// yamlKeys returns the non-comment YAML key lines of a payload, in order
+// (trailing newline normalized away).
+func yamlKeys(payload string) []string {
+	var out []string
+	for _, line := range strings.Split(payload, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		out = append(out, trimmed)
+	}
+	return out
 }
 
 // reportFirstDiff prints the first differing line of got vs want to speed

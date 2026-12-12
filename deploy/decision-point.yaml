@@ -151,12 +151,6 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
-        # ext_proc on the pod-private Unix domain socket (issue #78): the
-        # same path the Envoy bootstrap pipe: cluster targets. The socket
-        # dir is the decision-point-extproc emptyDir (writable here,
-        # read-only in envoy); mode stays at the binary's 0666 default so
-        # envoy (uid 101) can reach it without a pod fsGroup.
-        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
         # Mandatorily authenticated TLS to the proctor (issue #89, enforced
         # by issue #93 closing #33): the CA bundle from ConfigMap/proctor-
@@ -168,6 +162,15 @@ spec:
         # distributed into this namespace before the pod rolls.
         - --proctor-ca=/etc/envoyegress/proctor-ca/ca.crt
         - --proctor-token=/var/run/secrets/agentrunner/proctor-token/token
+        # ext_proc on the pod-private Unix domain socket (issue #78): the
+        # same path the Envoy bootstrap pipe: cluster targets. The socket
+        # dir is the decision-point-extproc emptyDir (writable here,
+        # read-only in envoy); mode stays at the binary's 0666 default so
+        # envoy (uid 101) can reach it without a pod fsGroup. Rendered LAST
+        # in the canonical arg order (issue #118): flag parsing is
+        # order-insensitive, but manifests render verbatim and consumer
+        # goldens pin this position.
+        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         # --namespace / --service-account: the {namespace, serviceAccount}
         # grant-scope identity flags — the render populates them (directly
         # or via the EGRESS_NAMESPACE / EGRESS_SERVICE_ACCOUNT downward-API
