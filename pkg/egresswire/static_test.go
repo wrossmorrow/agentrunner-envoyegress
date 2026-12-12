@@ -1,0 +1,198 @@
+package egresswire
+
+import (
+	"strings"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+func TestRenderStaticBasicShape(t *testing.T) {
+	out := mustRenderStatic(t, StaticOptions{
+		Domains:      []string{"github.com", "*.example.com"},
+		ListenerPort: 0, // default 10000
+	})
+	if !strings.Contains(out, "socket_address: { address: 127.0.0.1, port_value: 10000 }") {
+		t.Error("default loopback listener port 10000 missing")
+	}
+	if strings.Contains(out, "envoy.filters.http.ext_proc") {
+		t.Error("static bootstrap must not carry the ext_proc filter")
+	}
+	if !strings.Contains(out, "- name: allow-github.com\n") || !strings.Contains(out, "- name: allow-*.example.com\n") {
+		t.Error("per-host virtual_hosts missing")
+	}
+	// Bare host + mandatory-port CONNECT domains.
+	if !strings.Contains(out, "domains: ['github.com', 'github.com:443']") {
+		t.Error("github.com vhost domains missing bare/port-443 entries")
+	}
+	if !strings.Contains(out, `'(?i)^github\.com:443$'`) {
+		t.Error("github.com CONNECT regex missing mandatory :443 port")
+	}
+	if !strings.Contains(out, `'(?i)^(?:[A-Za-z0-9-]+\.)+example\.com:443$'`) {
+		t.Error("wildcard CONNECT regex wrong")
+	}
+	// Port-stripping options must stay absent (the header comment discusses
+	// them; the YAML keys must not be set).
+	if strings.Contains(out, "strip_matching_host_port:") || strings.Contains(out, "strip_any_host_port:") {
+		t.Error("static bootstrap must NOT set host/authority port stripping options")
+	}
+	// Ratified 403 catch-alls.
+	if !strings.Contains(out, "deny-all") || !strings.Contains(out, "EGRESS_HOST_NOT_ALLOWED") {
+		t.Error("ratified 403 deny-all catch-alls missing")
+	}
+	if n := strings.Count(out, "x-agentrunner-egress-reason"); n < 3 {
+		t.Errorf("expected per-host + deny-all 403 headers, got %d", n)
+	}
+	// EGR-11 tls-inspect listener with SNI enforcement (server_names carry
+	// the bare allowlist domains).
+	if !strings.Contains(out, "server_names: ['github.com', '*.example.com']") {
+		t.Error("tls-inspect server_names missing allowlist domains")
+	}
+	if !strings.Contains(out, "port_value: 443") || !strings.Contains(out, "sni_dynamic_forward_proxy") {
+		t.Error("tls-inspect sni_dynamic_forward_proxy hop missing")
+	}
+	// Access log without the dynamic-only egress field.
+	if !strings.Contains(out, "%REQ(:METHOD)%") {
+		t.Error("static access log missing")
+	}
+	if strings.Contains(out, "%DYNAMIC_METADATA(egress)%") {
+		t.Error("static bootstrap must NOT carry the dynamic-only egress metadata field")
+	}
+	// Must parse.
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("static bootstrap is not valid YAML: %v", err)
+	}
+}
+
+func TestRenderStaticListenerPortAndPins(t *testing.T) {
+	out := mustRenderStatic(t, StaticOptions{
+		Domains:      []string{"sink.example.com"},
+		ListenerPort: 11000,
+		EndpointPins: EndpointPins{
+			ConnectHTTPS: map[string][]int{"sink.example.com": {8443, 443}}, // 443 must not duplicate
+			PlainHTTP:    map[string]PlainHTTPPortPin{"sink.example.com": {Implicit80: false, Ports: []int{8080, 8080}}},
+		},
+	})
+	if !strings.Contains(out, "port_value: 11000 }") {
+		t.Error("custom listener port missing")
+	}
+	if !strings.Contains(out, "domains: ['sink.example.com', 'sink.example.com:443', 'sink.example.com:8443', 'sink.example.com:8080']") {
+		t.Error("pinned-port vhost domains wrong (expect 443 deduped, 8443 + 8080 added)")
+	}
+	if !strings.Contains(out, `'(?i)^sink\.example\.com(:443|:8443)$'`) {
+		t.Error("multi-port CONNECT regex wrong")
+	}
+	if !strings.Contains(out, `'(?i)^sink\.example\.com:8080$'`) {
+		t.Error("explicit-only pin must REQUIRE the declared port (no implicit :80)")
+	}
+	// EGR-11 WARNING note for the pinned non-443 HTTPS port.
+	if !strings.Contains(out, "WARNING (EGR-11)") || !strings.Contains(out, "sink.example.com:8443") {
+		t.Error("EGR-11 port-remap WARNING note missing")
+	}
+	// Plain-HTTP allow route present with the :8080-only regex, followed by
+	// the per-host deny route.
+	if !strings.Contains(out, "allow-sink.example.com-plain-http") {
+		t.Error("plain-HTTP allow route missing")
+	}
+	if !strings.Contains(out, "allow-sink.example.com-plain-http-deny") {
+		t.Error("plain-HTTP per-host deny route missing")
+	}
+}
+
+func TestRenderStaticImplicit80OpensBareAndExplicit80(t *testing.T) {
+	out := mustRenderStatic(t, StaticOptions{
+		Domains: []string{"sink.example.com"},
+		EndpointPins: EndpointPins{
+			PlainHTTP: map[string]PlainHTTPPortPin{"sink.example.com": {Implicit80: true, Ports: []int{8080}}},
+		},
+	})
+	if !strings.Contains(out, `'(?i)^sink\.example\.com(?::80|:8080)?$'`) {
+		t.Error("implicit-80 host must allow bare host, :80, and :8080")
+	}
+}
+
+func TestRenderStaticGateWiring(t *testing.T) {
+	out := mustRenderStatic(t, StaticOptions{
+		Domains: []string{"github.com"},
+		Gate:    testGateOptions(),
+	})
+	// node.id/node.cluster for GenericSecretSdsApi.
+	if !strings.HasPrefix(out, "node:\n  id: agentrunner-envoy\n  cluster: agentrunner-egress\n") {
+		t.Error("gated static bootstrap must open with node.id/node.cluster")
+	}
+	// Gate clusters.
+	if !strings.Contains(out, "- name: egress_gate\n      type: STRICT_DNS") {
+		t.Error("egress_gate cluster missing")
+	}
+	if !strings.Contains(out, "sni: 'egress-gate.egress-gate.svc'") {
+		t.Error("egress_gate cluster SNI missing")
+	}
+	if !strings.Contains(out, "filename: "+EgressGateCADir+"/"+EgressGateCAFile) {
+		t.Error("egress_gate pinned CA path missing")
+	}
+	if !strings.Contains(out, "address: 'egress-gate.egress-gate.svc'\n                      port_value: 8443") {
+		t.Error("egress_gate endpoint missing")
+	}
+	// tls-inspect retargeted to the gate hop with tunneling_config.
+	if !strings.Contains(out, "cluster: "+EgressGateHopClusterName) {
+		t.Error("gated tls-inspect must forward to egress_gate_hop_cluster")
+	}
+	if !strings.Contains(out, `hostname: "%REQUESTED_SERVER_NAME%:443"`) {
+		t.Error("gated tls-inspect tunneling_config missing")
+	}
+	if strings.Contains(out, "sni_dynamic_forward_proxy") {
+		t.Error("gated static bootstrap must not keep sni_dynamic_forward_proxy")
+	}
+	// Gate hop listener with credential_injector.
+	if !strings.Contains(out, "- name: egress_gate_hop\n") || !strings.Contains(out, "header_value_prefix: \"Bearer \"") {
+		t.Error("egress_gate_hop listener with credential_injector missing")
+	}
+	if !strings.Contains(out, "watched_directory:") {
+		t.Error("SDS watched_directory missing")
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("gated static bootstrap is not valid YAML: %v", err)
+	}
+}
+
+func TestRenderStaticGateValidationErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		gate   GateOptions
+		substr string
+	}{
+		{"no_port", GateOptions{Address: "gate.svc", CAConfigMap: "c"}, "must be host:port"},
+		{"ca_required", GateOptions{Address: "gate.svc:8443"}, "egressGateCAConfigMap is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := RenderStaticBootstrap(StaticOptions{Domains: []string{"a.com"}, Gate: tc.gate}); err == nil || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("RenderStaticBootstrap error = %v, want containing %q", err, tc.substr)
+			}
+		})
+	}
+	t.Run("bad_listener_port", func(t *testing.T) {
+		if _, err := RenderStaticBootstrap(StaticOptions{ListenerPort: 70000}); err == nil {
+			t.Fatal("expected listener-port range error")
+		}
+	})
+}
+
+func TestPlainAuthorityRegexVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		got, wantStr string
+	}{
+		{"no_ports_defensive", plainAuthorityRegex("h.example.com", false, nil), "(?i)^h\\.example\\.com(?::80)?$"},
+		{"single_explicit", plainAuthorityRegex("h.example.com", false, []int{8080}), "(?i)^h\\.example\\.com:8080$"},
+		{"multi_explicit", plainAuthorityRegex("h.example.com", false, []int{8080, 9090}), "(?i)^h\\.example\\.com(?::8080|:9090)$"},
+		{"implicit80", plainAuthorityRegex("h.example.com", true, []int{8080}), "(?i)^h\\.example\\.com(?::80|:8080)?$"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.got != tc.wantStr {
+				t.Errorf("regex = %q, want %q", tc.got, tc.wantStr)
+			}
+		})
+	}
+}

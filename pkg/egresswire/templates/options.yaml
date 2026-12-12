@@ -1,0 +1,11 @@
+# ext_proc serves on the pod-private Unix domain socket
+# (--extproc-unix-socket below, issue #78): there is no TCP listen port
+# to pin, so no extproc_port is set (the field only configures the SDK
+# TCP path, which UDS mode disables — the binary ignores it). The
+# remaining values mirror the SDK defaults; ServerOptions replaces
+# defaults wholesale, so every field must be spelled out. The metrics
+# listener binds loopback only (--metrics-bind-address default).
+metrics_http_port: 9090
+max_concurrent_streams: 1000
+unready_propagation_delay_seconds: 5
+termination_grace_period_seconds: 10
