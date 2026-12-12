@@ -782,7 +782,9 @@ func TestRenderHealthIngress(t *testing.T) {
 	if msg := mustFailRender("--set", "healthIngress.enabled=true"); !strings.Contains(msg, "at least one peer") {
 		t.Errorf("no-peers render failure must carry the zero-peers guard message, got:\n%s", msg)
 	}
-	for _, cidr := range []string{"0.0.0.0/0", "::/0", ""} {
+	// Every /0 spelling is any-source and must fail the render guard, not
+	// just the exact "0.0.0.0/0"/"::/0" literals (all parse via netip).
+	for _, cidr := range []string{"0.0.0.0/0", "::/0", "", "::0/0", "0:0:0:0:0:0:0:0/0", "0000::/0", "::ffff:0.0.0.0/0"} {
 		msg := mustFailRender("--set", "healthIngress.enabled=true", "--set", "healthIngress.ipBlockCidrs[0]="+cidr)
 		if !strings.Contains(msg, "wildcard") {
 			t.Errorf("ipBlockCidrs[0]=%q render failure must carry the wildcard-CIDR guard message, got:\n%s", cidr, msg)
