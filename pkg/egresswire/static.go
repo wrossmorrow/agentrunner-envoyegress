@@ -163,7 +163,8 @@ type StaticOptions struct {
 
 // RenderStaticBootstrap renders the allowlist-enforced static-mode Envoy
 // bootstrap for the configured options. It fails closed on invalid gate
-// options (host:port, CA required) and an out-of-range ListenerPort.
+// options (host:port, CA required), an out-of-range ListenerPort, and any
+// malformed allowlist host or endpoint-pin key (validateAllowlistHost).
 func RenderStaticBootstrap(opts StaticOptions) (string, error) {
 	listenerPort := opts.ListenerPort
 	if listenerPort == 0 {
@@ -177,7 +178,65 @@ func RenderStaticBootstrap(opts StaticOptions) (string, error) {
 			return "", err
 		}
 	}
+	for _, host := range opts.Domains {
+		if err := validateAllowlistHost(host); err != nil {
+			return "", fmt.Errorf("static envoy bootstrap: invalid Domains entry: %w", err)
+		}
+	}
+	for _, host := range sortedPinKeys(opts.EndpointPins.ConnectHTTPS) {
+		if err := validateAllowlistHost(host); err != nil {
+			return "", fmt.Errorf("static envoy bootstrap: invalid EndpointPins.ConnectHTTPS key: %w", err)
+		}
+	}
+	for _, host := range sortedPinKeys(opts.EndpointPins.PlainHTTP) {
+		if err := validateAllowlistHost(host); err != nil {
+			return "", fmt.Errorf("static envoy bootstrap: invalid EndpointPins.PlainHTTP key: %w", err)
+		}
+	}
 	return renderStaticBootstrap(opts, listenerPort), nil
+}
+
+// staticHostLabelPattern matches one DNS label: alphanumeric at both ends,
+// hyphens only inside the label.
+var staticHostLabelPattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
+
+// validateAllowlistHost validates one allowlist host entry (with optional
+// "*." wildcard prefix) before rendering. Hosts are interpolated unquoted
+// into route names (allow-<host>, allow-<host>-connect, ...) and YAML
+// comments, so an entry containing a newline, quote, port, path component,
+// or other YAML/regex-relevant character would corrupt the rendered
+// bootstrap and surface only as an envoy parse error in the generated
+// ConfigMap. Validating here fails closed at render time instead: the
+// optional "*." prefix must be followed by a hostname whose labels each
+// match [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?, with total length <= 253.
+func validateAllowlistHost(host string) error {
+	if len(host) == 0 {
+		return fmt.Errorf("host must not be empty")
+	}
+	if len(host) > 253 {
+		return fmt.Errorf("host %q exceeds 253 characters", host)
+	}
+	rest, isWildcard := strings.CutPrefix(host, "*.")
+	if isWildcard && rest == "" {
+		return fmt.Errorf("wildcard host %q has no domain after %q", host, "*.")
+	}
+	for _, label := range strings.Split(rest, ".") {
+		if !staticHostLabelPattern.MatchString(label) {
+			return fmt.Errorf("host %q has invalid label %q (labels must match [A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)", host, label)
+		}
+	}
+	return nil
+}
+
+// sortedPinKeys returns the sorted keys of a pin map (any value type), so
+// pin-key validation reports the same offending entry on every run.
+func sortedPinKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func renderStaticBootstrap(opts StaticOptions, listenerPort int) string {
@@ -321,7 +380,7 @@ static_resources:
 `)
 
 	for _, host := range domains {
-		extra := sortedSorted(opts.EndpointPins.ConnectHTTPS[host])
+		extra := sortedDedup(opts.EndpointPins.ConnectHTTPS[host])
 		regex := connectAuthorityRegex(host, extra)
 		fmt.Fprintf(&b, "                    # %s: allowlisted host.\n", host)
 		fmt.Fprintf(&b, "                    - name: allow-%s\n", host)
@@ -333,7 +392,7 @@ static_resources:
 		// through to the deny-all 403.
 		var plainPorts []int
 		if pin, ok := opts.EndpointPins.PlainHTTP[host]; ok {
-			plainPorts = sortedSorted(pin.Ports)
+			plainPorts = sortedDedup(pin.Ports)
 		}
 		fmt.Fprintf(&b, "                      domains: %s\n", yamlDomainList(vhostDomains(host, extra, plainPorts)))
 		fmt.Fprintf(&b, "                      routes:\n")
@@ -393,7 +452,7 @@ static_resources:
 			fmt.Fprintf(&b, "                              - name: \":authority\"\n")
 			fmt.Fprintf(&b, "                                string_match:\n")
 			fmt.Fprintf(&b, "                                  safe_regex:\n")
-			fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(plainAuthorityRegex(host, pin.Implicit80, sortedSorted(pin.Ports))))
+			fmt.Fprintf(&b, "                                    regex: %s\n", yamlSingleQuoted(plainAuthorityRegex(host, pin.Implicit80, sortedDedup(pin.Ports))))
 			fmt.Fprintf(&b, "                          route:\n")
 			fmt.Fprintf(&b, "                            cluster: %s\n", ClusterDynamicForwardProxy)
 		}
@@ -562,7 +621,7 @@ func vhostDomains(host string, connectExtra []int, httpExtra []int) []string {
 	for _, d := range out {
 		seen[d] = struct{}{}
 	}
-	for _, p := range sortedSorted(httpExtra) {
+	for _, p := range sortedDedup(httpExtra) {
 		d := host + ":" + strconv.Itoa(p)
 		if _, dup := seen[d]; dup {
 			continue
@@ -707,8 +766,8 @@ func connectPortRemapNoteYAML(host string, ports []int) string {
 # port.`, strings.Join(parts, ", "))
 }
 
-// sortedSorted returns the deduped, ascending slice of set (nil-safe).
-func sortedSorted(set []int) []int {
+// sortedDedup returns the deduped, ascending slice of set (nil-safe).
+func sortedDedup(set []int) []int {
 	seen := make(map[int]struct{}, len(set))
 	out := make([]int, 0, len(set))
 	for _, p := range set {
