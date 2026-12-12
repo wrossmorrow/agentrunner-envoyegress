@@ -278,6 +278,59 @@ func TestRenderStaticValidHostsRender(t *testing.T) {
 	}
 }
 
+// consumerStaticCommentWording pins the YAML comment blocks the static
+// bootstrap renders verbatim, word-for-word as the consumer pins them
+// (issue #120): the file header attribution, the access-log "GKE Autopilot
+// ships container stdout" sentence, and the tls-inspect trade-off wording.
+// The rendered bootstrap ships as ConfigMap data verbatim, so every comment
+// byte is render-visible: a silent reword here would change the consumer's
+// rendered manifests even though the YAML semantics are untouched. Any
+// deliberate rewording must be coordinated with the consumer in the same
+// change (and the testdata/golden static*.yaml files regenerated).
+func TestStaticBootstrapCommentsMatchConsumerWording(t *testing.T) {
+	wants := []struct {
+		name string
+		want string
+	}{
+		{
+			name: "file header attribution",
+			want: `# Static Envoy egress bootstrap, generated per deployment by agentrunner
+# (static egress mode; EGR-00). Unlike the vendored dynamic-mode bootstrap
+# (pkg/render/testdata/envoy-bootstrap.yaml, which delegates every host
+# decision to the decision-point ext_proc sidecar), this bootstrap
+`,
+		},
+		{
+			name: "access-log stdout sentence",
+			want: `                # envoy sidecar keeps readOnlyRootFilesystem: true); GKE
+                # Autopilot ships container stdout to Cloud Logging. The same
+                # entry is injected into the vendored dynamic-mode bootstrap at
+                # render time (see injectEnvoyAccessLog in render.go); the
+`,
+		},
+	}
+	gateOpts := testGateOptions()
+	variants := map[string]string{
+		"plain": mustRenderStatic(t, StaticOptions{Domains: []string{"github.com"}}),
+		"gate":  mustRenderStatic(t, StaticOptions{Domains: []string{"github.com"}, Gate: gateOpts}),
+	}
+	for name, out := range variants {
+		for _, w := range wants {
+			if !strings.Contains(out, w.want) {
+				t.Errorf("%s static bootstrap: %s comment wording drifted from the consumer-pinned text (issue #120)\nwant substring:\n%s", name, w.name, w.want)
+			}
+		}
+	}
+	// The tls-inspect trade-off wording is rendered only by the ungated
+	// tls-inspect listener (the gated variant hops to egress_gate_hop).
+	if !strings.Contains(variants["plain"], `    # Trade-offs (docs/SECURITY.md Pitfall #4): IP-literal HTTPS through the
+    # proxy is rejected (RFC 6066 — IP-literal ClientHellos carry no SNI);
+    # domain-based HTTPS/HTTP2/gRPC/wss:// need no TLS MITM certificates.
+`) {
+		t.Error("plain static bootstrap: tls-inspect trade-off wording drifted from the consumer-pinned text (issue #120)")
+	}
+}
+
 func TestPlainAuthorityRegexVariants(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
