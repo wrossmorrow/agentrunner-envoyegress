@@ -31,6 +31,15 @@ type InternetEgressOptions struct {
 	// above 65535 are dropped — the apiserver rejects invalid ports, which
 	// would fail the whole NetworkPolicy apply).
 	ExtraPorts []int32
+	// NoPort80 suppresses the implicit TCP 80 entry (and any 80 supplied
+	// via ExtraPorts — the opt-out must not be re-widened through the
+	// extras path), leaving 443 (plus other ExtraPorts) as the internet
+	// allowlist. This is NOT cosmetic: TCP 80
+	// to 0.0.0.0/0 is plain-HTTP egress to the entire internet, so dropping
+	// it is a real egress-posture narrowing that consumers with a settled
+	// 443-only posture opt into (or a widening to avoid when swapping render
+	// sources). Default false keeps the settled 80/443 pair.
+	NoPort80 bool
 }
 
 // InternetEgressRule renders the internet-facing egress rule: TCP 80/443
@@ -42,8 +51,17 @@ type InternetEgressOptions struct {
 // PrivateAllowCIDRs (CarveAllowedCIDRs). Deny-by-absence: Egress-only
 // NetworkPolicy semantics deny anything not allowed.
 func InternetEgressRule(opts InternetEgressOptions) networkingv1.NetworkPolicyEgressRule {
-	seen := map[int32]struct{}{80: {}, 443: {}}
-	ports := []networkingv1.NetworkPolicyPort{tcpPort(80), tcpPort(443)}
+	seen := map[int32]struct{}{443: {}}
+	var ports []networkingv1.NetworkPolicyPort
+	if opts.NoPort80 {
+		// Suppress 80 even if it reappears in ExtraPorts: the opt-out is a
+		// posture narrowing and must not be re-widened via the extras path.
+		seen[80] = struct{}{}
+	} else {
+		seen[80] = struct{}{}
+		ports = append(ports, tcpPort(80))
+	}
+	ports = append(ports, tcpPort(443))
 	for _, p := range opts.ExtraPorts {
 		if _, dup := seen[p]; dup || p <= 0 || p > 65535 {
 			continue
@@ -85,21 +103,45 @@ func InternetEgressRule(opts InternetEgressOptions) networkingv1.NetworkPolicyEg
 	}
 }
 
-// ScopedDNSRule renders the scoped DNS egress rule (EGR-02): UDP/TCP 53 to
-// cluster DNS only — kube-dns pods (kube-system namespace, k8s-app:
-// kube-dns), NodeLocal DNSCache pods (kube-system, k8s-app:
+// ScopedDNSOptions parameterizes ScopedDNSRuleWithOptions.
+type ScopedDNSOptions struct {
+	// ExtraCIDRs are additional resolver CIDRs beyond the scoped defaults
+	// (empty/whitespace entries dropped).
+	ExtraCIDRs []string
+	// NoNodeLocalDNS drops both NodeLocal DNSCache peers — the node-local-dns
+	// podSelector and the GKE NodeLocal DNSCache link-local /32
+	// (NodeLocalDNSCacheCIDR) — leaving only kube-dns plus ExtraCIDRs.
+	// Consumers without NodeLocal DNSCache would otherwise render peers that
+	// match nothing; default false keeps both peers.
+	NoNodeLocalDNS bool
+}
+
+// ScopedDNSRule renders the scoped DNS egress rule (EGR-02) with the
+// default peer set (issue #111 shape) and the caller's extra CIDRs.
+func ScopedDNSRule(extraCIDRs []string) networkingv1.NetworkPolicyEgressRule {
+	return ScopedDNSRuleWithOptions(ScopedDNSOptions{ExtraCIDRs: extraCIDRs})
+}
+
+// ScopedDNSRuleWithOptions renders the scoped DNS egress rule (EGR-02):
+// UDP/TCP 53 to cluster DNS only — kube-dns pods (kube-system namespace,
+// k8s-app: kube-dns), NodeLocal DNSCache pods (kube-system, k8s-app:
 // node-local-dns), the GKE NodeLocal DNSCache link-local address
 // (169.254.20.10/32), plus any caller-supplied extra resolver CIDRs
 // (empty/whitespace entries dropped) — so raw :53 sockets cannot use
 // external attacker-controlled nameservers as an exfiltration/C2 channel
-// that never touches Envoy.
-func ScopedDNSRule(extraCIDRs []string) networkingv1.NetworkPolicyEgressRule {
+// that never touches Envoy. NoNodeLocalDNS drops both NodeLocal DNSCache
+// peers; the default output is identical to ScopedDNSRule.
+func ScopedDNSRuleWithOptions(opts ScopedDNSOptions) networkingv1.NetworkPolicyEgressRule {
 	to := []networkingv1.NetworkPolicyPeer{
 		kubeSystemPodPeer("kube-dns"),
-		kubeSystemPodPeer("node-local-dns"),
-		{IPBlock: &networkingv1.IPBlock{CIDR: NodeLocalDNSCacheCIDR}},
 	}
-	for _, c := range extraCIDRs {
+	if !opts.NoNodeLocalDNS {
+		to = append(to,
+			kubeSystemPodPeer("node-local-dns"),
+			networkingv1.NetworkPolicyPeer{IPBlock: &networkingv1.IPBlock{CIDR: NodeLocalDNSCacheCIDR}},
+		)
+	}
+	for _, c := range opts.ExtraCIDRs {
 		if trimmed := strings.TrimSpace(c); trimmed != "" {
 			to = append(to, networkingv1.NetworkPolicyPeer{
 				IPBlock: &networkingv1.IPBlock{CIDR: trimmed},

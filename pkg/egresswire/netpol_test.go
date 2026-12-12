@@ -72,6 +72,45 @@ func TestScopedDNSRuleShape(t *testing.T) {
 	}
 }
 
+// TestScopedDNSRuleNoNodeLocalDNS pins the issue #119 opt-out: the
+// node-local-dns pod peer AND the link-local /32 both drop, kube-dns and
+// caller CIDRs survive, ports unchanged.
+func TestScopedDNSRuleNoNodeLocalDNS(t *testing.T) {
+	rule := ScopedDNSRuleWithOptions(ScopedDNSOptions{
+		ExtraCIDRs:     []string{"10.96.0.0/16"},
+		NoNodeLocalDNS: true,
+	})
+	if len(rule.Ports) != 2 ||
+		*rule.Ports[0].Protocol != corev1.ProtocolUDP || portInt(t, &rule.Ports[0]) != 53 ||
+		*rule.Ports[1].Protocol != corev1.ProtocolTCP || portInt(t, &rule.Ports[1]) != 53 {
+		t.Fatalf("ports = %#v, want UDP 53 + TCP 53 unchanged", rule.Ports)
+	}
+	if len(rule.To) != 2 {
+		t.Fatalf("peers = %#v, want kube-dns + 1 caller CIDR only", rule.To)
+	}
+	kubeDNS := rule.To[0]
+	if kubeDNS.PodSelector == nil || kubeDNS.PodSelector.MatchLabels["k8s-app"] != "kube-dns" {
+		t.Fatalf("kube-dns peer = %#v", kubeDNS)
+	}
+	if rule.To[1].IPBlock == nil || rule.To[1].IPBlock.CIDR != "10.96.0.0/16" {
+		t.Fatalf("caller CIDR peer = %#v", rule.To[1])
+	}
+	for _, peer := range rule.To {
+		if peer.PodSelector != nil && peer.PodSelector.MatchLabels["k8s-app"] == "node-local-dns" {
+			t.Fatalf("node-local-dns peer must be dropped: %#v", peer)
+		}
+		if peer.IPBlock != nil && peer.IPBlock.CIDR == NodeLocalDNSCacheCIDR {
+			t.Fatalf("link-local /32 must be dropped: %#v", peer)
+		}
+	}
+	// Default output is byte-identical to the pre-knob ScopedDNSRule.
+	legacy := ScopedDNSRule([]string{"10.96.0.0/16"})
+	defaultOpts := ScopedDNSRuleWithOptions(ScopedDNSOptions{ExtraCIDRs: []string{"10.96.0.0/16"}})
+	if !reflect.DeepEqual(defaultOpts, legacy) {
+		t.Fatalf("default ScopedDNSRuleWithOptions must equal ScopedDNSRule")
+	}
+}
+
 // TestInternetEgressRuleDefault pins the default internet rule: TCP 80/443
 // to 0.0.0.0/0 with the metadata blocklist AND the strict private block
 // excepted (default-on), no duplicates.
@@ -154,6 +193,45 @@ func TestInternetEgressRuleExtraPorts(t *testing.T) {
 	}
 	if portInt(t, &rule.Ports[3]) != 65535 {
 		t.Fatalf("ports[3] = %#v, want 65535 (boundary must be kept)", rule.Ports[3])
+	}
+}
+
+// TestInternetEgressRuleNoPort80 pins the issue #119 opt-out: TCP 80 is
+// suppressed while 443 and valid ExtraPorts survive, invalid extras keep
+// being dropped, and the except list is untouched.
+func TestInternetEgressRuleNoPort80(t *testing.T) {
+	rule := InternetEgressRule(InternetEgressOptions{
+		NoPort80:   true,
+		ExtraPorts: []int32{443, 8443, 0, -1, 65536, 80},
+	})
+	if len(rule.Ports) != 2 {
+		t.Fatalf("ports = %#v, want TCP 443 + 8443 only (80 and invalid entries dropped)", rule.Ports)
+	}
+	for _, p := range rule.Ports {
+		if *p.Protocol != corev1.ProtocolTCP {
+			t.Fatalf("port entry = %#v, want TCP", p)
+		}
+		if port := portInt(t, &p); port == 80 {
+			t.Fatalf("port 80 must be suppressed: %#v", rule.Ports)
+		}
+	}
+	if portInt(t, &rule.Ports[0]) != 443 || portInt(t, &rule.Ports[1]) != 8443 {
+		t.Fatalf("ports = %#v, want 443 then 8443", rule.Ports)
+	}
+	// Except list unaffected by the port opt-out (metadata list + strict
+	// private block, 169.254.169.254/32 deduped across both lists).
+	want := MetadataBlockCIDRs()
+	seen := map[string]bool{}
+	for _, c := range want {
+		seen[c] = true
+	}
+	for _, c := range StrictPrivateBlockCIDRs() {
+		if !seen[c] {
+			want = append(want, c)
+		}
+	}
+	if !reflect.DeepEqual(rule.To[0].IPBlock.Except, want) {
+		t.Fatalf("except = %#v, want metadata + strict lists", rule.To[0].IPBlock.Except)
 	}
 }
 
