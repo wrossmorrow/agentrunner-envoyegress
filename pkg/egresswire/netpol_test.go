@@ -277,6 +277,12 @@ func TestEgressGateRuleShape(t *testing.T) {
 	if !ok || rule.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "my-gate" {
 		t.Fatalf("configured namespace rule = %#v ok=%v", rule, ok)
 	}
+	// An IP-addressed gate has no <svc> component: the derived podSelector
+	// falls back to the default Service name, not the first '.'-label of the
+	// IP ("10"), which would match no pods.
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
+		t.Fatalf("IP-addressed gate podSelector = %#v, want app.kubernetes.io/name: egress-gate", rule.To[0].PodSelector)
+	}
 	// Invalid port: no rule.
 	if _, ok := EgressGateRule(GateOptions{Address: "egress-gate:abc", CAConfigMap: "ca"}); ok {
 		t.Fatal("invalid gate port must not render a rule")

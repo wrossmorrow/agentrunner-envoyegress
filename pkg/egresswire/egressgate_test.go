@@ -72,6 +72,8 @@ func TestGateOptionsSNI(t *testing.T) {
 		{"trailing_dot_fqdn", GateOptions{Address: "edge-proxy.gate-ns.svc.cluster.local.:9443", CAConfigMap: "c"}, "edge-proxy.gate-ns.svc"},
 		{"unparseable_address_falls_back", GateOptions{Address: "egress-gate.egress-gate.svc", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
 		{"empty_address_falls_back", GateOptions{CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"ipv4_address_falls_back", GateOptions{Address: "10.96.5.4:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
+		{"ipv6_address_falls_back", GateOptions{Address: "[fd00::1]:8443", CAConfigMap: "c"}, "egress-gate.egress-gate.svc"},
 		{"sni_override_wins", GateOptions{Address: "egress-gate.gate-ns.svc:9443", CAConfigMap: "c", SNIOverride: "custom-san.example.com"}, "custom-san.example.com"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
