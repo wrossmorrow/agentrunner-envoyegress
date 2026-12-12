@@ -250,10 +250,10 @@ func renderStaticBootstrap(opts StaticOptions, listenerPort int) string {
 		// bootstrap.
 		b.WriteString("node:\n  id: agentrunner-envoy\n  cluster: agentrunner-egress\n")
 	}
-	b.WriteString(`# Static Envoy egress bootstrap, generated per deployment by the consumer
-# render (static egress mode; EGR-00) from the canonical templates in
-# pkg/egresswire. Unlike the dynamic-mode bootstrap (which delegates every
-# host decision to the decision-point ext_proc sidecar), this bootstrap
+	b.WriteString(`# Static Envoy egress bootstrap, generated per deployment by agentrunner
+# (static egress mode; EGR-00). Unlike the vendored dynamic-mode bootstrap
+# (pkg/render/testdata/envoy-bootstrap.yaml, which delegates every host
+# decision to the decision-point ext_proc sidecar), this bootstrap
 # enforces the merged allowlist in its own route_config: one virtual_host
 # per allowlisted/endpoint host, plus a catch-all "*" virtual host returning
 # the 403 EGRESS_HOST_NOT_ALLOWED direct_response for everything else. No
@@ -324,12 +324,14 @@ static_resources:
                 # flags, byte counts, duration, upstream host). Stdout is the
                 # deliberate sink: zero extra clusters, zero container ports,
                 # zero NetworkPolicy rules, and no writable filesystem (the
-                # envoy sidecar keeps readOnlyRootFilesystem: true). The same
-                # entry is injected into the dynamic-mode bootstrap at render
-                # time; the dynamic-mode copy additionally carries an "egress"
-                # field with the decision-point's caller-identity dynamic
-                # metadata — the decision-point never runs in static mode, so
-                # this bootstrap omits it.
+                # envoy sidecar keeps readOnlyRootFilesystem: true); GKE
+                # Autopilot ships container stdout to Cloud Logging. The same
+                # entry is injected into the vendored dynamic-mode bootstrap at
+                # render time (see injectEnvoyAccessLog in render.go); the
+                # dynamic-mode copy additionally carries an "egress" field with
+                # the decision-point's caller-identity dynamic metadata — the
+                # decision-point never runs in static mode, so this bootstrap
+                # omits it.
                 access_log:
                   - name: envoy.access_loggers.stdout
                     typed_config:
@@ -706,9 +708,9 @@ func buildStaticTLSInspectListenerYAML(domains []string, egressGate bool) string
     # stays at the outer HttpConnectionManager). Matching tunnels are
     # forwarded on port 443 of the SNI host through the same
     # dynamic_forward_proxy_cluster + egress-dns-cache as plain-HTTP egress.
-    # Trade-offs: IP-literal HTTPS through the proxy is rejected (RFC 6066 —
-    # IP-literal ClientHellos carry no SNI); domain-based HTTPS/HTTP2/gRPC/
-    # wss:// need no TLS MITM certificates.
+    # Trade-offs (docs/SECURITY.md Pitfall #4): IP-literal HTTPS through the
+    # proxy is rejected (RFC 6066 — IP-literal ClientHellos carry no SNI);
+    # domain-based HTTPS/HTTP2/gRPC/wss:// need no TLS MITM certificates.
     - name: %s
       internal_listener: {}
       listener_filters:
