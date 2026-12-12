@@ -68,32 +68,34 @@ func TestRenderedBootstrapEnvoyValidate(t *testing.T) {
 	} {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			validate(t, tc.yaml)
+			validate(t, work, tc.yaml)
 		})
 	}
 }
 
 // envoyValidator runs `--mode validate` against a rendered config written
-// under a temporary directory (extraMounts paths must live under it).
-type envoyValidator func(t *testing.T, configYAML string)
+// under workDir. Every path the config references (trusted_ca, SDS
+// documents, tokens) must also live under workDir: the Docker fallback
+// mounts only workDir into the envoy container, so a referenced path
+// outside it does not exist inside the container and validation fails
+// with "Invalid path".
+type envoyValidator func(t *testing.T, workDir, configYAML string)
 
 func findEnvoyValidator(t *testing.T) envoyValidator {
 	t.Helper()
-	if bin := strings.TrimSpace(os.Getenv("ENVOY_BIN")); bin != "" {
-		return func(t *testing.T, configYAML string) {
+	binValidator := func(bin string) envoyValidator {
+		return func(t *testing.T, workDir, configYAML string) {
 			t.Helper()
-			cfgPath := writeConfig(t, configYAML)
+			cfgPath := writeConfigIn(t, workDir, configYAML)
 			cmd := exec.Command(bin, "--mode", "validate", "-c", cfgPath)
 			run(t, cmd)
 		}
 	}
+	if bin := strings.TrimSpace(os.Getenv("ENVOY_BIN")); bin != "" {
+		return binValidator(bin)
+	}
 	if bin, err := exec.LookPath("envoy"); err == nil {
-		return func(t *testing.T, configYAML string) {
-			t.Helper()
-			cfgPath := writeConfig(t, configYAML)
-			cmd := exec.Command(bin, "--mode", "validate", "-c", cfgPath)
-			run(t, cmd)
-		}
+		return binValidator(bin)
 	}
 	if docker, err := exec.LookPath("docker"); err == nil {
 		if err := exec.Command(docker, "info").Run(); err == nil {
@@ -101,13 +103,15 @@ func findEnvoyValidator(t *testing.T) envoyValidator {
 			if image == "" {
 				image = "envoyproxy/envoy:v1.40-latest"
 			}
-			return func(t *testing.T, configYAML string) {
+			return func(t *testing.T, workDir, configYAML string) {
 				t.Helper()
-				dir, cfgPath := writeConfigDir(t, configYAML)
-				// Mount the whole temp dir at its own path so the rendered
-				// gate trusted_ca path (inside the dir) resolves too.
+				cfgPath := writeConfigIn(t, workDir, configYAML)
+				// Mount the single shared tree that holds every rendered
+				// config plus all referenced local paths (trusted_ca, SDS
+				// document, token file) at its own path inside the
+				// container, so all of them resolve.
 				cmd := exec.Command(docker, "run", "--rm",
-					"-v", dir+":"+dir+":ro",
+					"-v", workDir+":"+workDir+":ro",
 					image, "--mode", "validate", "-c", cfgPath)
 				run(t, cmd)
 			}
@@ -151,27 +155,19 @@ func retargetGateSDSPaths(t *testing.T, configYAML, tokenDir string) string {
 	return strings.ReplaceAll(configYAML, EgressGateTokenDir, tokenDir)
 }
 
-func writeConfig(t *testing.T, configYAML string) string {
+// writeConfigIn writes the rendered config into the shared validation
+// tree at workDir/envoy.yaml (subtests run sequentially, so one file per
+// variant suffices) and returns its path. The file is 0644: the Docker
+// fallback mounts the tree into the envoy container, whose user may not
+// map to the host uid that owns the tree, so it must be world-readable
+// (same posture as the proven `just validate-envoy` CI recipe).
+func writeConfigIn(t *testing.T, workDir, configYAML string) string {
 	t.Helper()
-	_, cfgPath := writeConfigDir(t, configYAML)
-	return cfgPath
-}
-
-func writeConfigDir(t *testing.T, configYAML string) (dir, cfgPath string) {
-	t.Helper()
-	dir = t.TempDir()
-	cfgPath = filepath.Join(dir, "envoy.yaml")
-	// 0644 + world-traversable dir: the Docker fallback mounts this dir
-	// into the envoy container, and the container user may not map to the
-	// host uid that owns the temp dir. Keep the mounted tree readable by
-	// anyone, mirroring the proven `just validate-envoy` CI recipe.
+	cfgPath := filepath.Join(workDir, "envoy.yaml")
 	if err := os.WriteFile(cfgPath, []byte(configYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return dir, cfgPath
+	return cfgPath
 }
 
 func run(t *testing.T, cmd *exec.Cmd) {
