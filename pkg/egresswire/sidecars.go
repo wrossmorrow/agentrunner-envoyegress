@@ -34,6 +34,12 @@ type SidecarOptions struct {
 	AllowHosts []string
 	// ProctorAddress is the central proctor host:port rendered into
 	// --proctor-address (required for the mandatory-authenticated dial).
+	// WARNING: an empty value renders "--proctor-address=", which
+	// cmd/decision-point interprets as "escalation hold disabled" — the
+	// pod then fail-closes with plain 403 denials and no escalation,
+	// signaled only by a startup Warn log. Consumers must supply a
+	// non-empty address for escalation-capable pods; this builder
+	// deliberately does not guess or validate it.
 	ProctorAddress string
 
 	// ExtProcTCP opts into the explicit loopback-TCP ext_proc variant

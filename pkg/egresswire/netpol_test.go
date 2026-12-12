@@ -143,14 +143,17 @@ func TestInternetEgressRuleCarve(t *testing.T) {
 }
 
 // TestInternetEgressRuleExtraPorts pins extra TCP ports (dedup, drop
-// non-positive).
+// non-positive and >65535 ports that the apiserver would reject).
 func TestInternetEgressRuleExtraPorts(t *testing.T) {
-	rule := InternetEgressRule(InternetEgressOptions{ExtraPorts: []int32{443, 8443, 0}})
-	if len(rule.Ports) != 3 {
-		t.Fatalf("ports = %#v, want 80/443/8443", rule.Ports)
+	rule := InternetEgressRule(InternetEgressOptions{ExtraPorts: []int32{443, 8443, 0, -1, 65536, 65535}})
+	if len(rule.Ports) != 4 {
+		t.Fatalf("ports = %#v, want 80/443/8443/65535", rule.Ports)
 	}
 	if portInt(t, &rule.Ports[2]) != 8443 {
 		t.Fatalf("ports[2] = %#v, want 8443", rule.Ports[2])
+	}
+	if portInt(t, &rule.Ports[3]) != 65535 {
+		t.Fatalf("ports[3] = %#v, want 65535 (boundary must be kept)", rule.Ports[3])
 	}
 }
 

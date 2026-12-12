@@ -27,7 +27,9 @@ type InternetEgressOptions struct {
 	// blocked even under an over-broad allow.
 	PrivateAllowCIDRs []string
 	// ExtraPorts are additional TCP ports beyond the settled 80/443
-	// (consumer endpoint ports; duplicates are dropped).
+	// (consumer endpoint ports; duplicates, non-positive ports, and ports
+	// above 65535 are dropped — the apiserver rejects invalid ports, which
+	// would fail the whole NetworkPolicy apply).
 	ExtraPorts []int32
 }
 
@@ -43,7 +45,7 @@ func InternetEgressRule(opts InternetEgressOptions) networkingv1.NetworkPolicyEg
 	seen := map[int32]struct{}{80: {}, 443: {}}
 	ports := []networkingv1.NetworkPolicyPort{tcpPort(80), tcpPort(443)}
 	for _, p := range opts.ExtraPorts {
-		if _, dup := seen[p]; dup || p <= 0 {
+		if _, dup := seen[p]; dup || p <= 0 || p > 65535 {
 			continue
 		}
 		seen[p] = struct{}{}
