@@ -528,6 +528,41 @@ Coupling to this repo is by address/config only; agentrunner never reads
 EgressGrant itself. `deploy/decision-point.yaml` is the greppable
 reference statement of this pod shape.
 
+### `pkg/egresswire` — shared render source (issue #110)
+
+Consumer repos (github-agent-runner, interactive-coding-kubernetes)
+previously vendored and hand-mutated copies of the bootstrap above, and
+the copies drifted. `pkg/egresswire` is now the single render source for
+the payloads and mutations the consumer render contract needs:
+
+- the **dynamic-mode bootstrap** (this section's template, embedded and
+  byte-parity drift-tested against the `deploy/envoy/proctor-bootstrap.yaml`
+  payload) with render-time mutations: stdout JSON access-log injection
+  (with the `%DYNAMIC_METADATA(egress)%` caller-identity field), the
+  loopback-TCP ext_proc opt-out swap, and the EGR-01 egress-gate wiring
+  (`sni_ext_proc` retarget to `egress_gate_hop_cluster`, the
+  `egress_gate`/`egress_gate_hop_cluster` clusters, the
+  `credential_injector` hop listener, filesystem SDS + `watched_directory`
+  rotation, and the `node.id`/`node.cluster` fields
+  `GenericSecretSdsApi` requires);
+- the **static allowlist-mode bootstrap** (per-host port-scoped
+  `:authority` routes, the EGR-11 `tls-inspect` SNI-enforcement hop, the
+  ratified 403 `EGRESS_HOST_NOT_ALLOWED` catch-alls, endpoint-port pins
+  and their EGR-11 WARNING note), parameterized by an explicit options
+  struct;
+- the **decision-point server-options payload** (`options.yaml`, no
+  `extproc_port`, all SDK `ServerOptions` fields spelled out),
+  byte-parity drift-tested against the `deploy/decision-point.yaml`
+  payload; and
+- table-driven `envoy --mode validate` tests over every rendered variant
+  (`ENVOY_BIN`/PATH/Docker discovery, skipping with a notice when none is
+  available), plus golden tests.
+
+Consumers render through this package instead of re-implementing the
+mutations; `deploy/**` manifests stay canonical and untouched. Kubernetes
+object builders (pod/netpol/volumes) are intentionally out of scope here
+(issue #110 part 1b).
+
 ## Session plan after this document
 
 - **Session B (grant lifecycle):** CR → informer → `GrantSource` → `Decider`

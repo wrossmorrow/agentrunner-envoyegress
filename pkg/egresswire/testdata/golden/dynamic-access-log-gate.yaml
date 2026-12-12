@@ -1,0 +1,309 @@
+bootstrap_extensions:
+- name: envoy.bootstrap.internal_listener
+  typed_config:
+    '@type': type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener
+node:
+  cluster: agentrunner-egress
+  id: agentrunner-envoy
+static_resources:
+  clusters:
+  - connect_timeout: 1s
+    load_assignment:
+      cluster_name: decision-point
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              pipe:
+                path: /var/run/decision-point/extproc.sock
+    name: decision-point
+    type: STATIC
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+  - cluster_type:
+      name: envoy.clusters.dynamic_forward_proxy
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+        dns_cache_config:
+          dns_lookup_family: V4_ONLY
+          name: egress-dns-cache
+    lb_policy: CLUSTER_PROVIDED
+    name: dynamic_forward_proxy_cluster
+  - connect_timeout: 1s
+    load_assignment:
+      cluster_name: tls_inspect_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              envoy_internal_address:
+                server_listener_name: tls_inspect
+    name: tls_inspect_cluster
+    type: STATIC
+  - connect_timeout: 1s
+    load_assignment:
+      cluster_name: sni_ext_proc_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              envoy_internal_address:
+                server_listener_name: sni_ext_proc
+    name: sni_ext_proc_cluster
+    type: STATIC
+  - connect_timeout: 1s
+    load_assignment:
+      cluster_name: egress_gate_hop_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              envoy_internal_address:
+                server_listener_name: egress_gate_hop
+    name: egress_gate_hop_cluster
+    type: STATIC
+  - connect_timeout: 5s
+    dns_lookup_family: V4_ONLY
+    load_assignment:
+      cluster_name: egress_gate
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: egress-gate.egress-gate.svc
+                port_value: 8443
+    name: egress_gate
+    transport_socket:
+      name: envoy.transport_sockets.tls
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
+        common_tls_context:
+          validation_context:
+            trusted_ca:
+              filename: /etc/egress-gate/ca.crt
+        sni: egress-gate.egress-gate.svc
+    type: STRICT_DNS
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        '@type': type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+  listeners:
+  - address:
+      socket_address:
+        address: 127.0.0.1
+        port_value: 10000
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  authority: '%REQ(:AUTHORITY)%'
+                  bytes_received: '%BYTES_RECEIVED%'
+                  bytes_sent: '%BYTES_SENT%'
+                  duration: '%DURATION%'
+                  egress: '%DYNAMIC_METADATA(egress)%'
+                  method: '%REQ(:METHOD)%'
+                  response_code: '%RESPONSE_CODE%'
+                  response_flags: '%RESPONSE_FLAGS%'
+                  upstream_host: '%UPSTREAM_HOST%'
+          http_filters:
+          - name: envoy.filters.http.ext_proc
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+              failure_mode_allow: false
+              grpc_service:
+                envoy_grpc:
+                  cluster_name: decision-point
+                timeout: 45s
+              message_timeout: 45s
+              metadata_options:
+                receiving_namespaces:
+                  untyped:
+                  - egress
+              processing_mode:
+                request_body_mode: NONE
+                request_header_mode: SEND
+                request_trailer_mode: SKIP
+                response_body_mode: NONE
+                response_header_mode: SKIP
+                response_trailer_mode: SKIP
+          - name: envoy.filters.http.dynamic_forward_proxy
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+              dns_cache_config:
+                dns_lookup_family: V4_ONLY
+                name: egress-dns-cache
+          - name: envoy.filters.http.router
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: egress
+            virtual_hosts:
+            - domains:
+              - '*'
+              name: egress
+              routes:
+              - match:
+                  connect_matcher: {}
+                route:
+                  cluster: tls_inspect_cluster
+                  upgrade_configs:
+                  - connect_config: {}
+                    upgrade_type: CONNECT
+              - match:
+                  prefix: /
+                route:
+                  cluster: dynamic_forward_proxy_cluster
+          stat_prefix: egress
+          upgrade_configs:
+          - upgrade_type: CONNECT
+    name: egress
+  - filter_chains:
+    - filter_chain_match:
+        transport_protocol: tls
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          '@type': type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          cluster: sni_ext_proc_cluster
+          stat_prefix: tls_inspect
+          tunneling_config:
+            hostname: '%REQUESTED_SERVER_NAME%:443'
+    internal_listener: {}
+    listener_filters:
+    - name: envoy.filters.listener.tls_inspector
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    name: tls_inspect
+  - filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  authority: '%REQ(:AUTHORITY)%'
+                  bytes_received: '%BYTES_RECEIVED%'
+                  bytes_sent: '%BYTES_SENT%'
+                  duration: '%DURATION%'
+                  egress: '%DYNAMIC_METADATA(egress)%'
+                  method: '%REQ(:METHOD)%'
+                  response_code: '%RESPONSE_CODE%'
+                  response_flags: '%RESPONSE_FLAGS%'
+                  upstream_host: '%UPSTREAM_HOST%'
+          http_filters:
+          - name: envoy.filters.http.ext_proc
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
+              failure_mode_allow: false
+              grpc_service:
+                envoy_grpc:
+                  cluster_name: decision-point
+                timeout: 45s
+              message_timeout: 45s
+              metadata_options:
+                receiving_namespaces:
+                  untyped:
+                  - egress
+              processing_mode:
+                request_body_mode: NONE
+                request_header_mode: SEND
+                request_trailer_mode: SKIP
+                response_body_mode: NONE
+                response_header_mode: SKIP
+                response_trailer_mode: SKIP
+          - name: envoy.filters.http.router
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: sni_ext_proc
+            virtual_hosts:
+            - domains:
+              - '*'
+              name: sni_ext_proc
+              routes:
+              - match:
+                  connect_matcher: {}
+                route:
+                  cluster: egress_gate_hop_cluster
+                  upgrade_configs:
+                  - upgrade_type: CONNECT
+          stat_prefix: sni_ext_proc
+          upgrade_configs:
+          - upgrade_type: CONNECT
+    internal_listener: {}
+    name: sni_ext_proc
+  - filter_chains:
+    - filters:
+      - name: envoy.filters.network.http_connection_manager
+        typed_config:
+          '@type': type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+          access_log:
+          - name: envoy.access_loggers.stdout
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+              log_format:
+                json_format:
+                  authority: '%REQ(:AUTHORITY)%'
+                  bytes_received: '%BYTES_RECEIVED%'
+                  bytes_sent: '%BYTES_SENT%'
+                  duration: '%DURATION%'
+                  egress: '%DYNAMIC_METADATA(egress)%'
+                  method: '%REQ(:METHOD)%'
+                  response_code: '%RESPONSE_CODE%'
+                  response_flags: '%RESPONSE_FLAGS%'
+                  upstream_host: '%UPSTREAM_HOST%'
+          http_filters:
+          - name: envoy.filters.http.credential_injector
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector
+              credential:
+                name: envoy.http.injected_credentials.generic
+                typed_config:
+                  '@type': type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic
+                  credential:
+                    name: egress-gate-token
+                    sds_config:
+                      path_config_source:
+                        path: /var/run/secrets/tokens/sds.yaml
+                        watched_directory:
+                          path: /var/run/secrets/tokens
+                  header: Proxy-Authorization
+                  header_value_prefix: 'Bearer '
+              overwrite: true
+          - name: envoy.filters.http.router
+            typed_config:
+              '@type': type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+          route_config:
+            name: egress_gate_hop
+            virtual_hosts:
+            - domains:
+              - '*'
+              name: egress_gate
+              routes:
+              - match:
+                  connect_matcher: {}
+                route:
+                  cluster: egress_gate
+                  upgrade_configs:
+                  - upgrade_type: CONNECT
+          stat_prefix: egress_gate_hop
+          upgrade_configs:
+          - upgrade_type: CONNECT
+    internal_listener: {}
+    name: egress_gate_hop

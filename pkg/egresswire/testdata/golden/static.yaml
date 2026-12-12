@@ -1,0 +1,298 @@
+# Static Envoy egress bootstrap, generated per deployment by the consumer
+# render (static egress mode; EGR-00) from the canonical templates in
+# pkg/egresswire. Unlike the dynamic-mode bootstrap (which delegates every
+# host decision to the decision-point ext_proc sidecar), this bootstrap
+# enforces the merged allowlist in its own route_config: one virtual_host
+# per allowlisted/endpoint host, plus a catch-all "*" virtual host returning
+# the 403 EGRESS_HOST_NOT_ALLOWED direct_response for everything else. No
+# ext_proc filter and no decision-point cluster: static mode needs no
+# external proctor, no EgressGrant CRD, and no Kubernetes API access.
+#
+# EGR-11: the envoy.bootstrap.internal_listener bootstrap extension is
+# enabled so allowed CONNECT tunnels can be chained into the tls-inspect
+# internal listener, which inspects the tunnel's TLS ClientHello SNI (see
+# the tls-inspect listener below).
+bootstrap_extensions:
+  - name: envoy.bootstrap.internal_listener
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.bootstrap.internal_listener.v3.InternalListener
+static_resources:
+  clusters:
+    # Upstream cluster for both plain-HTTP and CONNECT traffic. Its
+    # dns_cache_config.name MUST equal the name in the
+    # envoy.filters.http.dynamic_forward_proxy filter config below:
+    # `envoy --mode validate` does not catch a cache-name mismatch —
+    # the filter and the cluster would silently use two different caches.
+    - name: dynamic_forward_proxy_cluster
+      # CLUSTER_PROVIDED: the dynamic_forward_proxy cluster type supplies
+      # its own load-balancer context.
+      lb_policy: CLUSTER_PROVIDED
+      cluster_type:
+        name: envoy.clusters.dynamic_forward_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.dynamic_forward_proxy.v3.ClusterConfig
+          dns_cache_config:
+            name: egress-dns-cache
+            dns_lookup_family: V4_ONLY
+    # EGR-11: cluster that carries every allowed CONNECT tunnel into the
+    # tls-inspect internal listener below. The endpoint is an internal
+    # address (server_listener_name), so the tunnel bytes never leave the
+    # Envoy process — no loopback port, no NetworkPolicy rule.
+    - name: tls-inspect
+      type: STATIC
+      load_assignment:
+        cluster_name: tls-inspect
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    envoy_internal_address:
+                      server_listener_name: tls-inspect
+  listeners:
+    - name: egress
+      address:
+        socket_address: { address: 127.0.0.1, port_value: 10000 }
+      filter_chains:
+        - filters:
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: egress
+                # Structured JSON access logs on Envoy stdout (EGR-00 item 3):
+                # one JSON line per proxied request (method, :authority, status,
+                # flags, byte counts, duration, upstream host). Stdout is the
+                # deliberate sink: zero extra clusters, zero container ports,
+                # zero NetworkPolicy rules, and no writable filesystem (the
+                # envoy sidecar keeps readOnlyRootFilesystem: true). The same
+                # entry is injected into the dynamic-mode bootstrap at render
+                # time; the dynamic-mode copy additionally carries an "egress"
+                # field with the decision-point's caller-identity dynamic
+                # metadata — the decision-point never runs in static mode, so
+                # this bootstrap omits it.
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+                      log_format:
+                        json_format:
+                          method: '%REQ(:METHOD)%'
+                          authority: '%REQ(:AUTHORITY)%'
+                          response_code: '%RESPONSE_CODE%'
+                          response_flags: '%RESPONSE_FLAGS%'
+                          bytes_received: '%BYTES_RECEIVED%'
+                          bytes_sent: '%BYTES_SENT%'
+                          duration: '%DURATION%'
+                          upstream_host: '%UPSTREAM_HOST%'
+                # Enable CONNECT so HTTPS clients can tunnel through the
+                # explicit proxy (CONNECT <host>:443).
+                upgrade_configs:
+                  - upgrade_type: "CONNECT"
+                # DELIBERATELY ABSENT: strip_matching_host_port / strip_any_host_port.
+                # A CONNECT target carries an explicit port (CONNECT
+                # api.github.com:443), and Envoy removes the host/authority
+                # port "before any processing of request by HTTP filters or
+                # routing" when either strip option is set — which would make
+                # the per-host :authority port regex below unreachable and
+                # silently allow CONNECT to allowlisted hosts on ANY port
+                # (EGR-10a). Leaving the port in :authority is what lets the
+                # routes scope tunnels to :443 plus the explicitly pinned
+                # external HTTPS endpoint ports; every virtual_host therefore
+                # lists host and host:<allowed port> domains. Envoy still
+                # dials the original CONNECT target host and port upstream.
+                http_filters:
+                  - name: envoy.filters.http.dynamic_forward_proxy
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig
+                      # INVARIANT: this dns_cache_config must match
+                      # dynamic_forward_proxy_cluster's dns_cache_config
+                      # above (same-name caches are shared and must agree,
+                      # including dns_lookup_family: V4_ONLY).
+                      dns_cache_config:
+                        name: egress-dns-cache
+                        dns_lookup_family: V4_ONLY
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                route_config:
+                  name: egress
+                  virtual_hosts:
+                    # github.com: allowlisted host.
+                    - name: allow-github.com
+                      domains: ['github.com', 'github.com:443']
+                      routes:
+                        - name: allow-github.com-connect
+                          match:
+                            connect_matcher: {}
+                            headers:
+                              - name: ":authority"
+                                string_match:
+                                  safe_regex:
+                                    regex: '(?i)^github\.com:443$'
+                          route:
+                            cluster: tls-inspect
+                            upgrade_configs:
+                              - upgrade_type: "CONNECT"
+                                connect_config: {}
+                        - name: allow-github.com-connect-deny
+                          match: { connect_matcher: {} }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                        - name: allow-github.com-plain-http-deny
+                          match: { prefix: "/" }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                    # api.github.com: allowlisted host.
+                    - name: allow-api.github.com
+                      domains: ['api.github.com', 'api.github.com:443']
+                      routes:
+                        - name: allow-api.github.com-connect
+                          match:
+                            connect_matcher: {}
+                            headers:
+                              - name: ":authority"
+                                string_match:
+                                  safe_regex:
+                                    regex: '(?i)^api\.github\.com:443$'
+                          route:
+                            cluster: tls-inspect
+                            upgrade_configs:
+                              - upgrade_type: "CONNECT"
+                                connect_config: {}
+                        - name: allow-api.github.com-connect-deny
+                          match: { connect_matcher: {} }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                        - name: allow-api.github.com-plain-http-deny
+                          match: { prefix: "/" }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                    # *.example.com: allowlisted host.
+                    - name: allow-*.example.com
+                      domains: ['*.example.com', '*.example.com:443']
+                      routes:
+                        - name: allow-*.example.com-connect
+                          match:
+                            connect_matcher: {}
+                            headers:
+                              - name: ":authority"
+                                string_match:
+                                  safe_regex:
+                                    regex: '(?i)^(?:[A-Za-z0-9-]+\.)+example\.com:443$'
+                          route:
+                            cluster: tls-inspect
+                            upgrade_configs:
+                              - upgrade_type: "CONNECT"
+                                connect_config: {}
+                        - name: allow-*.example.com-connect-deny
+                          match: { connect_matcher: {} }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                        - name: allow-*.example.com-plain-http-deny
+                          match: { prefix: "/" }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                    - name: deny-all
+                      domains: ["*"]
+                      routes:
+                        - name: deny-all-connect
+                          match: { connect_matcher: {} }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+                        - name: deny-all-plain-http
+                          match: { prefix: "/" }
+                          direct_response:
+                            status: 403
+                            body:
+                              inline_string: "403 egress host not allowed: EGRESS_HOST_NOT_ALLOWED"
+                          response_headers_to_add:
+                            - header:
+                                key: x-agentrunner-egress-reason
+                                value: EGRESS_HOST_NOT_ALLOWED
+    # EGR-11: in-process internal listener that terminates every allowed
+    # CONNECT tunnel (cluster tls-inspect above) and inspects the tunnel's
+    # TLS ClientHello SNI, so the CONNECT :authority allowlist check (EGR-10a)
+    # and the tunnel's TLS identity are both inside the merged allowlist.
+    # The tls_inspector listener filter detects TLS and extracts SNI;
+    # filter_chain_match then requires transport_protocol "tls" (set by the
+    # inspector; raw non-TLS tunnel bytes such as SSH/C2 match nothing) AND
+    # an SNI on the merged allowlist (server_names; "*.example.com" matches
+    # any subdomain). A tunnel whose SNI mismatches, carries no SNI, or is
+    # not TLS matches no filter chain: Envoy closes it before any upstream
+    # connection is opened (fail-closed domain-fronting / non-TLS block; an
+    # already-established CONNECT tunnel is raw bytes and cannot carry an
+    # HTTP 403 body, so the ratified EGRESS_HOST_NOT_ALLOWED direct_response
+    # stays at the outer HttpConnectionManager). Matching tunnels are
+    # forwarded on port 443 of the SNI host through the same
+    # dynamic_forward_proxy_cluster + egress-dns-cache as plain-HTTP egress.
+    # Trade-offs: IP-literal HTTPS through the proxy is rejected (RFC 6066 —
+    # IP-literal ClientHellos carry no SNI); domain-based HTTPS/HTTP2/gRPC/
+    # wss:// need no TLS MITM certificates.
+    - name: tls-inspect
+      internal_listener: {}
+      listener_filters:
+        - name: envoy.filters.listener.tls_inspector
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+      filter_chains:
+        - filter_chain_match:
+            transport_protocol: "tls"
+            server_names: ['github.com', 'api.github.com', '*.example.com']
+          filters:
+            - name: envoy.filters.network.sni_dynamic_forward_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.sni_dynamic_forward_proxy.v3.FilterConfig
+                # INVARIANT: this dns_cache_config must match
+                # dynamic_forward_proxy_cluster's dns_cache_config (same-name
+                # caches are shared and must agree, including
+                # dns_lookup_family: V4_ONLY).
+                port_value: 443
+                dns_cache_config:
+                  name: egress-dns-cache
+                  dns_lookup_family: V4_ONLY
+            - name: envoy.filters.network.tcp_proxy
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+                stat_prefix: egress-sni-tunnel
+                cluster: dynamic_forward_proxy_cluster
