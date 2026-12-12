@@ -205,6 +205,79 @@ func TestRenderStaticGateValidationErrors(t *testing.T) {
 	})
 }
 
+func TestRenderStaticRejectsMalformedHosts(t *testing.T) {
+	// 254 characters total (e.g. a 250-char label + ".com"): over the
+	// 253-character hostname cap.
+	tooLong := strings.Repeat("a", 250) + ".com"
+	for _, tc := range []struct {
+		name, host, substr string
+	}{
+		{"empty", "", "must not be empty"},
+		{"port_bearing", "example.com:443", "example.com:443"},
+		{"path_bearing", "example.com/path", "example.com/path"},
+		{"embedded_newline", "example.com\n- name: injected", "example.com"},
+		{"embedded_quote", "exa'mple.com", "exa'mple.com"},
+		{"comment_char", "example.com # injected", "example.com"},
+		{"double_dot_label", "example..com", "example..com"},
+		{"trailing_dot", "example.com.", "example.com."},
+		{"leading_hyphen_label", "-example.com", "-example.com"},
+		{"wildcard_only", "*.", "*"},
+		{"too_long_254", tooLong, "253 characters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RenderStaticBootstrap(StaticOptions{Domains: []string{"github.com", tc.host}})
+			if err == nil || !strings.Contains(err.Error(), tc.substr) {
+				t.Fatalf("RenderStaticBootstrap error = %v, want containing %q", err, tc.substr)
+			}
+		})
+	}
+}
+
+func TestRenderStaticRejectsMalformedPinHosts(t *testing.T) {
+	// Pin keys must be valid hostnames too: a malformed key can't render
+	// into route names and can't silently no-op against an unallowlisted
+	// spelling.
+	if _, err := RenderStaticBootstrap(StaticOptions{
+		Domains:      []string{"github.com"},
+		EndpointPins: EndpointPins{ConnectHTTPS: map[string][]int{"sink.example.com:8443": {8443}}},
+	}); err == nil || !strings.Contains(err.Error(), "EndpointPins.ConnectHTTPS") {
+		t.Fatalf("malformed ConnectHTTPS key: error = %v, want mentioning EndpointPins.ConnectHTTPS", err)
+	}
+	if _, err := RenderStaticBootstrap(StaticOptions{
+		Domains:      []string{"github.com"},
+		EndpointPins: EndpointPins{PlainHTTP: map[string]PlainHTTPPortPin{"sink.example.com\n# x": {Implicit80: true}}},
+	}); err == nil || !strings.Contains(err.Error(), "EndpointPins.PlainHTTP") {
+		t.Fatalf("malformed PlainHTTP key: error = %v, want mentioning EndpointPins.PlainHTTP", err)
+	}
+}
+
+func TestRenderStaticValidHostsRender(t *testing.T) {
+	// Valid hosts — including the "*." wildcard spelling — must keep
+	// rendering unchanged (the validation must not reject them).
+	out := mustRenderStatic(t, StaticOptions{
+		Domains: []string{"example.com", "*.example.com", "a-b.c.example.com", "x.io"},
+		EndpointPins: EndpointPins{
+			ConnectHTTPS: map[string][]int{"example.com": {8443}},
+			PlainHTTP:    map[string]PlainHTTPPortPin{"*.example.com": {Implicit80: true}},
+		},
+	})
+	for _, want := range []string{
+		"- name: allow-example.com\n",
+		"- name: allow-*.example.com\n",
+		"- name: allow-example.com-connect\n",
+		"- name: allow-*.example.com-plain-http\n",
+		"server_names: ['example.com', '*.example.com', 'a-b.c.example.com', 'x.io']",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("valid hosts must still render %q", want)
+		}
+	}
+	var parsed map[string]any
+	if err := yaml.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("static bootstrap is not valid YAML: %v", err)
+	}
+}
+
 func TestPlainAuthorityRegexVariants(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
