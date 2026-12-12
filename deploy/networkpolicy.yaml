@@ -36,6 +36,12 @@
 #     monitoring namespace) or expose 8080 as a named Service port in
 #     deploy/proctor-service.yaml and select the scraper by label. Do not
 #     ship an any-source 8080 rule again.
+#     HELM-CHART OPERATORS: the envoyegress-proctor chart (issue #124)
+#     offers an opt-in, narrowed TCP 8080 ingress rule via its
+#     healthIngress values — at least one peer (namespace/pod selector or
+#     ipBlock CIDR) is required and wildcard CIDRs fail the render, so
+#     any-source :8080 stays impossible there too. This static reference
+#     policy remains closed; there is no rendered-policy change here.
 #   - Decision-point ingress (Envoy -> sidecar) does NOT belong here: it is
 #     emitted by the agentrunner envoyEgress render (session C) in each runner
 #     namespace, and its API egress (grant watch) gets a matching per-namespace

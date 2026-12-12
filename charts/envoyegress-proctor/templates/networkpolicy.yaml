@@ -3,10 +3,15 @@ NetworkPolicy mirroring deploy/networkpolicy.yaml (posture per issue #95):
   - Ingress: TCP 8443 (escalation gRPC, TLS) — the surface is gated by AUTH
     (--auth-mode=required + TokenReview), not by this rule; decision-point
     runner namespaces carry no stable label to select on.
-  - Deliberately NO ingress rule for the :8080 health/debug listener
-    (issue #95): kubelet probes are host-originated; an any-source rule for
-    an unauthenticated endpoint with no legitimate in-cluster client fails
-    closed. Do not re-add an any-source 8080 rule.
+  - Deliberately NO ingress rule for the :8080 health/debug listener by
+    default (issue #95): kubelet probes are host-originated; an any-source
+    rule for an unauthenticated endpoint with no legitimate in-cluster
+    client fails closed. Do not re-add an any-source 8080 rule. Operators
+    with their own monitoring stack can opt in a NARROWED :8080 rule via
+    healthIngress (issue #124): the port is hardcoded to 8080 (the
+    Deployment's listener port), at least one peer is required, and
+    wildcard CIDRs (""/0.0.0.0/0/::/0) fail the render — any-source :8080
+    stays impossible.
   - Egress: DNS plus the Kubernetes API server only (grant writes,
     TokenReview, SubjectAccessReview). The apiServerCidr default is an
     UNROUTABLE placeholder (192.0.2.1/32) that fails closed when applied
@@ -31,7 +36,38 @@ spec:
     - ports:
         - protocol: TCP
           port: 8443
-    # NO :8080 ingress rule ships (issue #95) — see header comment.
+    # NO :8080 ingress rule ships by default (issue #95) — see header comment.
+    {{- if .Values.healthIngress.enabled }}
+    {{- $nsSelector := .Values.healthIngress.namespaceSelector | default dict }}
+    {{- $podSelector := .Values.healthIngress.podSelector | default dict }}
+    {{- $cidrs := .Values.healthIngress.ipBlockCidrs | default list }}
+    {{- if and (not (or $nsSelector $podSelector)) (eq (len $cidrs) 0) }}
+    {{- fail "healthIngress.enabled=true requires at least one peer: set healthIngress.namespaceSelector, healthIngress.podSelector, and/or healthIngress.ipBlockCidrs (an any-source :8080 rule is refused, issue #95/#124)" }}
+    {{- end }}
+    {{- range $cidrs }}
+    {{- if or (eq . "") (eq . "0.0.0.0/0") (eq . "::/0") }}
+    {{- fail (printf "healthIngress.ipBlockCidrs: %q is an empty or wildcard CIDR — refusing to render an any-source :8080 rule (issue #95/#124)" .) }}
+    {{- end }}
+    {{- end }}
+    {{- $peers := list }}
+    {{- if or $nsSelector $podSelector }}
+    {{- $peer := dict }}
+    {{- if $nsSelector }}{{- $peer = set $peer "namespaceSelector" (dict "matchLabels" $nsSelector) }}{{- end }}
+    {{- if $podSelector }}{{- $peer = set $peer "podSelector" (dict "matchLabels" $podSelector) }}{{- end }}
+    {{- $peers = append $peers $peer }}
+    {{- end }}
+    {{- range $cidrs }}
+    {{- $peers = append $peers (dict "ipBlock" (dict "cidr" .)) }}
+    {{- end }}
+    # Opt-in :8080 health/debug ingress (issue #124), narrowed to the
+    # operator-declared peers above. Port hardcoded on purpose: the
+    # Deployment listens on 8080 (--health-addr=:8080) and nothing else.
+    - ports:
+        - protocol: TCP
+          port: 8080
+      from:
+        {{- toYaml $peers | nindent 8 }}
+    {{- end }}
   egress:
     # DNS (kube-dns / CoreDNS and GKE Autopilot NodeLocal DNSCache).
     - ports:

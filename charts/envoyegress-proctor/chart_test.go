@@ -13,13 +13,17 @@
 //     placeholder, mandatory-auth defaults),
 //   - template guards: the Deployment never offers a plaintext/auth-off
 //     mode (TLS + --auth-mode=required are mandatory since issue #93),
-//     the NetworkPolicy ships no :8080 ingress rule (issue #95 posture),
-//     and the PKI is gated on pki.enabled,
+//     the NetworkPolicy's :8080 ingress rule is gated behind
+//     healthIngress.enabled (default off — issue #95 posture) with
+//     fail-closed zero-peers/wildcard-CIDR guards (issue #124), and the
+//     PKI is gated on pki.enabled,
 //   - rendered output (when helm is on PATH — not required in CI, see
 //     the chart README): default and minimal-values renders produce the
 //     reference Deployment/NetworkPolicy semantics (names, args, ports,
-//     securityContext, projected-volume trio), and `helm package` ships
-//     no crds/ entry.
+//     securityContext, projected-volume trio; zero :8080 ingress in the
+//     default render), the healthIngress opt-in renders exactly one
+//     narrowed :8080 rule (and fails closed with no peers / wildcard
+//     CIDRs), and `helm package` ships no crds/ entry.
 //
 // deploy/manifests_test.go guards the deploy/ reference manifests and is
 // intentionally untouched by the chart draft (issue #45 decision: deploy/
@@ -117,6 +121,12 @@ func TestValuesDefaults(t *testing.T) {
 	if ns, ok := v["tlsDistributionNamespaces"].([]any); !ok || len(ns) != 0 {
 		t.Errorf("tlsDistributionNamespaces default = %v, want empty list", v["tlsDistributionNamespaces"])
 	}
+	// :8080 ingress must default closed (issue #95 posture; the opt-in
+	// healthIngress knob is issue #124).
+	hi, _ := v["healthIngress"].(map[string]any)
+	if hi == nil || hi["enabled"] != false {
+		t.Errorf("healthIngress.enabled default = %v, want false (:8080 ingress defaults closed)", hi)
+	}
 	// The CA-distribution hook job holds a token that can read
 	// Secret/proctor-ca (CA key material): its image must be pinned by
 	// @sha256 digest by default, never a mutable tag alone.
@@ -174,12 +184,33 @@ func TestTemplateGuards(t *testing.T) {
 		}
 	}
 
-	// NetworkPolicy: 8443 ingress only; NO :8080 ingress rule (issue #95).
+	// NetworkPolicy: 8443 ingress unconditionally; the :8080 rule is GATED
+	// behind healthIngress.enabled (default off — issue #95 posture, opt-in
+	// knob issue #124) and must fail closed on zero peers and wildcard
+	// CIDRs. The render-level invariant (zero :8080 in the DEFAULT render)
+	// is asserted by TestRenderDefaults.
 	if !strings.Contains(netpol, "port: 8443") {
 		t.Error("networkpolicy template missing 8443 ingress port")
 	}
-	if strings.Contains(netpol, "port: 8080") {
-		t.Error("networkpolicy template must not open :8080 (no :8080 ingress rule ships, issue #95)")
+	gate := strings.Index(netpol, ".Values.healthIngress.enabled")
+	portIdx := strings.Index(netpol, "port: 8080")
+	if gate < 0 {
+		t.Error("networkpolicy template must gate the :8080 rule on .Values.healthIngress.enabled")
+	}
+	if portIdx < 0 {
+		t.Error("networkpolicy template missing the gated :8080 ingress rule (healthIngress, issue #124)")
+	}
+	if gate >= 0 && portIdx >= 0 && gate > portIdx {
+		t.Error("port: 8080 must render only under the healthIngress.enabled gate")
+	}
+	for _, needle := range []string{
+		"at least one peer", // zero-peers fail guard
+		`"0.0.0.0/0"`,       // wildcard-CIDR fail guard
+		`"::/0"`,
+	} {
+		if !strings.Contains(netpol, needle) {
+			t.Errorf("networkpolicy template missing %q (healthIngress fail-closed guards)", needle)
+		}
 	}
 	if !strings.Contains(netpol, ".Values.apiServerCidr") {
 		t.Error("networkpolicy template must parameterize the API server egress CIDR")
@@ -641,6 +672,121 @@ func TestRenderMinimalValues(t *testing.T) {
 	ipBlock := apiRule["to"].([]any)[0].(map[string]any)["ipBlock"].(map[string]any)
 	if ipBlock["cidr"] != "10.0.0.0/8" {
 		t.Errorf("api server egress cidr = %v, want 10.0.0.0/8", ipBlock["cidr"])
+	}
+}
+
+// TestRenderHealthIngress guards the opt-in :8080 ingress knob (issue
+// #124): the default render keeps zero :8080 rules (issue #95 posture —
+// also asserted structurally by TestRenderDefaults), enabled+peers
+// renders exactly one hardcoded-8080 rule with matchLabels-wrapped
+// selectors, and enabled-without-peers or wildcard CIDRs FAIL the render
+// (an any-source :8080 rule is impossible by construction).
+func TestRenderHealthIngress(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+
+	// Default render: no :8080 ingress rule at all.
+	if out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-egress"); strings.Contains(out, "port: 8080") {
+		t.Error("default render must contain zero port: 8080 rules (issue #95 posture)")
+	}
+
+	// Namespace peer: exactly one additional rule, port 8080, one peer
+	// with the flat label map wrapped in matchLabels.
+	docs := renderDocs(t,
+		"--set", "healthIngress.enabled=true",
+		"--set", `healthIngress.namespaceSelector.kubernetes\.io/metadata\.name=monitoring`)
+	np, ok := docs["NetworkPolicy/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/agentrunner-envoyegress")
+	}
+	ingress := np["spec"].(map[string]any)["ingress"].([]any)
+	if len(ingress) != 2 {
+		t.Fatalf("healthIngress render must add exactly one ingress rule (8443 + opt-in 8080), got %d", len(ingress))
+	}
+	rule := ingress[1].(map[string]any)
+	ports := rule["ports"].([]any)
+	if len(ports) != 1 || ports[0].(map[string]any)["port"] != float64(8080) {
+		t.Errorf("second ingress rule ports = %v, want exactly hardcoded 8080", ports)
+	}
+	peers := rule["from"].([]any)
+	if len(peers) != 1 {
+		t.Fatalf("want exactly one peer, got %d: %v", len(peers), peers)
+	}
+	peer := peers[0].(map[string]any)
+	nsSel, ok := peer["namespaceSelector"].(map[string]any)
+	if !ok {
+		t.Fatalf("peer missing namespaceSelector: %v", peer)
+	}
+	labels, ok := nsSel["matchLabels"].(map[string]any)
+	if !ok {
+		t.Fatalf("namespaceSelector must wrap labels in matchLabels, got %v", nsSel)
+	}
+	if labels["kubernetes.io/metadata.name"] != "monitoring" || len(nsSel) != 1 || len(labels) != 1 {
+		t.Errorf("namespaceSelector = %v, want matchLabels-only with kubernetes.io/metadata.name=monitoring", nsSel)
+	}
+	for _, forbidden := range []string{"podSelector", "ipBlock"} {
+		if _, ok := peer[forbidden]; ok {
+			t.Errorf("peer must not carry %q when unset (never emit an empty selector)", forbidden)
+		}
+	}
+
+	// podSelector alone: one peer scoped to the release namespace, wrapped
+	// in matchLabels, no namespaceSelector.
+	docs = renderDocs(t, "--set", "healthIngress.enabled=true", "--set", "healthIngress.podSelector.app=prometheus")
+	np = docs["NetworkPolicy/agentrunner-envoyegress"]
+	peers = np["spec"].(map[string]any)["ingress"].([]any)[1].(map[string]any)["from"].([]any)
+	if len(peers) != 1 {
+		t.Fatalf("podSelector-only render: want one peer, got %v", peers)
+	}
+	peer = peers[0].(map[string]any)
+	psSel, ok := peer["podSelector"].(map[string]any)
+	if !ok {
+		t.Fatalf("peer missing podSelector: %v", peer)
+	}
+	if labels, _ := psSel["matchLabels"].(map[string]any); labels["app"] != "prometheus" || len(psSel) != 1 {
+		t.Errorf("podSelector = %v, want matchLabels-only {app: prometheus}", psSel)
+	}
+	if _, ok := peer["namespaceSelector"]; ok {
+		t.Error("podSelector-only render must not emit a namespaceSelector (empty selector = match-all)")
+	}
+
+	// ipBlock peers: one peer per CIDR.
+	docs = renderDocs(t, "--set", "healthIngress.enabled=true",
+		"--set", "healthIngress.ipBlockCidrs={10.96.0.0/16,192.0.2.4/32}")
+	np = docs["NetworkPolicy/agentrunner-envoyegress"]
+	peers = np["spec"].(map[string]any)["ingress"].([]any)[1].(map[string]any)["from"].([]any)
+	if len(peers) != 2 {
+		t.Fatalf("want one ipBlock peer per CIDR (2), got %v", peers)
+	}
+	for i, want := range []string{"10.96.0.0/16", "192.0.2.4/32"} {
+		block, _ := peers[i].(map[string]any)["ipBlock"].(map[string]any)
+		if block == nil || block["cidr"] != want {
+			t.Errorf("peer[%d].ipBlock.cidr = %v, want %s", i, block, want)
+		}
+	}
+
+	// Fail-closed guards: enabled with no peers, and wildcard/empty CIDRs,
+	// must FAIL the render (never an any-source :8080 rule).
+	mustFailRender := func(setArgs ...string) string {
+		t.Helper()
+		args := append([]string{"template", "test-release", chartDir, "--namespace", "agentrunner-egress"}, setArgs...)
+		cmd := exec.Command("helm", args...)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err == nil {
+			t.Fatalf("helm %v must fail the render", args[1:])
+		}
+		return stderr.String()
+	}
+	if msg := mustFailRender("--set", "healthIngress.enabled=true"); !strings.Contains(msg, "at least one peer") {
+		t.Errorf("no-peers render failure must carry the zero-peers guard message, got:\n%s", msg)
+	}
+	for _, cidr := range []string{"0.0.0.0/0", "::/0", ""} {
+		msg := mustFailRender("--set", "healthIngress.enabled=true", "--set", "healthIngress.ipBlockCidrs[0]="+cidr)
+		if !strings.Contains(msg, "wildcard") {
+			t.Errorf("ipBlockCidrs[0]=%q render failure must carry the wildcard-CIDR guard message, got:\n%s", cidr, msg)
+		}
 	}
 }
 
