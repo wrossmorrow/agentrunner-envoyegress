@@ -586,10 +586,14 @@ Kubernetes object builders** the consumer repos previously hand-rolled
   (`CarveAllowedCIDRs`, ported from github-agent-runner), the Kubernetes
   API `:443` rule with the unroutable `192.0.2.1/32` fail-closed
   placeholder, the proctor `:8443` namespace-scoped rule, and the
-  egress-gate rule. Consumers compose pod selectors, ingress rules, and
-  policyTypes themselves. A structural drift test pins both sidecar
-  containers and the volume set against the `deploy/decision-point.yaml`
-  reference Pod.
+  egress-gate rule — whose `UpstreamTlsContext` SNI (`<svc>.<ns>.svc`) and
+  `EgressGateRule` podSelector derive from the configured gate `Address`
+  host (first DNS label + gate namespace) rather than a hard-coded
+  `egress-gate` service name, with `GateOptions.SNIOverride` /
+  `GatePodSelector` escape hatches. Consumers compose pod selectors,
+  ingress rules, and policyTypes themselves. A structural drift test pins
+  both sidecar containers and the volume set against the
+  `deploy/decision-point.yaml` reference Pod.
 
 Consumers render through this package instead of re-implementing the
 mutations; `deploy/**` manifests stay canonical and untouched. gar's

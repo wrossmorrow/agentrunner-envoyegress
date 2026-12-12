@@ -117,9 +117,15 @@ const (
 // the Envoy object names the gate wiring injects into both bootstrap modes.
 const (
 	// DefaultEgressGateNamespace is the default namespace hosting the
-	// egress-gate Service (used for the UpstreamTlsContext SNI when the
-	// gate address carries no embedded cluster-service namespace).
+	// gate Service (used for the UpstreamTlsContext SNI when the gate
+	// address carries no embedded cluster-service namespace).
 	DefaultEgressGateNamespace = "egress-gate"
+	// DefaultEgressGateServiceName is the fallback gate Service name used
+	// for the derived SNI and EgressGateRule podSelector when the gate
+	// Address is unparseable (there is no host to derive a name from).
+	// Normally the Service name derives from the Address host's first DNS
+	// label (GateOptions.gateServiceName).
+	DefaultEgressGateServiceName = "egress-gate"
 	// DefaultEgressGateAudience is the default projected ServiceAccount
 	// token audience for egress-gate TokenReview auth.
 	DefaultEgressGateAudience = "agentrunner-egress-gate"

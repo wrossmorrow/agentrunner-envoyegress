@@ -243,6 +243,33 @@ func TestEgressGateRuleShape(t *testing.T) {
 	if peer.PodSelector == nil || peer.PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
 		t.Fatalf("podSelector = %#v", peer.PodSelector)
 	}
+	// Non-default Service name: the podSelector derives from the address,
+	// not from a hard-coded egress-gate label.
+	rule, ok = EgressGateRule(GateOptions{
+		Address:     "edge-proxy.gate-ns.svc:9443",
+		CAConfigMap: "gate-ca",
+	})
+	if !ok {
+		t.Fatal("non-default gate service name must render a rule")
+	}
+	if rule.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "gate-ns" {
+		t.Fatalf("namespaceSelector = %#v, want gate-ns", rule.To[0].NamespaceSelector)
+	}
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "edge-proxy" {
+		t.Fatalf("podSelector = %#v, want app.kubernetes.io/name: edge-proxy", rule.To[0].PodSelector)
+	}
+	// GatePodSelector override wins over the derived default.
+	rule, ok = EgressGateRule(GateOptions{
+		Address:         "edge-proxy.gate-ns.svc:9443",
+		CAConfigMap:     "gate-ca",
+		GatePodSelector: map[string]string{"app.kubernetes.io/name": "custom-gate-label", "tier": "edge"},
+	})
+	if !ok {
+		t.Fatal("gate must render a rule")
+	}
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "custom-gate-label" || rule.To[0].PodSelector.MatchLabels["tier"] != "edge" {
+		t.Fatalf("podSelector = %#v, want the GatePodSelector override", rule.To[0].PodSelector)
+	}
 	// Configured Namespace applies when the address is not cluster-scoped.
 	rule, ok = EgressGateRule(GateOptions{
 		Address: "10.96.5.4:8443", Namespace: "my-gate", CAConfigMap: "ca",

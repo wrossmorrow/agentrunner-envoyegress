@@ -187,11 +187,14 @@ func ProctorEgressRule(proctorAddress string) (networkingv1.NetworkPolicyEgressR
 // EgressGateRule renders the egress-gate (EGR-01) egress rule: TCP to the
 // gate Service port, scoped to the gate namespace (GateOptions' namespace
 // derivation: a namespace embedded in a cluster-scoped Address wins) with a
-// podSelector for the egress-gate pods (app.kubernetes.io/name: egress-gate,
-// per the gate's deploy manifests). The returned bool reports whether a
-// rule was rendered (false when gating is off or the gate address/port is
-// invalid — note ParseTarget requires CAConfigMap, so a CA-less "gate"
-// renders no rule; it could not boot the bootstrap wiring either).
+// podSelector for the gate pods: GatePodSelector when set, otherwise
+// app.kubernetes.io/name: <Service name derived from the gate Address
+// host's first DNS label> (so a gate deployed under a different name
+// matches its own pods instead of silently matching none). The returned
+// bool reports whether a rule was rendered (false when gating is off or
+// the gate address/port is invalid — note ParseTarget requires
+// CAConfigMap, so a CA-less "gate" renders no rule; it could not boot the
+// bootstrap wiring either).
 //
 // When gating is on, consumers REPLACE the internet-wide InternetEgressRule
 // with this rule (not merely join): every internet-facing dial rides the
@@ -218,9 +221,7 @@ func EgressGateRule(gate GateOptions) (networkingv1.NetworkPolicyEgressRule, boo
 					},
 				},
 				PodSelector: &metav1.LabelSelector{
-					MatchLabels: map[string]string{
-						"app.kubernetes.io/name": "egress-gate",
-					},
+					MatchLabels: gate.gatePodSelector(),
 				},
 			},
 		},
