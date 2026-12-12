@@ -31,7 +31,8 @@ func DecisionPointServerOptions() string {
 // server-options payload (issue #118): the same field set as the UDS
 // payload above, plus an extproc_port key pinning the SDK TCP listener
 // port. It exists because the ExtProcTCP opt-out (SidecarOptions.
-// ExtProcTCP) serves ext_proc on a loopback TCP port, and the SDK TCP
+// ExtProcTCP) serves ext_proc on a TCP port (bound on all pod interfaces;
+// see the payload's own comment), and the SDK TCP
 // path has no port to bind otherwise.
 //
 //go:embed templates/options-tcp.yaml

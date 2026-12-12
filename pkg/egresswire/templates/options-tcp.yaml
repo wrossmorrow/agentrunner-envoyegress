@@ -1,11 +1,16 @@
-# ext_proc serves on the loopback TCP port pinned below (the
+# ext_proc serves on the TCP port pinned below (the
 # ExtProcTCP opt-out, issue #118): the SDK TCP path has no port to bind
 # without extproc_port, so the decision-point must be handed this payload
 # whenever the decision-point container renders no --extproc-unix-socket
-# flag. The remaining values mirror the UDS payload
-# (templates/options.yaml) — ServerOptions replaces defaults wholesale, so
-# every field must be spelled out. The metrics listener binds loopback only
-# (--metrics-bind-address default).
+# flag. NOTE: the SDK binds ":<port>" on ALL pod interfaces — this listener
+# is NOT loopback-only (envoy merely dials it via 127.0.0.1), so a
+# TCP-mode pod must pair this payload with an ingress NetworkPolicy that
+# keeps the unauthenticated ext_proc gRPC port pod-private. The remaining
+# values mirror the UDS payload (templates/options.yaml) — ServerOptions
+# replaces defaults wholesale, so every field must be spelled out. The
+# metrics listener likewise binds all pod interfaces on metrics_http_port
+# (the SDK TCP path does not honor --metrics-bind-address, which applies to
+# UDS mode only).
 extproc_port: {{ .ExtProcPort }}
 metrics_http_port: 9090
 max_concurrent_streams: 1000

@@ -130,7 +130,9 @@ spec:
         # ext_proc on the pod-private Unix domain socket (issue #78): the
         # same path the Envoy bootstrap pipe: cluster targets. Mode stays at
         # the binary's 0666 default so envoy (uid 101) can reach it without
-        # a pod fsGroup. Rendered LAST in the canonical arg order (issue #118).
+        # a pod fsGroup. Rendered LAST in the builder's canonical arg order
+        # (issue #118); the --escalation-hold below is an out-of-band flag
+        # this builder does not render.
         - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --escalation-hold=15s
       env:
