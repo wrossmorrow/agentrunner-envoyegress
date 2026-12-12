@@ -558,10 +558,44 @@ the payloads and mutations the consumer render contract needs:
   (`ENVOY_BIN`/PATH/Docker discovery, skipping with a notice when none is
   available), plus golden tests.
 
+Issue #111 (part 1b) extended the package with the **typed `k8s.io/api`
+Kubernetes object builders** the consumer repos previously hand-rolled
+(gar in `map[string]any` maps, ick in typed `corev1`):
+
+- `DecisionPointContainer` / `EnvoyContainer` — the settled native-sidecar
+  container specs (initContainer-with-`restartPolicy: Always`, decision-point
+  first, the `httpGet /healthz` UDS cold-start gate, the envoy loopback
+  `exec 3<>/dev/tcp/127.0.0.1/10000` probes, numeric uid/gid pins
+  65532/101, hardened securityContexts, the full decision-point arg set,
+  the downward-API identity env, and the deploy/decision-point.yaml
+  reference resource levels — all overridable), including the loopback-TCP
+  ext_proc opt-out variant (grpc-extproc port + tcpSocket startupProbe);
+- `SidecarVolumes` + `DecisionPointVolumeMounts` / `EnvoyVolumeMounts` —
+  the shared volume set with the mount-discipline invariants baked in
+  (extproc dir writable in decision-point / read-only in envoy and never
+  in the agent container; proctor CA/token and kube-api-token only in
+  decision-point; the gate volumes only in envoy, and only when gate
+  options are set);
+- `EgressGateDNSLockdown` — the EGR-03 pod DNS lockdown (dnsPolicy `None`
+  + pinned nameservers + cluster-internal searches + ndots 5, ported from
+  github-agent-runner's helper with identical semantics) and `ProxyEnv`
+  (the four proxy vars in both casings + `NO_PROXY`/`no_proxy`);
+- the egress `networkingv1.NetworkPolicyEgressRule` builders — scoped DNS,
+  internet 80/443 with the metadata blocklist always excepted, strict
+  private-block except-CIDRs with the carved allow-CIDR subtraction math
+  (`CarveAllowedCIDRs`, ported from github-agent-runner), the Kubernetes
+  API `:443` rule with the unroutable `192.0.2.1/32` fail-closed
+  placeholder, the proctor `:8443` namespace-scoped rule, and the
+  egress-gate rule. Consumers compose pod selectors, ingress rules, and
+  policyTypes themselves. A structural drift test pins both sidecar
+  containers and the volume set against the `deploy/decision-point.yaml`
+  reference Pod.
+
 Consumers render through this package instead of re-implementing the
-mutations; `deploy/**` manifests stay canonical and untouched. Kubernetes
-object builders (pod/netpol/volumes) are intentionally out of scope here
-(issue #110 part 1b).
+mutations; `deploy/**` manifests stay canonical and untouched. gar's
+render pipeline serializes `map[string]any` objects, so its migration
+converts at the boundary and must keep its golden manifests
+byte-identical.
 
 ## Session plan after this document
 
