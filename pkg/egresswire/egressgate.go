@@ -19,11 +19,25 @@ type GateOptions struct {
 	// Address is the host:port of the cluster egress-gate Service. Empty
 	// disables egress gating (default off).
 	Address string
-	// Namespace is the namespace hosting the egress-gate Service. It scopes
-	// the UpstreamTlsContext SNI; a namespace embedded in a cluster-scoped
+	// Namespace is the namespace hosting the gate Service. It scopes the
+	// UpstreamTlsContext SNI; a namespace embedded in a cluster-scoped
 	// Address (<svc>.<ns>.svc...) takes precedence for the SNI (see SNI).
 	// Defaults to DefaultEgressGateNamespace when empty.
 	Namespace string
+	// SNIOverride optionally replaces the derived UpstreamTlsContext SNI
+	// (see SNI) for callers whose gate cert SAN differs from the dial name
+	// the Address host derives (for example a gate addressed by IP or an
+	// external name, or a cert pinned to a custom SAN). When set, it wins
+	// over the <svc>.<ns>.svc derivation everywhere the gate SNI is
+	// rendered (both the static and dynamic-mode egress_gate clusters).
+	SNIOverride string
+	// GatePodSelector optionally overrides the podSelector MatchLabels
+	// EgressGateRule renders for gate pods (default
+	// app.kubernetes.io/name: <Service name derived from the Address
+	// host>). The namespace-scoped kubernetes.io/metadata.name selector is
+	// always derived from the gate namespace (see SNI) and is not
+	// configurable.
+	GatePodSelector map[string]string
 	// CAConfigMap is the ConfigMap name (in each runner namespace) holding
 	// the ca.crt bundle trusted by in-pod Envoy when dialing egress-gate
 	// over TLS. Required when Address is non-empty; consumers use it to
@@ -86,14 +100,92 @@ func (g GateOptions) selectorNamespace() string {
 	return DefaultEgressGateNamespace
 }
 
-// SNI returns the UpstreamTlsContext SNI for the egress_gate cluster. The
-// namespace is derived exactly like the selector namespace, so a
-// cluster-scoped address such as egress-gate.custom-gate.svc:8443 produces
-// SNI egress-gate.custom-gate.svc matching the gate's cert SAN instead of
-// a mismatched egress-gate.<Namespace>.svc (fail-closed but dead on
-// arrival).
+// SNI returns the UpstreamTlsContext SNI for the egress_gate cluster:
+// <svc>.<ns>.svc, where <svc> is the Service name derived from the first
+// DNS label of the Address host and <ns> is the selector namespace
+// (selectorNamespace). The derivation therefore always agrees with the
+// dial target: a gate deployed as edge-proxy.gate-ns.svc:9443 renders
+// edge-proxy.gate-ns.svc, never a hard-coded egress-gate.<ns>.svc (whose
+// SAN would never match and every tunnel would fail TLS verification —
+// fail closed but dead on arrival). SNIOverride wins for callers whose
+// cert SAN differs from the dial name. An unparseable Address (including
+// the empty address) falls back to
+// DefaultEgressGateServiceName.DefaultEgressGateNamespace; IP-addressed
+// gates (v4, bare v6, trailing-dot v4, zone-scoped v6) fall back the same
+// way, since an IP host has no <svc> component to derive.
 func (g GateOptions) SNI() string {
-	return fmt.Sprintf("egress-gate.%s.svc", g.selectorNamespace())
+	if o := strings.TrimSpace(g.SNIOverride); o != "" {
+		return o
+	}
+	return fmt.Sprintf("%s.%s.svc", g.gateServiceName(), g.selectorNamespace())
+}
+
+// gateServiceName returns the gate Service name: the first DNS label of
+// the Address host, or DefaultEgressGateServiceName when the Address is
+// unparseable or the host is an IP address (neither case has a Service
+// name to derive: an IP host like 10.96.5.4 must not flow its first
+// dot-segment "10" into an SNI/podSelector that matches nothing). IP
+// hosts include the spellings net.ParseIP itself rejects — trailing-dot
+// v4 literals (10.96.5.4. and 10.96.5.4..) and zone-scoped v6
+// (fe80::1%eth0) — so the host is normalized (all trailing dots trimmed)
+// before the ParseIP check, and hosts containing ':' or '%' (never
+// DNS Service-name characters) fall back too. The derived label must also
+// be a valid Kubernetes label value (non-empty, <=63 chars, alphanumeric
+// start/end, interior [a-z0-9._-]); an invalid label would render a
+// podSelector matchLabels the API server rejects, so anything outside
+// those bounds falls back to DefaultEgressGateServiceName. The label is
+// the <svc> component of the cluster-service DNS spellings
+// clusterServiceNamespace/clusterServiceName parse.
+func (g GateOptions) gateServiceName() string {
+	host, _, err := g.ParseTarget()
+	host = strings.TrimRight(host, ".")
+	if err != nil || net.ParseIP(host) != nil || strings.ContainsAny(host, ":%") {
+		return DefaultEgressGateServiceName
+	}
+	name := clusterServiceName(host)
+	if !validLabelValue(name) {
+		return DefaultEgressGateServiceName
+	}
+	return name
+}
+
+// validLabelValue reports whether s is a valid Kubernetes label value:
+// at most 63 characters, starting and ending alphanumeric, with only
+// [a-z0-9._-] in between (empty is invalid).
+func validLabelValue(s string) bool {
+	if s == "" || len(s) > 63 {
+		return false
+	}
+	alnum := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case i == 0 || i == len(s)-1:
+			if !alnum(c) {
+				return false
+			}
+		case !alnum(c) && c != '-' && c != '_' && c != '.':
+			return false
+		}
+	}
+	return true
+}
+
+// gatePodSelector returns the EgressGateRule podSelector MatchLabels:
+// GatePodSelector verbatim when set (copied, so callers cannot mutate the
+// options through the rendered rule), otherwise the default
+// app.kubernetes.io/name: <gateServiceName>.
+func (g GateOptions) gatePodSelector() map[string]string {
+	if len(g.GatePodSelector) > 0 {
+		out := make(map[string]string, len(g.GatePodSelector))
+		for k, v := range g.GatePodSelector {
+			out[k] = v
+		}
+		return out
+	}
+	return map[string]string{"app.kubernetes.io/name": g.gateServiceName()}
 }
 
 // AudienceValue returns the projected ServiceAccount token audience for
@@ -592,6 +684,19 @@ func buildEgressGateHopListenerObject(includeEgressMetadata bool) map[string]any
 			},
 		},
 	}
+}
+
+// clusterServiceName returns the Service name component of a host: the
+// first DNS label, normalized exactly like clusterServiceNamespace parses
+// it (lowercased, trailing dot trimmed). Callers pair it with
+// clusterServiceNamespace (or GateOptions.gateServiceName) so the SNI and
+// the NetPol selector derive from one spelling of the dial target.
+func clusterServiceName(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if i := strings.IndexByte(host, '.'); i >= 0 {
+		return host[:i]
+	}
+	return host
 }
 
 // clusterServiceNamespace returns the namespace component of a host that is

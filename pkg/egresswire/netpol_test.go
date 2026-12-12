@@ -243,12 +243,57 @@ func TestEgressGateRuleShape(t *testing.T) {
 	if peer.PodSelector == nil || peer.PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
 		t.Fatalf("podSelector = %#v", peer.PodSelector)
 	}
+	// Non-default Service name: the podSelector derives from the address,
+	// not from a hard-coded egress-gate label.
+	rule, ok = EgressGateRule(GateOptions{
+		Address:     "edge-proxy.gate-ns.svc:9443",
+		CAConfigMap: "gate-ca",
+	})
+	if !ok {
+		t.Fatal("non-default gate service name must render a rule")
+	}
+	if rule.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "gate-ns" {
+		t.Fatalf("namespaceSelector = %#v, want gate-ns", rule.To[0].NamespaceSelector)
+	}
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "edge-proxy" {
+		t.Fatalf("podSelector = %#v, want app.kubernetes.io/name: edge-proxy", rule.To[0].PodSelector)
+	}
+	// GatePodSelector override wins over the derived default.
+	rule, ok = EgressGateRule(GateOptions{
+		Address:         "edge-proxy.gate-ns.svc:9443",
+		CAConfigMap:     "gate-ca",
+		GatePodSelector: map[string]string{"app.kubernetes.io/name": "custom-gate-label", "tier": "edge"},
+	})
+	if !ok {
+		t.Fatal("gate must render a rule")
+	}
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "custom-gate-label" || rule.To[0].PodSelector.MatchLabels["tier"] != "edge" {
+		t.Fatalf("podSelector = %#v, want the GatePodSelector override", rule.To[0].PodSelector)
+	}
 	// Configured Namespace applies when the address is not cluster-scoped.
 	rule, ok = EgressGateRule(GateOptions{
 		Address: "10.96.5.4:8443", Namespace: "my-gate", CAConfigMap: "ca",
 	})
 	if !ok || rule.To[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "my-gate" {
 		t.Fatalf("configured namespace rule = %#v ok=%v", rule, ok)
+	}
+	// An IP-addressed gate has no <svc> component: the derived podSelector
+	// falls back to the default Service name, not the first '.'-label of the
+	// IP ("10"), which would match no pods.
+	if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
+		t.Fatalf("IP-addressed gate podSelector = %#v, want app.kubernetes.io/name: egress-gate", rule.To[0].PodSelector)
+	}
+	// Same fallback for IP spellings net.ParseIP itself rejects: a
+	// trailing-dot IPv4 literal and a zone-scoped IPv6 (neither may flow
+	// its first segment into the podSelector).
+	for _, addr := range []string{"10.96.5.4.:8443", "[fe80::1%eth0]:8443"} {
+		rule, ok := EgressGateRule(GateOptions{Address: addr, CAConfigMap: "ca"})
+		if !ok {
+			t.Fatalf("gate address %q must render a rule", addr)
+		}
+		if rule.To[0].PodSelector.MatchLabels["app.kubernetes.io/name"] != "egress-gate" {
+			t.Fatalf("gate %q podSelector = %#v, want app.kubernetes.io/name: egress-gate", addr, rule.To[0].PodSelector)
+		}
 	}
 	// Invalid port: no rule.
 	if _, ok := EgressGateRule(GateOptions{Address: "egress-gate:abc", CAConfigMap: "ca"}); ok {
