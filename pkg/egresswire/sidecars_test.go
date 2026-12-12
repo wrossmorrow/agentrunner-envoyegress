@@ -48,10 +48,12 @@ func TestDecisionPointContainerShape(t *testing.T) {
 		"--allow=pypi.org",
 		"--health-addr=:8080",
 		"--server-options=/etc/envoyegress/options.yaml",
-		"--extproc-unix-socket=/var/run/decision-point/extproc.sock",
 		"--proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443",
 		"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt",
 		"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token",
+		// The UDS flag renders LAST: canonical order pinned by issue #118
+		// (consumer goldens pin the proctor-address/ca/token trio before it).
+		"--extproc-unix-socket=/var/run/decision-point/extproc.sock",
 	}
 	if !reflect.DeepEqual(c.Args, wantArgs) {
 		t.Fatalf("args = %#v, want %#v", c.Args, wantArgs)
@@ -115,6 +117,18 @@ func TestDecisionPointContainerTCPVariant(t *testing.T) {
 		if strings.HasPrefix(a, "--extproc-unix-socket") {
 			t.Fatalf("TCP opt-out must not render --extproc-unix-socket: %#v", c.Args)
 		}
+	}
+	// Canonical arg order (issue #118): proctor trio before the tail; the
+	// TCP variant simply has no --extproc-unix-socket slot.
+	wantArgs := []string{
+		"--health-addr=:8080",
+		"--server-options=/etc/envoyegress/options.yaml",
+		"--proctor-address=proctor.example.com:8443",
+		"--proctor-ca=/etc/envoyegress/proctor-ca/ca.crt",
+		"--proctor-token=/var/run/secrets/agentrunner/proctor-token/token",
+	}
+	if !reflect.DeepEqual(c.Args, wantArgs) {
+		t.Fatalf("TCP-variant args = %#v, want %#v", c.Args, wantArgs)
 	}
 	if len(c.Ports) != 2 || c.Ports[0].Name != "grpc-extproc" || c.Ports[0].ContainerPort != 8443 {
 		t.Fatalf("ports = %#v, want grpc-extproc:8443 first", c.Ports)

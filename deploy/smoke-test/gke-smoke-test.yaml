@@ -119,11 +119,6 @@ spec:
         - --allow=registry.npmjs.org
         - --health-addr=:8080
         - --server-options=/etc/envoyegress/options.yaml
-        # ext_proc on the pod-private Unix domain socket (issue #78): the
-        # same path the Envoy bootstrap pipe: cluster targets. Mode stays at
-        # the binary's 0666 default so envoy (uid 101) can reach it without
-        # a pod fsGroup.
-        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --proctor-address=agentrunner-envoyegress.agentrunner-egress.svc.cluster.local:8443
         # Opt-in authenticated TLS to the proctor (issue #89): CA bundle from
         # ConfigMap/proctor-ca (deployed via TLS_DISTRIBUTION_NAMESPACES)
@@ -132,6 +127,11 @@ spec:
         # kubelet rotation. Mounted only into this container.
         - --proctor-ca=/etc/envoyegress/proctor-ca/ca.crt
         - --proctor-token=/var/run/secrets/agentrunner/proctor-token/token
+        # ext_proc on the pod-private Unix domain socket (issue #78): the
+        # same path the Envoy bootstrap pipe: cluster targets. Mode stays at
+        # the binary's 0666 default so envoy (uid 101) can reach it without
+        # a pod fsGroup. Rendered LAST in the canonical arg order (issue #118).
+        - --extproc-unix-socket=/var/run/decision-point/extproc.sock
         - --escalation-hold=15s
       env:
         - name: EGRESS_NAMESPACE

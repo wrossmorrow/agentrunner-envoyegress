@@ -49,6 +49,10 @@ type SidecarOptions struct {
 	// decision-point startupProbe becomes a tcpSocket probe on that port,
 	// and neither sidecar mounts the decision-point-extproc volume (no
 	// socket exists). The default (false) is the settled UDS transport.
+	// TCP-mode pods must render DecisionPointServerOptionsForTCP(
+	// ExtProcLoopbackPort) — not DecisionPointServerOptions() — into the
+	// server-options ConfigMap: the SDK TCP path binds extproc_port, which
+	// the UDS payload deliberately omits (issue #118).
 	ExtProcTCP bool
 
 	// DecisionPointResources/EnvoyResources override the resource
@@ -111,12 +115,6 @@ func DecisionPointContainer(opts SidecarOptions) corev1.Container {
 		fmt.Sprintf("--health-addr=:%d", DecisionPointHealthPort),
 		"--server-options="+DecisionPointServerOptionsMountPath+"/options.yaml",
 	)
-	if !opts.ExtProcTCP {
-		// The UDS flag flips the binary to the socket transport; the socket
-		// stays at the binary's 0666 default so envoy (uid 101) reaches it
-		// without a pod fsGroup.
-		args = append(args, "--extproc-unix-socket="+DecisionPointExtProcUDSPath)
-	}
 	args = append(args,
 		"--proctor-address="+opts.ProctorAddress,
 		// Mandatorily authenticated decision-point -> proctor dial: the CA
@@ -125,6 +123,15 @@ func DecisionPointContainer(opts SidecarOptions) corev1.Container {
 		"--proctor-ca="+DecisionPointProctorCAMountPath+"/ca.crt",
 		"--proctor-token="+DecisionPointProctorTokenDir+"/token",
 	)
+	if !opts.ExtProcTCP {
+		// The UDS flag flips the binary to the socket transport; the socket
+		// stays at the binary's 0666 default so envoy (uid 101) reaches it
+		// without a pod fsGroup. Rendered LAST on purpose: flag parsing is
+		// order-insensitive, but manifests render verbatim and consumer
+		// goldens pin the proctor-address/ca/token trio before it (issue
+		// #118) — do not reorder without a coordinated consumer update.
+		args = append(args, "--extproc-unix-socket="+DecisionPointExtProcUDSPath)
+	}
 
 	ports := []corev1.ContainerPort{}
 	if opts.ExtProcTCP {

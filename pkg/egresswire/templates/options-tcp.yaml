@@ -1,0 +1,13 @@
+# ext_proc serves on the loopback TCP port pinned below (the
+# ExtProcTCP opt-out, issue #118): the SDK TCP path has no port to bind
+# without extproc_port, so the decision-point must be handed this payload
+# whenever the decision-point container renders no --extproc-unix-socket
+# flag. The remaining values mirror the UDS payload
+# (templates/options.yaml) — ServerOptions replaces defaults wholesale, so
+# every field must be spelled out. The metrics listener binds loopback only
+# (--metrics-bind-address default).
+extproc_port: {{ .ExtProcPort }}
+metrics_http_port: 9090
+max_concurrent_streams: 1000
+unready_propagation_delay_seconds: 5
+termination_grace_period_seconds: 10
