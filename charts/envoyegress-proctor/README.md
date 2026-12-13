@@ -107,8 +107,29 @@ podAnnotations:
   prometheus.io/port: "8080"
 ```
 
-(A named :8080 port on `templates/service.yaml` for ServiceMonitor-based
-scraping is deliberately out of scope — candidate follow-up.)
+For **ServiceMonitor / Service-DNS scrapers** (monitoring stacks configured
+around Services rather than pods), opt in a second, named Service port via
+`service.healthDebugPort` (issue #125, default off — the default render
+keeps exactly one port, `grpc-escalation/8443`). Like `healthIngress`, the
+port is **hardcoded to 8080** (no port value that can drift from
+`--health-addr=:8080` / `containerPort: 8080`), and the port is named
+`health-debug` — ServiceMonitors select by port name, so the name is
+contract. The endpoint is **unauthenticated plain HTTP** (`/healthz` +
+`/metrics`), so the Service must stay **ClusterIP**.
+
+The two knobs are **independent**: enabling `service.healthDebugPort`
+without a `healthIngress` rule leaves pod-level :8080 ingress blocked by
+the default NetworkPolicy — reachable only where the CNI is permissive.
+Typical ServiceMonitor setups enable **both**, with
+`healthIngress.namespaceSelector` matching the Prometheus namespace:
+
+```sh
+helm upgrade --install agentrunner-egress ./charts/envoyegress-proctor \
+  --namespace agentrunner-egress \
+  --set service.healthDebugPort=true \
+  --set healthIngress.enabled=true \
+  --set 'healthIngress.namespaceSelector.kubernetes\.io/metadata\.name=monitoring'
+```
 
 ## Values
 
@@ -130,6 +151,7 @@ scraping is deliberately out of scope — candidate follow-up.)
 | `healthIngress.enabled` | `false` | Opt-in NetworkPolicy ingress rule for the :8080 health/debug listener, narrowed to declared peers (issue #124). Default stays closed (issue #95). Port is hardcoded to 8080 — no port value. |
 | `healthIngress.namespaceSelector` / `healthIngress.podSelector` | `{}` / `{}` | Flat label maps, wrapped in `matchLabels:` only when non-empty; both set = one combined peer. `podSelector` alone = release namespace only. Never emitted empty (an empty selector would match all). |
 | `healthIngress.ipBlockCidrs` | `[]` | One ipBlock peer per CIDR (out-of-namespace scrapers). `""` and any /0 spelling (e.g. `0.0.0.0/0`, `::/0`, `0.0.0.0/00`) fail the render — any-source :8080 is impossible. |
+| `service.healthDebugPort` | `false` | Opt-in named `health-debug` :8080 Service port for ServiceMonitor / Service-DNS scraping (issue #125). Port hardcoded to 8080 (matches `--health-addr=:8080`) — no port value. Independent of `healthIngress`: without a `healthIngress` rule pod-level :8080 ingress stays blocked by the default NetworkPolicy. Endpoint is unauthenticated plain HTTP — the Service must stay ClusterIP. |
 | `tlsDistributionNamespaces` | `[]` | Namespaces receiving `ConfigMap/proctor-ca` via a post-install hook job (mirrors `TLS_DISTRIBUTION_NAMESPACES`). |
 | `podAnnotations` / `nodeSelector` / `tolerations` | `{}` / `{}` / `[]` | Pod template passthroughs. |
 | `serviceAccount.name` | `proctor` | Grant-writer SA. |

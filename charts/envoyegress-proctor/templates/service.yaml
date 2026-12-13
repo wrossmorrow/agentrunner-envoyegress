@@ -1,8 +1,10 @@
 {{/*
 Service in front of the central proctor, mirroring deploy/proctor-service.yaml:
 the escalation intake gRPC server (EgressService/Resolve) on 8443 (TLS gRPC
-only since issue #93). Only this port is exposed; probes/scraping ride the
-pod-local :8080 health listener, which the NetworkPolicy leaves closed.
+only since issue #93). By default this is the only exposed port; probes/
+scraping ride the pod-local :8080 health listener, which the NetworkPolicy
+leaves closed. Opt-in (issue #125): service.healthDebugPort appends a named
+health-debug/8080 port for ServiceMonitor / Service-DNS scrapers.
 */}}
 apiVersion: v1
 kind: Service
@@ -20,3 +22,13 @@ spec:
       port: 8443
       targetPort: 8443
       protocol: TCP
+    {{- if .Values.service.healthDebugPort }}
+    # Opt-in :8080 port (issue #125) for ServiceMonitor / Service-DNS
+    # scrapers of the plain-HTTP /healthz + /metrics listener
+    # (--health-addr=:8080). Port hardcoded to match the listener; the
+    # name is contract — ServiceMonitors select by port name.
+    - name: health-debug
+      port: 8080
+      targetPort: 8080
+      protocol: TCP
+    {{- end }}

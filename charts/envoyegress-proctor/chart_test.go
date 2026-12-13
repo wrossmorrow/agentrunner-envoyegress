@@ -15,8 +15,10 @@
 //     mode (TLS + --auth-mode=required are mandatory since issue #93),
 //     the NetworkPolicy's :8080 ingress rule is gated behind
 //     healthIngress.enabled (default off — issue #95 posture) with
-//     fail-closed zero-peers/wildcard-CIDR guards (issue #124), and the
-//     PKI is gated on pki.enabled,
+//     fail-closed zero-peers/wildcard-CIDR guards (issue #124), the
+//     Service's named health-debug/:8080 port is gated behind
+//     service.healthDebugPort (issue #125), and the PKI is gated on
+//     pki.enabled,
 //   - rendered output (when helm is on PATH — not required in CI, see
 //     the chart README): default and minimal-values renders produce the
 //     reference Deployment/NetworkPolicy semantics (names, args, ports,
@@ -154,6 +156,7 @@ func TestTemplateGuards(t *testing.T) {
 	deployment := readFile(t, filepath.Join("templates", "deployment.yaml"))
 	netpol := readFile(t, filepath.Join("templates", "networkpolicy.yaml"))
 	pki := readFile(t, filepath.Join("templates", "pki.yaml"))
+	svc := readFile(t, filepath.Join("templates", "service.yaml"))
 
 	// TLS + required auth are mandatory (issue #93 closing #33): the
 	// Deployment must render them unconditionally and must never offer a
@@ -214,6 +217,32 @@ func TestTemplateGuards(t *testing.T) {
 	}
 	if !strings.Contains(netpol, ".Values.apiServerCidr") {
 		t.Error("networkpolicy template must parameterize the API server egress CIDR")
+	}
+
+	// Service: grpc-escalation/8443 unconditional; the named health-debug
+	// :8080 port is GATED behind service.healthDebugPort (issue #125 —
+	// default render keeps exactly one port, mirroring
+	// deploy/proctor-service.yaml). The render-level invariants (one port
+	// by default, two on opt-in) are asserted by TestRenderDefaults and
+	// TestRenderHealthDebugPort.
+	if !strings.Contains(svc, "port: 8443") {
+		t.Error("service template missing the 8443 grpc-escalation port")
+	}
+	svcGate := strings.Index(svc, ".Values.service.healthDebugPort")
+	svcPortIdx := strings.Index(svc, "port: 8080")
+	if svcGate < 0 {
+		t.Error("service template must gate the health-debug port on .Values.service.healthDebugPort")
+	}
+	if svcPortIdx < 0 {
+		t.Error("service template missing the gated health-debug/8080 port (issue #125)")
+	}
+	if svcGate >= 0 && svcPortIdx >= 0 && svcGate > svcPortIdx {
+		t.Error("port: 8080 must render only under the service.healthDebugPort gate")
+	}
+	for _, needle := range []string{"name: health-debug", "targetPort: 8080", "protocol: TCP"} {
+		if !strings.Contains(svc, needle) {
+			t.Errorf("service template missing %q (health-debug port block, issue #125)", needle)
+		}
 	}
 
 	// PKI gated on pki.enabled and mirroring the cert-manager chain.
@@ -647,6 +676,73 @@ func parseDocs(out string) []map[string]any {
 		docs = append(docs, doc)
 	}
 	return docs
+}
+
+// TestRenderHealthDebugPort guards the opt-in named :8080 Service port
+// (issue #125): the default render keeps exactly one port
+// (grpc-escalation/8443 — also asserted structurally by
+// TestRenderDefaults), --set service.healthDebugPort=true appends a
+// health-debug port with hardcoded 8080/TCP, and the port combines with
+// the healthIngress NetworkPolicy rule (typical ServiceMonitor setup).
+func TestRenderHealthDebugPort(t *testing.T) {
+	if !helmPresent() {
+		t.Skip("helm not on PATH (not required in CI; run locally per chart README)")
+	}
+
+	// Default render: no :8080 anywhere (Service keeps the single
+	// grpc-escalation/8443 port).
+	if out := runHelm(t, "template", "test-release", chartDir, "--namespace", "agentrunner-egress"); strings.Contains(out, "port: 8080") {
+		t.Error("default render must contain no port: 8080 (Service keeps the single grpc-escalation/8443 port)")
+	}
+
+	// Opt-in: two ports, second is health-debug with hardcoded 8080/TCP.
+	docs := renderDocs(t, "--set", "service.healthDebugPort=true")
+	svc, ok := docs["Service/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing Service/agentrunner-envoyegress")
+	}
+	ports := svc["spec"].(map[string]any)["ports"].([]any)
+	if len(ports) != 2 {
+		t.Fatalf("service.healthDebugPort=true must expose two ports, got %d: %v", len(ports), ports)
+	}
+	first := ports[0].(map[string]any)
+	if first["name"] != "grpc-escalation" || first["port"] != float64(8443) {
+		t.Errorf("first port = %v, want grpc-escalation/8443 (unchanged)", first)
+	}
+	second := ports[1].(map[string]any)
+	if second["name"] != "health-debug" {
+		t.Errorf("second port name = %v, want health-debug (ServiceMonitors select by port name — contract)", second["name"])
+	}
+	if second["port"] != float64(8080) || second["targetPort"] != float64(8080) {
+		t.Errorf("second port = %v, want hardcoded 8080/8080 (matches --health-addr=:8080)", second)
+	}
+	if second["protocol"] != "TCP" {
+		t.Errorf("second port protocol = %v, want TCP", second["protocol"])
+	}
+	// The Service must stay ClusterIP: the endpoint is unauthenticated
+	// plain HTTP (/healthz + /metrics).
+	if svcType := svc["spec"].(map[string]any)["type"]; svcType != "ClusterIP" {
+		t.Errorf("service type = %v, want ClusterIP (unauthenticated plain-HTTP endpoint)", svcType)
+	}
+
+	// Combined ServiceMonitor setup: Service port + a single narrowed
+	// :8080 NetworkPolicy ingress rule.
+	nsSelector := `healthIngress.namespaceSelector.kubernetes\.io/metadata\.name=monitoring`
+	docs = renderDocs(t,
+		"--set", "service.healthDebugPort=true",
+		"--set", "healthIngress.enabled=true",
+		"--set", nsSelector)
+	svc = docs["Service/agentrunner-envoyegress"]
+	if ports := svc["spec"].(map[string]any)["ports"].([]any); len(ports) != 2 {
+		t.Errorf("combined render: Service must have two ports, got %d", len(ports))
+	}
+	np, ok := docs["NetworkPolicy/agentrunner-envoyegress"]
+	if !ok {
+		t.Fatal("missing NetworkPolicy/agentrunner-envoyegress (combined render)")
+	}
+	if ingress := np["spec"].(map[string]any)["ingress"].([]any); len(ingress) != 2 {
+		t.Errorf("combined render: want 8443 + one narrowed :8080 rule, got %d ingress rules", len(ingress))
+	}
 }
 
 func TestRenderMinimalValues(t *testing.T) {
