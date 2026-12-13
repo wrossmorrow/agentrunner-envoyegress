@@ -79,6 +79,22 @@ healthIngress:
   podSelector: {}
   ipBlockCidrs: []
 
+# Opt-in named :8080 Service port for ServiceMonitor / Service-DNS
+# scraping of the proctor's health/debug listener (/healthz + /metrics)
+# — issue #125, default OFF (the default render keeps exactly one Service
+# port, grpc-escalation/8443, reproducing deploy/proctor-service.yaml).
+# Like healthIngress, there is deliberately NO port value: the port is
+# hardcoded to 8080 so it cannot drift from --health-addr=:8080 /
+# containerPort 8080. The added port is named health-debug — Service-
+# Monitors select by port name, so the name is contract. The endpoint is
+# unauthenticated plain HTTP, so the Service must stay ClusterIP. This
+# knob is INDEPENDENT of healthIngress: enabling the port without a
+# healthIngress rule leaves pod-level :8080 ingress blocked by the default
+# NetworkPolicy (typical ServiceMonitor setups enable both, with
+# healthIngress.namespaceSelector matching the Prometheus namespace).
+service:
+  healthDebugPort: false
+
 # Namespaces that receive the proctor CA as ConfigMap/proctor-ca (ca.crt),
 # mirroring the installer's TLS_DISTRIBUTION_NAMESPACES: decision-point
 # callers dial the proctor with --proctor-ca pointing at that ConfigMap
