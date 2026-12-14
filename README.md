@@ -1,3 +1,5 @@
+**NOTE:** This was successful, and further updates will land directly in https://github.com/wrossmorrow/github-agent-runner
+
 # agentrunner-envoyegress
 
 Fail-closed, two-role network egress controls for Kubernetes agent pods (Go 1.26). Each runner pod pairs an Envoy explicit forward proxy with a per-pod `decision-point` (`ext_proc`) sidecar that evaluates static allowlists and watched `EgressGrant` custom resources (`egress.agentrunner.dev/v1alpha1`) locally, while a central `proctor` control plane owns escalation intake, `/egress-request` comment intake, and human-approved grant writes against the Kubernetes API.
